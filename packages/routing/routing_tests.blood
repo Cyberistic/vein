@@ -1,0 +1,602 @@
+// Failure-first and property fuzz tests for vein_routing.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_route_bezier(src: RouteAnchor, dst: RouteAnchor, curvature: f32) -> BezierRoute {
+    route_bezier(src, dst, curvature)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bundle_portal(src: RouteAnchor, dst: RouteAnchor, portal: Vec2f, beta: f32) -> BezierRoute {
+    bundle_through_portal(src, dst, portal, beta)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_route_manhattan(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    stub_len: f32,
+    mut buf: PolylineBuffer,
+) -> PolylineRoute {
+    route_manhattan_into(src, dst, stub_len, mut buf)
+}
+
+priv fn assert_valid_orthogonal(
+    buf: PolylineBuffer,
+    r: PolylineRoute,
+    src: RouteAnchor,
+    dst: RouteAnchor,
+) needs { std.test.Asserts } {
+    let xs = buf.route_xs(r)
+    let ys = buf.route_ys(r)
+    assert xs.len() >= 2u64
+    assert xs.len() == ys.len()
+    assert xs[0] == src.x && ys[0] == src.y
+    assert xs[xs.len() - 1u64] == dst.x && ys[ys.len() - 1u64] == dst.y
+    for i in 0u64..xs.len() {
+        assert std.f32.is_finite(xs[i]) && std.f32.is_finite(ys[i])
+    }
+    for i in 0u64..(xs.len() - 1u64) {
+        let horiz = ys[i] == ys[i + 1u64]
+        let vert = xs[i] == xs[i + 1u64]
+        assert horiz || vert
+    }
+}
+
+priv fn segment_hits_box(ax: f32, ay: f32, bx: f32, by: f32, b: SpatialBox) -> bool {
+    let seg_box = SpatialBox.new(ax, ay, bx, by)
+    seg_box.overlaps(b)
+}
+
+priv fn draw_side(mut t: std.Tape) -> PortSide {
+    match t.pick(4u64) {
+        0u64 => PortSide.East,
+        1u64 => PortSide.West,
+        2u64 => PortSide.North,
+        _ => PortSide.South,
+    }
+}
+
+test "manhattan coincident and opposite-facing wrap-around ports" {
+    let buf = PolylineBuffer.with_capacity(64u64)
+
+    // 1. Degenerate coincident ports.
+    let a = RouteAnchor.new(40.0f32, 25.0f32, PortSide.East)
+    let b = RouteAnchor.new(40.0f32, 25.0f32, PortSide.West)
+    let r0 = route_manhattan_into(a, b, 16.0f32, mut buf)
+    assert_valid_orthogonal(buf, r0, a, b)
+
+    // 2. Opposite-facing wrap-around: src faces East at x=100, dst faces West at x=0.
+    buf.clear()
+    let src = RouteAnchor.new(100.0f32, 50.0f32, PortSide.East)
+    let dst = RouteAnchor.new(0.0f32, 50.0f32, PortSide.West)
+    let r1 = route_manhattan_into(src, dst, 16.0f32, mut buf)
+    assert_valid_orthogonal(buf, r1, src, dst)
+    // First stub must move East (+x) and last stub must enter from West (-x).
+    let xs = buf.route_xs(r1)
+    assert xs[1] >= src.x + 15.9f32
+    assert xs[xs.len() - 2u64] <= dst.x - 15.9f32
+
+    // 3. Same-side North -> North U-turn.
+    buf.clear()
+    let n0 = RouteAnchor.new(10.0f32, 20.0f32, PortSide.North)
+    let n1 = RouteAnchor.new(80.0f32, 30.0f32, PortSide.North)
+    let r2 = route_manhattan_into(n0, n1, 12.0f32, mut buf)
+    assert_valid_orthogonal(buf, r2, n0, n1)
+}
+
+test "obstacle-aware manhattan clears blocking node AABBs via BVH" {
+    // Source at (0, 50) East -> Dest at (200, 50) West; direct Z-path blocked by obstacle [60..140, 10..90].
+    let obstacles: Vec<SpatialBox> = [
+        SpatialBox.new(-40.0f32, 20.0f32, 0.0f32, 80.0f32),     // source node itself (must be ignored for own port)
+        SpatialBox.new(200.0f32, 20.0f32, 240.0f32, 80.0f32),   // dest node itself
+        SpatialBox.new(60.0f32, 10.0f32, 140.0f32, 90.0f32),    // blocking middle obstacle!
+    ]
+    let bvh = BvhIndex.build_slice(obstacles)
+    let cfg = RouteConfig.default()
+    let src = RouteAnchor.new(0.0f32, 50.0f32, PortSide.East)
+    let dst = RouteAnchor.new(200.0f32, 50.0f32, PortSide.West)
+    let buf = PolylineBuffer.with_capacity(64u64)
+
+    let r = route_manhattan_avoid(src, dst, cfg, obstacles, bvh, mut buf)
+    assert_valid_orthogonal(buf, r, src, dst)
+
+    // Verify EVERY segment of the routed polyline clears the blocking middle obstacle!
+    let xs = buf.route_xs(r)
+    let ys = buf.route_ys(r)
+    let blocker = obstacles[2]
+    for i in 0u64..(xs.len() - 1u64) {
+        assert !segment_hits_box(xs[i], ys[i], xs[i + 1u64], ys[i + 1u64], blocker)
+    }
+
+    // Two staggered obstacles forming an S-corridor must also be cleared cleanly.
+    let staggered: Vec<SpatialBox> = [
+        SpatialBox.new(50.0f32, 0.0f32, 90.0f32, 100.0f32),
+        SpatialBox.new(120.0f32, -40.0f32, 160.0f32, 60.0f32),
+    ]
+    let bvh2 = BvhIndex.build_slice(staggered)
+    buf.clear()
+    let r2 = route_manhattan_avoid(src, dst, cfg, staggered, bvh2, mut buf)
+    assert_valid_orthogonal(buf, r2, src, dst)
+    let xs2 = buf.route_xs(r2)
+    let ys2 = buf.route_ys(r2)
+    for i in 0u64..(xs2.len() - 1u64) {
+        assert !segment_hits_box(xs2[i], ys2[i], xs2[i + 1u64], ys2[i + 1u64], staggered[0])
+        assert !segment_hits_box(xs2[i], ys2[i], xs2[i + 1u64], ys2[i + 1u64], staggered[1])
+    }
+}
+
+test "nudge_parallel_segments separates overlapping bus wires by bus_gap" {
+    // 4-bit bus: 4 Z-wires from x=0 to x=100 all initially share vertical middle segment x=50.
+    let buf = PolylineBuffer.with_capacity(64u64)
+    let routes: Vec<PolylineRoute> = []
+    let srcs: Vec<RouteAnchor> = []
+    let dsts: Vec<RouteAnchor> = []
+    for k in 0u64..4u64 {
+        let y0 = (k.to_f64() * 10.0).to_f32()
+        let y1 = y0 + 60.0f32
+        let s = RouteAnchor.new(0.0f32, y0, PortSide.East)
+        let d = RouteAnchor.new(100.0f32, y1, PortSide.West)
+        srcs.push(s)
+        dsts.push(d)
+        routes.push(route_manhattan_into(s, d, 12.0f32, mut buf))
+    }
+
+    let gap = 6.0f32
+    let nudged = nudge_parallel_segments(mut buf, routes, gap)
+    assert nudged >= 4u32
+
+    // Every route remains strictly orthogonal with untouched port endpoints.
+    let mid_xs: Vec<f32> = []
+    for k in 0u64..4u64 {
+        assert_valid_orthogonal(buf, routes[k], srcs[k], dsts[k])
+        let xs = buf.route_xs(routes[k])
+        assert xs.len() == 4u64
+        // Middle vertical segment is xs[1] == xs[2].
+        assert xs[1] == xs[2]
+        mid_xs.push(xs[1])
+    }
+
+    // Strict pairwise separation invariant: every pair differs by >= bus_gap.
+    for i in 0u64..4u64 {
+        for j in (i + 1u64)..4u64 {
+            assert std.f32.abs(mid_xs[i] - mid_xs[j]) >= gap - 0.001f32
+        }
+    }
+}
+
+test "detect_jump_overs finds exact H x V crossing count and ignores endpoints" {
+    let buf = PolylineBuffer.with_capacity(64u64)
+    let routes: Vec<PolylineRoute> = []
+
+    // 3 horizontal wires at y = 10, 20, 30 spanning x = 0..100.
+    for h in 0u64..3u64 {
+        let y = ((h + 1u64).to_f64() * 10.0).to_f32()
+        let start = buf.len().to_u32()
+        buf.push_pt(0.0f32, y)
+        buf.push_pt(100.0f32, y)
+        routes.push(PolylineRoute { start: start, len: 2u32 })
+    }
+
+    // 4 vertical wires at x = 20, 40, 60, 80 spanning y = 0..40 -> 3 x 4 = 12 exact crossings!
+    for v in 0u64..4u64 {
+        let x = ((v + 1u64).to_f64() * 20.0).to_f32()
+        let start = buf.len().to_u32()
+        buf.push_pt(x, 0.0f32)
+        buf.push_pt(x, 40.0f32)
+        routes.push(PolylineRoute { start: start, len: 2u32 })
+    }
+
+    // Endpoint-touching vertical wire at x = 0 (touches all 3 horizontal endpoints) -> MUST NOT count as jump!
+    let ep_start = buf.len().to_u32()
+    buf.push_pt(0.0f32, 0.0f32)
+    buf.push_pt(0.0f32, 40.0f32)
+    routes.push(PolylineRoute { start: ep_start, len: 2u32 })
+
+    let jumps: Vec<JumpArc> = Vec.with_capacity<JumpArc>(32u64)
+    detect_jump_overs(buf, routes, 5.0f32, mut jumps)
+    assert jumps.len() == 12u64
+    for i in 0u64..jumps.len() {
+        assert jumps[i].radius == 5.0f32
+        assert jumps[i].horizontal
+    }
+}
+
+test "bezier normals macro portal bundling and zero-alloc steady-state" {
+    let src = RouteAnchor.new(0.0f32, 0.0f32, PortSide.East)
+    let dst = RouteAnchor.new(100.0f32, 80.0f32, PortSide.West)
+    let bz = zero_alloc_route_bezier(src, dst, 0.5f32)
+    assert bz.p0 == Vec2f.new(0.0f32, 0.0f32)
+    assert bz.p3 == Vec2f.new(100.0f32, 80.0f32)
+    assert bz.p1.x > bz.p0.x && bz.p1.y == bz.p0.y
+    assert bz.p2.x < bz.p3.x && bz.p2.y == bz.p3.y
+
+    // Portal bundling: beta=0 is straight line, beta=1 pulls p1 & p2 directly to portal.
+    let portal = Vec2f.new(50.0f32, -100.0f32)
+    let b0 = zero_alloc_bundle_portal(src, dst, portal, 0.0f32)
+    assert std.f32.abs(b0.p1.y - (80.0f32 / 3.0f32)) < 0.01f32
+    let b1 = zero_alloc_bundle_portal(src, dst, portal, 1.0f32)
+    assert b1.p1 == portal && b1.p2 == portal
+
+    // Zero-alloc manhattan pattern routing into pre-reserved PolylineBuffer.
+    let buf = PolylineBuffer.with_capacity(32u64)
+    let r = zero_alloc_route_manhattan(src, dst, 16.0f32, mut buf)
+    assert_valid_orthogonal(buf, r, src, dst)
+    buf.clear()
+    let r2 = zero_alloc_route_manhattan(dst, src, 16.0f32, mut buf)
+    assert_valid_orthogonal(buf, r2, dst, src)
+}
+
+test "strict manhattan rejects invalid anchors, blocked endpoints, and enclosed walls without mutating buffer" {
+    let cfg = RouteConfig.default()
+    let buf = PolylineBuffer.with_capacity(64u64)
+    let empty_obs: Vec<SpatialBox> = []
+    let empty_bvh = BvhIndex.build_slice(empty_obs)
+
+    // 1. NaN anchor -> InvalidAnchor, buffer untouched.
+    let bad_src = RouteAnchor.new(std.f32.NAN, 0.0f32, PortSide.East)
+    let ok_dst = RouteAnchor.new(100.0f32, 0.0f32, PortSide.West)
+    let err_nan = try {
+        let _r = route_manhattan_strict(bad_src, ok_dst, cfg, empty_obs, empty_bvh, mut buf)?
+        false
+    } catch {
+        RouteError.InvalidAnchor => true,
+        RouteError.BlockedStart | RouteError.BlockedGoal | RouteError.ExpansionBudgetExceeded | RouteError.NoCollisionFreePath => false,
+    }
+    assert err_nan && buf.len() == 0u64
+
+    // 2. Source strictly inside an obstacle -> BlockedStart.
+    let obs_start: Vec<SpatialBox> = [SpatialBox.new(-20.0f32, -20.0f32, 20.0f32, 20.0f32)]
+    let bvh_start = BvhIndex.build_slice(obs_start)
+    let err_start = try {
+        let _r = route_manhattan_strict(RouteAnchor.new(0.0f32, 0.0f32, PortSide.East), ok_dst, cfg, obs_start, bvh_start, mut buf)?
+        false
+    } catch {
+        RouteError.BlockedStart => true,
+        RouteError.InvalidAnchor | RouteError.BlockedGoal | RouteError.ExpansionBudgetExceeded | RouteError.NoCollisionFreePath => false,
+    }
+    assert err_start && buf.len() == 0u64
+
+    // 3. Goal strictly inside an obstacle -> BlockedGoal.
+    let obs_goal: Vec<SpatialBox> = [SpatialBox.new(80.0f32, -20.0f32, 120.0f32, 20.0f32)]
+    let bvh_goal = BvhIndex.build_slice(obs_goal)
+    let err_goal = try {
+        let _r = route_manhattan_strict(RouteAnchor.new(0.0f32, 0.0f32, PortSide.East), ok_dst, cfg, obs_goal, bvh_goal, mut buf)?
+        false
+    } catch {
+        RouteError.BlockedGoal => true,
+        RouteError.InvalidAnchor | RouteError.BlockedStart | RouteError.ExpansionBudgetExceeded | RouteError.NoCollisionFreePath => false,
+    }
+    assert err_goal && buf.len() == 0u64
+
+    // 4. Completely sealed 4-wall fortress around goal -> NoCollisionFreePath (never silently cuts wall!).
+    let walls: Vec<SpatialBox> = [
+        SpatialBox.new(150.0f32, -50.0f32, 160.0f32, 50.0f32),  // West wall
+        SpatialBox.new(240.0f32, -50.0f32, 250.0f32, 50.0f32),  // East wall
+        SpatialBox.new(150.0f32, -50.0f32, 250.0f32, -40.0f32), // North wall
+        SpatialBox.new(150.0f32, 40.0f32, 250.0f32, 50.0f32),   // South wall
+    ]
+    let bvh_walls = BvhIndex.build_slice(walls)
+    let sealed_dst = RouteAnchor.new(200.0f32, 0.0f32, PortSide.West)
+    let err_walled = try {
+        let _r = route_manhattan_strict(RouteAnchor.new(0.0f32, 0.0f32, PortSide.East), sealed_dst, cfg, walls, bvh_walls, mut buf)?
+        false
+    } catch {
+        RouteError.NoCollisionFreePath => true,
+        RouteError.InvalidAnchor | RouteError.BlockedStart | RouteError.BlockedGoal | RouteError.ExpansionBudgetExceeded => false,
+    }
+    assert err_walled && buf.len() == 0u64
+}
+
+test "strict manhattan clears 24 blockers beyond legacy 16-blocker cap" {
+    // 24 distinct obstacles arranged in a tall vertical wall between src=(0,240) and dst=(200,240).
+    let obs: Vec<SpatialBox> = []
+    for k in 0u64..24u64 {
+        let y0 = (k.to_f64() * 20.0).to_f32()
+        obs.push(SpatialBox.new(80.0f32, y0, 120.0f32, y0 + 16.0f32))
+    }
+    let bvh = BvhIndex.build_slice(obs)
+    let cfg = RouteConfig.default()
+    let src = RouteAnchor.new(0.0f32, 240.0f32, PortSide.East)
+    let dst = RouteAnchor.new(200.0f32, 240.0f32, PortSide.West)
+    let buf = PolylineBuffer.with_capacity(128u64)
+
+    let r = route_manhattan_strict(src, dst, cfg, obs, bvh, mut buf)?
+    assert_valid_orthogonal(buf, r, src, dst)
+    let xs = buf.route_xs(r)
+    let ys = buf.route_ys(r)
+    for s in 0u64..(xs.len() - 1u64) {
+        for o in 0u64..obs.len() {
+            assert !segment_hits_box(xs[s], ys[s], xs[s + 1u64], ys[s + 1u64], obs[o])
+        }
+    }
+}
+
+test "nudge_parallel_segments_avoid never pushes wires into neighboring obstacles" {
+    let buf = PolylineBuffer.with_capacity(64u64)
+    let routes: Vec<PolylineRoute> = []
+    let srcs: Vec<RouteAnchor> = []
+    let dsts: Vec<RouteAnchor> = []
+    for k in 0u64..4u64 {
+        let y0 = (k.to_f64() * 10.0).to_f32()
+        let y1 = y0 + 60.0f32
+        let s = RouteAnchor.new(0.0f32, y0, PortSide.East)
+        let d = RouteAnchor.new(100.0f32, y1, PortSide.West)
+        srcs.push(s)
+        dsts.push(d)
+        routes.push(route_manhattan_into(s, d, 12.0f32, mut buf))
+    }
+
+    // Place an obstacle immediately beside the vertical bus corridor at x=54..82, y=34..56.
+    // All 4 initial routes at x=50 clear it, while naive bus_gap=6 nudging to x=59 would collide!
+    let obstacles: Vec<SpatialBox> = [SpatialBox.new(54.0f32, 34.0f32, 82.0f32, 56.0f32)]
+    let bvh = BvhIndex.build_slice(obstacles)
+    let nudged = nudge_parallel_segments_avoid(mut buf, routes, 6.0f32, 2.0f32, obstacles, bvh)
+    assert nudged >= 2u32
+
+    for k in 0u64..4u64 {
+        assert_valid_orthogonal(buf, routes[k], srcs[k], dsts[k])
+        let xs = buf.route_xs(routes[k])
+        let ys = buf.route_ys(routes[k])
+        for s in 0u64..(xs.len() - 1u64) {
+            assert !segment_hits_box(xs[s], ys[s], xs[s + 1u64], ys[s + 1u64], obstacles[0])
+        }
+    }
+}
+
+test "route cache invalidates and reroutes only incident and intersected edges in O(k)" {
+    let cache = RouteCache.new()
+    let cfg = RouteConfig.default()
+
+    // 30 horizontal edges spread at y = 0, 60, 120, ..., 1740.
+    for i in 0u32..30u32 {
+        let y = (i.to_f64() * 60.0).to_f32()
+        let src = RouteAnchor.new(0.0f32, y, PortSide.East)
+        let dst = RouteAnchor.new(200.0f32, y, PortSide.West)
+        let _eid = cache.add_edge(i, i + 30u32, src, dst)
+    }
+
+    // Obstacle node 60 starts far away at y = -200.
+    let old_obs_box = SpatialBox.new(80.0f32, -220.0f32, 120.0f32, -180.0f32)
+    let obs0: Vec<SpatialBox> = [old_obs_box]
+    let bvh0 = BvhIndex.build_slice(obs0)
+    let first_pass = cache.reroute_dirty(cfg, obs0, bvh0)
+    assert first_pass == 30u32
+    assert cache.dirty_count() == 0u64
+
+    let untouched_0 = cache.route(0u32)
+    let untouched_29 = cache.route(29u32)
+
+    // Drag obstacle node 60 directly onto edge 10 (y = 600).
+    let new_obs_box = SpatialBox.new(80.0f32, 580.0f32, 120.0f32, 620.0f32)
+    let obs1: Vec<SpatialBox> = [new_obs_box]
+    let bvh1 = BvhIndex.build_slice(obs1)
+    let inv = cache.invalidate_node(60u32, old_obs_box, new_obs_box, cfg.obstacle_pad)
+    assert inv >= 1u32 && inv <= 3u32
+
+    let rerouted = cache.reroute_dirty(cfg, obs1, bvh1)
+    assert rerouted == inv
+
+    // Untouched distant edges keep their exact cached PolylineRoute span!
+    assert cache.route(0u32) == untouched_0
+    assert cache.route(29u32) == untouched_29
+
+    // Edge 10 was rerouted cleanly around the moved obstacle with zero collision!
+    assert !cache.is_failed(10u32)
+    let xs10 = cache.route_xs(10u32)
+    let ys10 = cache.route_ys(10u32)
+    assert xs10.len() >= 4u64
+    for s in 0u64..(xs10.len() - 1u64) {
+        assert !segment_hits_box(xs10[s], ys10[s], xs10[s + 1u64], ys10[s + 1u64], new_obs_box)
+    }
+}
+
+test "routing fuzz strict zero obstacle collision and orthogonal soundness" (seed: u64, mut random: std.Tape) {
+    let buf = PolylineBuffer.with_capacity(128u64)
+    let cfg = RouteConfig.default()
+
+    // Build random obstacle scene up to 24 blockers (testing past legacy 16-blocker cap).
+    let n_obs = random.pick(24u64)
+    let obstacles: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(n_obs)
+    for _ in 0u64..n_obs {
+        let x = random.int_span(-180i64, 180i64).to_f64().to_f32()
+        let y = random.int_span(-180i64, 180i64).to_f64().to_f32()
+        let w = (random.pick(45u64) + 10u64).to_f64().to_f32()
+        let h = (random.pick(45u64) + 10u64).to_f64().to_f32()
+        obstacles.push(SpatialBox.new(x, y, x + w, y + h))
+    }
+    let bvh = BvhIndex.build_slice(obstacles)
+
+    for iter in 0u64..4u64 {
+        let sx = random.int_span(-220i64, 220i64).to_f64().to_f32()
+        let sy = random.int_span(-220i64, 220i64).to_f64().to_f32()
+        let dx = random.int_span(-220i64, 220i64).to_f64().to_f32()
+        let dy = random.int_span(-220i64, 220i64).to_f64().to_f32()
+        let src = RouteAnchor.new(sx, sy, draw_side(mut random))
+        let dst = RouteAnchor.new(dx, dy, draw_side(mut random))
+
+        buf.clear()
+        let r_pat = route_manhattan_into(src, dst, cfg.stub_len, mut buf)
+        assert_valid_orthogonal(buf, r_pat, src, dst)
+
+        buf.clear()
+        let strict_res: Option<PolylineRoute> = try {
+            .Some(route_manhattan_strict(src, dst, cfg, obstacles, bvh, mut buf)?)
+        } catch {
+            RouteError.InvalidAnchor | RouteError.BlockedStart | RouteError.BlockedGoal | RouteError.ExpansionBudgetExceeded | RouteError.NoCollisionFreePath => .None,
+        }
+        if strict_res is .Some(r_ok) {
+            assert_valid_orthogonal(buf, r_ok, src, dst)
+            let xs = buf.route_xs(r_ok)
+            let ys = buf.route_ys(r_ok)
+            for s in 0u64..(xs.len() - 1u64) {
+                for oi in 0u64..obstacles.len() {
+                    let o = obstacles[oi]
+                    let own = is_own_node_box(o, src) || is_own_node_box(o, dst)
+                    if !own {
+                        assert !segment_hits_box(xs[s], ys[s], xs[s + 1u64], ys[s + 1u64], o)
+                    }
+                }
+            }
+        } else {
+            assert buf.len() == 0u64
+        }
+
+        if iter == 0u64 {
+            buf.clear()
+            let r_avoid = route_manhattan_avoid(src, dst, cfg, obstacles, bvh, mut buf)
+            assert_valid_orthogonal(buf, r_avoid, src, dst)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_rope(mut rope: WireRope, cfg: RopeConfig, dt_s: f32) {
+    step_rope(mut rope, cfg, dt_s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tidy_octilinear(rope: WireRope, mut buf: PolylineBuffer) -> PolylineRoute {
+    tidy_to_octilinear(rope, mut buf)
+}
+
+priv fn assert_valid_octilinear(
+    buf: PolylineBuffer,
+    r: PolylineRoute,
+    src_x: f32,
+    src_y: f32,
+    dst_x: f32,
+    dst_y: f32,
+) needs { std.test.Asserts } {
+    let xs = buf.route_xs(r)
+    let ys = buf.route_ys(r)
+    assert xs.len() >= 2u64
+    assert xs.len() == ys.len()
+    assert xs[0] == src_x && ys[0] == src_y
+    assert xs[xs.len() - 1u64] == dst_x && ys[ys.len() - 1u64] == dst_y
+    for i in 0u64..xs.len() {
+        assert std.f32.is_finite(xs[i]) && std.f32.is_finite(ys[i])
+    }
+    for i in 0u64..(xs.len() - 1u64) {
+        let adx = std.f32.abs(xs[i + 1u64] - xs[i])
+        let ady = std.f32.abs(ys[i + 1u64] - ys[i])
+        let is_h = ady <= 1.0e-3f32
+        let is_v = adx <= 1.0e-3f32
+        let is_45 = std.f32.abs(adx - ady) <= 1.0e-2f32 * std.f32.max(1.0f32, std.f32.max(adx, ady))
+        assert is_h || is_v || is_45
+    }
+}
+
+test "rope pinned endpoints immobile over 200 steps violent drags and nan dt" {
+    let cfg = RopeConfig.default()
+    let rope = WireRope.new(10.0f32, 20.0f32, 210.0f32, 60.0f32, cfg)
+    assert rope.point_count() == 13u64
+    assert rope.is_pinned(0u64)
+    assert rope.is_pinned(12u64)
+    assert !rope.unpin_waypoint(0u64)
+    assert !rope.unpin_waypoint(12u64)
+    assert !rope.pin_waypoint(0u64, 0.0f32, 0.0f32)
+    assert !rope.pin_waypoint(5u64, std.f32.NAN, 0.0f32)
+
+    // Drop a user waypoint pin at index 6.
+    assert rope.pin_waypoint(6u64, 110.0f32, 90.0f32)
+
+    // Run 200 steady-state zero-alloc Verlet steps.
+    for _ in 0u64..200u64 {
+        zero_alloc_step_rope(mut rope, cfg, 0.016f32)
+    }
+
+    // Pinned endpoints and pinned waypoint must NEVER move.
+    let xs = rope.xs_view()
+    let ys = rope.ys_view()
+    assert xs[0] == 10.0f32 && ys[0] == 20.0f32
+    assert xs[6] == 110.0f32 && ys[6] == 90.0f32
+    assert xs[12] == 210.0f32 && ys[12] == 60.0f32
+    for i in 0u64..xs.len() {
+        assert std.f32.is_finite(xs[i]) && std.f32.is_finite(ys[i])
+    }
+
+    // Violent endpoint teleports + NaN/Inf/negative dt must stay strictly finite.
+    rope.set_endpoints(-5000.0f32, 8000.0f32, 9000.0f32, -4000.0f32, cfg.slack_ratio)
+    zero_alloc_step_rope(mut rope, cfg, std.f32.NAN)
+    zero_alloc_step_rope(mut rope, cfg, std.f32.INFINITY)
+    zero_alloc_step_rope(mut rope, cfg, -1.0f32)
+    zero_alloc_step_rope(mut rope, cfg, 10.0f32)
+    let xs2 = rope.xs_view()
+    let ys2 = rope.ys_view()
+    assert xs2[0] == -5000.0f32 && ys2[0] == 8000.0f32
+    assert xs2[12] == 9000.0f32 && ys2[12] == -4000.0f32
+    for i in 0u64..xs2.len() {
+        assert std.f32.is_finite(xs2[i]) && std.f32.is_finite(ys2[i])
+    }
+}
+
+test "rope cinch bundler pulls wires into parallel lanes and octilinear tidy snaps 0/45/90" {
+    let cfg = RopeConfig.default()
+    let ropes: Vec<WireRope> = [
+        WireRope.new(0.0f32, 10.0f32, 200.0f32, 10.0f32, cfg),
+        WireRope.new(0.0f32, 40.0f32, 200.0f32, 40.0f32, cfg),
+        WireRope.new(0.0f32, 70.0f32, 200.0f32, 70.0f32, cfg),
+    ]
+    for _ in 0u64..20u64 {
+        for r in 0u64..3u64 {
+            step_rope(mut ropes[r], cfg, 0.016f32)
+        }
+    }
+
+    // Cinch all 3 sagging wires tightly through corridor center (100, 50) with bus_gap=8.
+    let cinched = cinch_ropes_to_corridor(mut ropes, 100.0f32, 50.0f32, 120.0f32, 8.0f32, 1.0f32)
+    assert cinched == 3u32
+    // Midpoint particles of the 3 ropes must now be ordered & spaced near y = 42, 50, 58!
+    let y0 = ropes[0].ys_view()[6]
+    let y1 = ropes[1].ys_view()[6]
+    let y2 = ropes[2].ys_view()[6]
+    assert y0 < y1 && y1 < y2
+    assert std.f32.abs(y1 - 50.0f32) < 8.0f32
+
+    // Octilinear tidy with zero heap allocations produces strictly 0/45/90 segments.
+    let buf = PolylineBuffer.with_capacity(32u64)
+    let r0 = WireRope.new(0.0f32, 0.0f32, 140.0f32, 60.0f32, cfg)
+    assert r0.pin_waypoint(6u64, 80.0f32, 10.0f32)
+    let poly = zero_alloc_tidy_octilinear(r0, mut buf)
+    assert_valid_octilinear(buf, poly, 0.0f32, 0.0f32, 140.0f32, 60.0f32)
+}
+
+test "rope fuzz stability pinned invariance and octilinear angle soundness" (seed: u64, mut random: std.Tape) {
+    let sx = random.int_span(-300i64, 300i64).to_f64().to_f32()
+    let sy = random.int_span(-300i64, 300i64).to_f64().to_f32()
+    let dx = random.int_span(-300i64, 300i64).to_f64().to_f32()
+    let dy = random.int_span(-300i64, 300i64).to_f64().to_f32()
+    let segs = (random.pick(16u64) + 2u64).to_u32()
+    let cfg = RopeConfig {
+        segments: segs,
+        gravity: random.int_span(-400i64, 400i64).to_f64().to_f32(),
+        damping: 0.94f32,
+        stiffness_iters: 6u32,
+        slack_ratio: 1.05f32,
+        snap_angle_45: true,
+    }
+    let rope = WireRope.new(sx, sy, dx, dy, cfg)
+    if segs >= 4u32 && random.bool() {
+        let px = random.int_span(-200i64, 200i64).to_f64().to_f32()
+        let py = random.int_span(-200i64, 200i64).to_f64().to_f32()
+        let _ = rope.pin_waypoint((segs / 2u32).to_u64(), px, py)
+    }
+
+    for _ in 0u64..15u64 {
+        let dt = (random.pick(40u64) + 1u64).to_f64().to_f32() * 0.002f32
+        step_rope(mut rope, cfg, dt)
+    }
+
+    let xs = rope.xs_view()
+    let ys = rope.ys_view()
+    let last = xs.len() - 1u64
+    assert xs[0] == sx && ys[0] == sy
+    assert xs[last] == dx && ys[last] == dy
+    for i in 0u64..xs.len() {
+        assert std.f32.is_finite(xs[i]) && std.f32.is_finite(ys[i])
+    }
+
+    let buf = PolylineBuffer.with_capacity(32u64)
+    let oct = tidy_to_octilinear(rope, mut buf)
+    assert_valid_octilinear(buf, oct, sx, sy, dx, dy)
+}

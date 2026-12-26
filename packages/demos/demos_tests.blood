@@ -1,0 +1,293 @@
+// Failure-first and property tests for vein_demos flagship interactive worlds.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_cursors(mut sim: CrowdSim, dt_s: f32) {
+    sim.step_cursors(dt_s)
+}
+
+priv fn check_balanced_wgsl(src: str) -> bool {
+    let bytes: [u8] = src
+    let braces: i64 = 0
+    let parens: i64 = 0
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 123u8 { braces += 1 }       // '{'
+        else if b == 125u8 { braces -= 1 }  // '}'
+        else if b == 40u8 { parens += 1 }   // '('
+        else if b == 41u8 { parens -= 1 }   // ')'
+        if braces < 0 || parens < 0 {
+            return false
+        }
+    }
+    braces == 0 && parens == 0 && src.contains("fn vein_eval_surface")
+}
+
+test "cpu_demo fibonacci executes exact sequence through real logic gates" {
+    let cpu = CpuDemo.new(CpuProgram.Fibonacci)?
+    assert cpu.gate_count() >= 60u32
+
+    let want: [u8; 13] = [1u8, 1u8, 2u8, 3u8, 5u8, 8u8, 13u8, 21u8, 34u8, 55u8, 89u8, 144u8, 233u8]
+    for i in 0u64..13u64 {
+        let snap = cpu.step_cycle()?
+        assert snap.cycle == i + 1u64
+        assert snap.pc == (i + 1u64).to_u8()
+        assert snap.r0 == want[i]
+        assert snap.gate_signals.len() >= 24u64
+    }
+    // 144 + 233 = 377 -> wraps 8-bit to 121 with carry=true!
+    let prev_snap = cpu.snapshot()?
+    assert prev_snap.r0 == 233u8
+    assert prev_snap.r1 == 121u8
+
+    // BinaryCounter program counts 1, 2, 3, ..., 16 cleanly on the same gate hardware.
+    let counter = CpuDemo.new(CpuProgram.BinaryCounter)?
+    for k in 1u64..=16u64 {
+        let snap = counter.step_cycle()?
+        assert snap.r0 == k.to_u8()
+        assert snap.pc == k.to_u8()
+    }
+}
+
+test "cpu_demo builds 4-level zoomable chip lod tree" {
+    let lod = build_cpu_lod_tree()
+    assert lod.cluster_count() >= 60u32
+    assert lod.bus_count() >= 4u32
+
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(128u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(32u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let pol = LodPolicy.new(120.0f32, 0.0f32, 128u32)
+
+    // Die level (depth 0).
+    compute_lod_cut(lod, Camera64.new(5000.0, 5000.0, 0.01, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].depth == 0u16
+
+    // Block level (depth 1: Control / RegFile / ALU / ROM + inter-block buses).
+    compute_lod_cut(lod, Camera64.new(5000.0, 5000.0, 0.03, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 4u64
+    assert buses.len() >= 4u64
+
+    // Deep zoom into ALU gate/transistor level reaches depth 3.
+    compute_lod_cut(lod, Camera64.new(7500.0, 2500.0, 10.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    let max_depth: u16 = 0u16
+    for i in 0u64..items.len() {
+        if items[i].depth > max_depth {
+            max_depth = items[i].depth
+        }
+    }
+    assert max_depth == 3u16
+}
+
+test "shader_demo rejects cycles and missing outputs and compiles live wgsl" {
+    // Missing output rejected cleanly.
+    let empty = ShaderGraph.new()
+    let _ = empty.add_node(ShaderOp.ConstF32(1.0f32))
+    let r_empty = try compile_wgsl(empty)
+    assert r_empty is .Err(ShaderError.NoOutputNode)
+
+    // Cycle rejected cleanly.
+    let cyc = ShaderGraph.new()
+    let a = cyc.add_node(ShaderOp.ConstF32(1.0f32))
+    let b = cyc.add_node(ShaderOp.Add { a: a, b: a })
+    assert cyc.set_op(a, ShaderOp.Add { a: b, b: b })
+    let _ = cyc.add_node(ShaderOp.OutputColor { color: b })
+    let r_cyc = try compile_wgsl(cyc)
+    assert r_cyc is .Err(ShaderError.CycleDetected)
+
+    // Invalid node reference rejected cleanly.
+    let bad = ShaderGraph.new()
+    let _ = bad.add_node(ShaderOp.OutputColor { color: 99u32 })
+    let r_bad = try compile_wgsl(bad)
+    assert r_bad is .Err(ShaderError.InvalidNode(99u32))
+
+    // Default "Arterial Blood Surface" preset compiles to valid balanced WGSL and evaluates live.
+    let preset = arterial_blood_preset()
+    let wgsl1 = compile_wgsl(preset.graph)?
+    assert check_balanced_wgsl(wgsl1)
+    let c1 = eval_pixel(preset.graph, 0.35f32, 0.65f32, 1.25f32)?
+    assert std.f32.is_finite(c1.0) && std.f32.is_finite(c1.1) && std.f32.is_finite(c1.2)
+    // Arterial blood: red channel dominates green & blue!
+    assert c1.0 > c1.1 && c1.0 > c1.2
+
+    // Live parameter edit changes both compiled WGSL and CPU pixel color.
+    assert preset.graph.set_op(preset.blood_node, ShaderOp.BeerLambertBlood { depth: preset.depth_node, density: 4.5f32 })
+    let wgsl2 = compile_wgsl(preset.graph)?
+    assert check_balanced_wgsl(wgsl2)
+    assert wgsl2 != wgsl1
+    let c2 = eval_pixel(preset.graph, 0.35f32, 0.65f32, 1.25f32)?
+    assert c2.0 != c1.0 || c2.1 != c1.1 || c2.2 != c1.2
+}
+
+test "crowd_demo 2000 concurrent editors deterministic cycle-free and zero-alloc cursor step" {
+    let sim1 = CrowdSim.new(2000u32, 64u32, 42u64)
+    let sim2 = CrowdSim.new(2000u32, 64u32, 42u64)
+    assert sim1.editor_count() == 2000u32
+    assert sim1.coverage_cells() > 0u64
+
+    // Steady-state cursor kinematics step allocates zero heap bytes even at 2,000 editors.
+    zero_alloc_step_cursors(mut sim1, 0.016f32)
+    zero_alloc_step_cursors(mut sim2, 0.016f32)
+
+    // Full concurrent CRDT simulation steps with node moves, prop writes, and Kleppmann reparents.
+    for _ in 0u64..15u64 {
+        let ops1 = sim1.step(0.016f32)
+        let ops2 = sim2.step(0.016f32)
+        assert ops1 == ops2
+        assert ops1 > 0u32
+        assert !sim1.has_cycle()
+    }
+
+    assert sim1.total_ops() > 100u64
+    assert sim1.ops_per_sec() > 0.0
+    assert sim1.digest_hash() == sim2.digest_hash()
+
+    let cursors = sim1.cursors_view()
+    assert cursors.len() == 2000u64
+    let bw = sim1.board_width()
+    let bh = sim1.board_height()
+    for i in 0u64..cursors.len() {
+        let c = cursors[i]
+        assert std.f32.is_finite(c.x) && std.f32.is_finite(c.y)
+        assert c.x >= 0.0f32 && c.x <= bw
+        assert c.y >= 0.0f32 && c.y <= bh
+        assert c.editor_id == i.to_u32()
+    }
+}
+
+test "demos fuzz shader evaluation and crowd simulation invariants" (seed: u64, mut random: std.Tape) {
+    let preset = arterial_blood_preset()
+    let u = (random.pick(1000u64)).to_f64().to_f32() * 0.001f32
+    let v = (random.pick(1000u64)).to_f64().to_f32() * 0.001f32
+    let t = (random.pick(500u64)).to_f64().to_f32() * 0.05f32
+    let rgb = eval_pixel(preset.graph, u, v, t)?
+    assert std.f32.is_finite(rgb.0) && std.f32.is_finite(rgb.1) && std.f32.is_finite(rgb.2)
+
+    let n_ed = (random.pick(80u64) + 8u64).to_u32()
+    let sim = CrowdSim.new(n_ed, 24u32, seed + 1u64)
+    for _ in 0u64..8u64 {
+        let dt = (random.pick(50u64) + 1u64).to_f64().to_f32() * 0.002f32
+        let _ = sim.step(dt)
+        assert !sim.has_cycle()
+    }
+    let cs = sim.cursors_view()
+    assert cs.len() == n_ed.to_u64()
+    for i in 0u64..cs.len() {
+        assert cs[i].x >= 0.0f32 && cs[i].x <= sim.board_width()
+        assert cs[i].y >= 0.0f32 && cs[i].y <= sim.board_height()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_life(mut life: LifeCircuit) fails { vein.exec.ExecError } {
+    life.step_generation()?
+}
+
+priv fn life_oracle_step(grid: u64) -> u64 {
+    let next: u64 = 0u64
+    for r in 0u64..8u64 {
+        let rm = (r + 7u64) & 7u64
+        let rp = (r + 1u64) & 7u64
+        for c in 0u64..8u64 {
+            let cm = (c + 7u64) & 7u64
+            let cp = (c + 1u64) & 7u64
+            let idx = r * 8u64 + c
+            let count: u64 =
+                ((grid >> (rm * 8u64 + cm)) & 1u64)
+                + ((grid >> (rm * 8u64 + c)) & 1u64)
+                + ((grid >> (rm * 8u64 + cp)) & 1u64)
+                + ((grid >> (r * 8u64 + cm)) & 1u64)
+                + ((grid >> (r * 8u64 + cp)) & 1u64)
+                + ((grid >> (rp * 8u64 + cm)) & 1u64)
+                + ((grid >> (rp * 8u64 + c)) & 1u64)
+                + ((grid >> (rp * 8u64 + cp)) & 1u64)
+            let alive = ((grid >> idx) & 1u64) != 0u64
+            if count == 3u64 || (alive && count == 2u64) {
+                next |= (1u64 << idx)
+            }
+        }
+    }
+    next
+}
+
+priv fn translate_toroidal(grid: u64, dr: u64, dc: u64) -> u64 {
+    let out: u64 = 0u64
+    for r in 0u64..8u64 {
+        for c in 0u64..8u64 {
+            if ((grid >> (r * 8u64 + c)) & 1u64) != 0u64 {
+                let nr = (r + dr) & 7u64
+                let nc = (c + dc) & 7u64
+                out |= (1u64 << (nr * 8u64 + nc))
+            }
+        }
+    }
+    out
+}
+
+test "life_circuit real gate-level hardware matches oracle bit-for-bit and zero-alloc step" {
+    let life = LifeCircuit.new()?
+    assert life.gate_count() >= 1500u32
+    assert life.cell_gate_signals(64u32)? is .None
+
+    // 1. Glider translates diagonally (+1, +1) every 4 generations and matches oracle for 24 generations.
+    life.load_pattern(LifePattern.Glider)?
+    let g0 = life.read_grid_u64()?
+    let want = g0
+    assert g0 == life_pattern_bits(LifePattern.Glider)
+
+    // Probe internal gates of cell (1, 0) which has 2 live glider neighbors ((0,1) and (2,0)) or cell (1, 1) which has 5.
+    let .Some(probe) = life.cell_gate_signals(1u32 * 8u32 + 1u32)? else { assert false; return }
+    assert !probe.alive
+    // Cell (1,1) has 5 live neighbors in initial glider: (0,1), (1,2), (2,0), (2,1), (2,2) -> binary 0101 (s2=1, s0=1).
+    assert probe.s0 && !probe.s1 && probe.s2 && !probe.s3
+    assert !probe.is_2 && !probe.is_3 && !probe.next_alive
+
+    for gen in 1u64..=24u64 {
+        zero_alloc_step_life(mut life)?
+        want = life_oracle_step(want)
+        let got = life.read_grid_u64()?
+        assert got == want
+        assert life.generation() == gen
+        if gen == 4u64 {
+            assert got == translate_toroidal(g0, 1u64, 1u64)
+        }
+    }
+
+    // 2. Blinker, Toad, and R-Pentomino match oracle bit-for-bit across 24 real gate-clock generations each.
+    let pats: [LifePattern; 3] = [LifePattern.Blinker, LifePattern.Toad, LifePattern.RPentomino]
+    for pi in 0u64..3u64 {
+        life.load_pattern(pats[pi])?
+        let ref_g = life.read_grid_u64()?
+        for _ in 0u64..24u64 {
+            zero_alloc_step_life(mut life)?
+            ref_g = life_oracle_step(ref_g)
+            assert life.read_grid_u64()? == ref_g
+        }
+    }
+}
+
+test "life_circuit builds 4-level heterogeneous component lod tree" {
+    let lod = build_life_circuit_lod_tree()
+    assert lod.cluster_count() >= 1000u32
+    assert lod.bus_count() == 4u32
+
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(256u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let pol = LodPolicy.new(120.0f32, 0.0f32, 256u32)
+
+    // Depth 0: System Board shows all 4 heterogeneous component nodes + 4 inter-component buses.
+    compute_lod_cut(lod, Camera64.new(8000.0, 5000.0, 0.01, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 4u64
+    assert buses.len() == 4u64
+
+    // Deep zoom into Cell (0,0) inside the Silicon Array IC reaches CMOS Transistor level (depth 3).
+    compute_lod_cut(lod, Camera64.new(4400.0, 1200.0, 2.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    let max_depth: u16 = 0u16
+    for i in 0u64..items.len() {
+        if items[i].depth > max_depth {
+            max_depth = items[i].depth
+        }
+    }
+    assert max_depth == 3u16
+}

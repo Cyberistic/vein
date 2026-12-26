@@ -1,0 +1,734 @@
+namespace vein.graph
+
+/// Unified SoA Port->Net->Pin hypergraph store with VLSI CellDef flyweights and CoW overrides.
+pub struct GraphStore {
+    priv node_handles: HandleTable
+    priv port_handles: HandleTable
+    priv net_handles: HandleTable
+    priv pin_handles: HandleTable
+    priv cell_handles: HandleTable
+
+    priv nodes: NodeRecord.SoA
+    priv ports: PortRecord.SoA
+    priv nets: NetRecord.SoA
+    priv pins: PinRecord.SoA
+    priv cells: Vec<CellDef>
+
+    priv node_ports_list: Vec<Vec<PortId>>
+    priv node_children_list: Vec<Vec<NodeId>>
+    priv port_pins_list: Vec<Vec<PinId>>
+    priv net_pins_list: Vec<Vec<PinId>>
+
+    priv overrides: Map<OverrideKey, u64>
+    priv instance_override_keys: Vec<Vec<OverrideKey>>
+    priv current_epoch: u64
+}
+
+/// Create an empty GraphStore.
+pub fn GraphStore.new() -> GraphStore {
+    GraphStore {
+        node_handles: HandleTable.new(),
+        port_handles: HandleTable.new(),
+        net_handles: HandleTable.new(),
+        pin_handles: HandleTable.new(),
+        cell_handles: HandleTable.new(),
+        nodes: NodeRecord.SoA.new(),
+        ports: PortRecord.SoA.new(),
+        nets: NetRecord.SoA.new(),
+        pins: PinRecord.SoA.new(),
+        cells: [],
+        node_ports_list: [],
+        node_children_list: [],
+        port_pins_list: [],
+        net_pins_list: [],
+        overrides: Map.new<OverrideKey, u64>(),
+        instance_override_keys: [],
+        current_epoch: 0u64,
+    }
+}
+
+priv fn resolve_node(store: GraphStore, id: NodeId) -> u64 fails { GraphError } {
+    match store.node_handles.resolve(id.to_handle()) {
+        .Some(idx) => idx.to_u64(),
+        .None => fail .StaleNode(id),
+    }
+}
+
+priv fn resolve_port(store: GraphStore, id: PortId) -> u64 fails { GraphError } {
+    match store.port_handles.resolve(id.to_handle()) {
+        .Some(idx) => idx.to_u64(),
+        .None => fail .StalePort(id),
+    }
+}
+
+priv fn resolve_net(store: GraphStore, id: NetId) -> u64 fails { GraphError } {
+    match store.net_handles.resolve(id.to_handle()) {
+        .Some(idx) => idx.to_u64(),
+        .None => fail .StaleNet(id),
+    }
+}
+
+priv fn resolve_pin(store: GraphStore, id: PinId) -> u64 fails { GraphError } {
+    match store.pin_handles.resolve(id.to_handle()) {
+        .Some(idx) => idx.to_u64(),
+        .None => fail .StalePin(id),
+    }
+}
+
+priv fn resolve_cell(store: GraphStore, id: CellId) -> u64 fails { GraphError } {
+    match store.cell_handles.resolve(id.to_handle()) {
+        .Some(idx) => idx.to_u64(),
+        .None => fail .StaleCell(id),
+    }
+}
+
+priv fn alloc_handle(mut table: HandleTable) -> Handle fails { GraphError } {
+    try { table.allocate()? } catch { HandleError.CapacityExceeded => fail .CapacityExceeded }
+}
+
+priv fn detach_child_from_parent(mut store: GraphStore, parent: NodeId, child: NodeId) {
+    if store.node_handles.resolve(parent.to_handle()) is .Some(p_idx) {
+        let p = p_idx.to_u64()
+        let len = store.node_children_list[p].len()
+        for i in 0u64..len {
+            if store.node_children_list[p][i] == child {
+                let last = try { store.node_children_list[p].pop()? } catch { NotFound => child }
+                if i < store.node_children_list[p].len() {
+                    store.node_children_list[p][i] = last
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn would_create_node_cycle(store: GraphStore, node: NodeId, candidate_parent: NodeId) -> bool {
+    let cur = candidate_parent
+    let steps: u64 = 0u64
+    let limit = store.node_handles.live_count() + 1u64
+    while steps <= limit {
+        if cur == node { return true }
+        let idx = match store.node_handles.resolve(cur.to_handle()) {
+            .Some(i) => i.to_u64(),
+            .None => return false,
+        }
+        match store.nodes.parent[idx] {
+            .Some(next) => {
+                cur = next
+                steps += 1u64
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn cell_reaches(store: GraphStore, start: CellId, target: CellId) -> bool {
+    if start == target { return true }
+    let stack: Vec<CellId> = [start]
+    let visited: Set<CellId> = Set.new<CellId>()
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound => break }
+        if cur == target { return true }
+        if !visited.insert(cur) { continue }
+        if store.cell_handles.resolve(cur.to_handle()) is .Some(c_idx) {
+            for pn in store.cells[c_idx.to_u64()].proto_nodes {
+                if pn.child_cell is .Some(child) {
+                    if child == target { return true }
+                    stack.push(child)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Current topology/override revision epoch (monotonically incremented on mutations).
+pub fn GraphStore.epoch(store: GraphStore) -> u64 { store.current_epoch }
+/// Count of currently live nodes.
+pub fn GraphStore.node_count(store: GraphStore) -> u64 { store.node_handles.live_count() }
+/// Total allocated node slot count (dense upper bound for `NodeId.index`).
+pub fn GraphStore.node_slot_count(store: GraphStore) -> u32 { store.nodes.len().to_u32() }
+/// Count of currently live ports.
+pub fn GraphStore.port_count(store: GraphStore) -> u64 { store.port_handles.live_count() }
+/// Count of currently live nets.
+pub fn GraphStore.net_count(store: GraphStore) -> u64 { store.net_handles.live_count() }
+/// Count of currently live pins.
+pub fn GraphStore.pin_count(store: GraphStore) -> u64 { store.pin_handles.live_count() }
+/// Count of currently live cell definitions.
+pub fn GraphStore.cell_count(store: GraphStore) -> u64 { store.cell_handles.live_count() }
+/// Count of sparse per-instance property overrides currently stored.
+pub fn GraphStore.override_count(store: GraphStore) -> u64 { store.overrides.len() }
+
+/// Direct SoA column slice of node X origins.
+pub fn GraphStore.nodes_x_view(store: GraphStore) -> [f64] { store.nodes.x.view_of() }
+/// Direct SoA column slice of node Y origins.
+pub fn GraphStore.nodes_y_view(store: GraphStore) -> [f64] { store.nodes.y.view_of() }
+/// Direct SoA column slice of node widths.
+pub fn GraphStore.nodes_w_view(store: GraphStore) -> [f64] { store.nodes.w.view_of() }
+/// Direct SoA column slice of node heights.
+pub fn GraphStore.nodes_h_view(store: GraphStore) -> [f64] { store.nodes.h.view_of() }
+
+priv fn clamp_u16(n: u64) -> u16 {
+    if n >= 65535u64 { 65535u16 } else { n.to_u16() }
+}
+
+priv fn safe_origin(bounds: Aabb64) -> (f64, f64, f64, f64) {
+    if bounds.is_empty() { (0.0, 0.0, 0.0, 0.0) }
+    else { (bounds.min_x, bounds.min_y, bounds.width(), bounds.height()) }
+}
+
+/// Add a new node with bounds, optional parent, schema kind, and flags.
+pub fn GraphStore.add_node(
+    mut store: GraphStore,
+    bounds: Aabb64,
+    parent: Option<NodeId>,
+    kind: vein.schema.NodeKindId,
+    flags: u32,
+) -> NodeId fails { GraphError } {
+    if parent is .Some(p) {
+        let _p_idx = resolve_node(store, p)?
+    }
+    let h = alloc_handle(mut store.node_handles)?
+    let id = NodeId.from_handle(h)
+    let idx = h.index.to_u64()
+    let rect = safe_origin(bounds)
+    let rec = NodeRecord {
+        x: rect.0,
+        y: rect.1,
+        w: rect.2,
+        h: rect.3,
+        parent,
+        kind,
+        cell_def: .None,
+        flags,
+        alive: true,
+    }
+    if idx < store.nodes.len() {
+        try { store.nodes.set(idx, move rec)? } catch { NotFound => fail .StaleNode(id) }
+        store.node_ports_list[idx].clear()
+        store.node_children_list[idx].clear()
+        store.instance_override_keys[idx].clear()
+    } else {
+        store.nodes.push(move rec)
+        store.node_ports_list.push([])
+        store.node_children_list.push([])
+        store.instance_override_keys.push([])
+    }
+    if parent is .Some(p) {
+        let p_idx = resolve_node(store, p)?
+        store.node_children_list[p_idx].push(id)
+    }
+    store.current_epoch += 1u64
+    id
+}
+
+/// Read the hot SoA record for a live node.
+pub fn GraphStore.node_record(store: GraphStore, id: NodeId) -> NodeRecord fails { GraphError } {
+    let idx = resolve_node(store, id)?
+    NodeRecord {
+        x: store.nodes.x[idx],
+        y: store.nodes.y[idx],
+        w: store.nodes.w[idx],
+        h: store.nodes.h[idx],
+        parent: store.nodes.parent[idx],
+        kind: store.nodes.kind[idx],
+        cell_def: store.nodes.cell_def[idx],
+        flags: store.nodes.flags[idx],
+        alive: store.nodes.alive[idx],
+    }
+}
+
+/// Read the world-space `Aabb64` bounds for a live node.
+pub fn GraphStore.node_bounds(store: GraphStore, id: NodeId) -> Aabb64 fails { GraphError } {
+    let idx = resolve_node(store, id)?
+    let x = store.nodes.x[idx]
+    let y = store.nodes.y[idx]
+    Aabb64.new(x, y, x + store.nodes.w[idx], y + store.nodes.h[idx])
+}
+
+/// Update the world-space bounds of a live node.
+pub fn GraphStore.set_node_bounds(mut store: GraphStore, id: NodeId, bounds: Aabb64) fails { GraphError } {
+    let idx = resolve_node(store, id)?
+    let rect = safe_origin(bounds)
+    store.nodes.x[idx] = rect.0
+    store.nodes.y[idx] = rect.1
+    store.nodes.w[idx] = rect.2
+    store.nodes.h[idx] = rect.3
+    store.current_epoch += 1u64
+}
+
+/// Reparent a live node, rejecting stale handles and parent cycles.
+pub fn GraphStore.set_node_parent(
+    mut store: GraphStore,
+    id: NodeId,
+    new_parent: Option<NodeId>,
+) fails { GraphError } {
+    let idx = resolve_node(store, id)?
+    if new_parent is .Some(p) {
+        let _p_idx = resolve_node(store, p)?
+        if would_create_node_cycle(store, id, p) { fail .HierarchyCycle }
+    }
+    if store.nodes.parent[idx] is .Some(old_p) {
+        detach_child_from_parent(mut store, old_p, id)
+    }
+    store.nodes.parent[idx] = new_parent
+    if new_parent is .Some(p) {
+        let p_idx = resolve_node(store, p)?
+        store.node_children_list[p_idx].push(id)
+    }
+    store.current_epoch += 1u64
+}
+
+/// Borrowed slice of all live ports owned by `id`.
+pub fn GraphStore.node_ports(store: GraphStore, id: NodeId) -> [PortId] fails { GraphError } {
+    let idx = resolve_node(store, id)?
+    store.node_ports_list[idx].view_of()
+}
+
+/// Borrowed slice of all live child nodes parented under `id`.
+pub fn GraphStore.node_children(store: GraphStore, id: NodeId) -> [NodeId] fails { GraphError } {
+    let idx = resolve_node(store, id)?
+    store.node_children_list[idx].view_of()
+}
+
+/// Add a typed port to a live node.
+pub fn GraphStore.add_port(
+    mut store: GraphStore,
+    owner: NodeId,
+    spec: vein.schema.PortSpecId,
+    dir: vein.schema.PortDir,
+) -> PortId fails { GraphError } {
+    let owner_idx = resolve_node(store, owner)?
+    let h = alloc_handle(mut store.port_handles)?
+    let id = PortId.from_handle(h)
+    let idx = h.index.to_u64()
+    let node_slot = store.node_ports_list[owner_idx].len().to_u32()
+    let rec = PortRecord { owner, spec, dir, node_slot, alive: true }
+    if idx < store.ports.len() {
+        try { store.ports.set(idx, rec)? } catch { NotFound => fail .StalePort(id) }
+        store.port_pins_list[idx].clear()
+    } else {
+        store.ports.push(rec)
+        store.port_pins_list.push([])
+    }
+    store.node_ports_list[owner_idx].push(id)
+    store.current_epoch += 1u64
+    id
+}
+
+/// Read the metadata record for a live port.
+pub fn GraphStore.port_record(store: GraphStore, id: PortId) -> PortRecord fails { GraphError } {
+    let idx = resolve_port(store, id)?
+    PortRecord {
+        owner: store.ports.owner[idx],
+        spec: store.ports.spec[idx],
+        dir: store.ports.dir[idx],
+        node_slot: store.ports.node_slot[idx],
+        alive: store.ports.alive[idx],
+    }
+}
+
+/// Borrowed slice of all live pins attached to port `id`.
+pub fn GraphStore.port_pins(store: GraphStore, id: PortId) -> [PinId] fails { GraphError } {
+    let idx = resolve_port(store, id)?
+    store.port_pins_list[idx].view_of()
+}
+
+/// Create an empty hypergraph net.
+pub fn GraphStore.add_net(mut store: GraphStore, flags: u32) -> NetId fails { GraphError } {
+    let h = alloc_handle(mut store.net_handles)?
+    let id = NetId.from_handle(h)
+    let idx = h.index.to_u64()
+    let rec = NetRecord { flags, alive: true }
+    if idx < store.nets.len() {
+        try { store.nets.set(idx, rec)? } catch { NotFound => fail .StaleNet(id) }
+        store.net_pins_list[idx].clear()
+    } else {
+        store.nets.push(rec)
+        store.net_pins_list.push([])
+    }
+    store.current_epoch += 1u64
+    id
+}
+
+/// Borrowed slice of all live pins attached to net `id`.
+pub fn GraphStore.net_pins(store: GraphStore, id: NetId) -> [PinId] fails { GraphError } {
+    let idx = resolve_net(store, id)?
+    store.net_pins_list[idx].view_of()
+}
+
+/// Read the incidence record for a live pin.
+pub fn GraphStore.pin_record(store: GraphStore, id: PinId) -> PinRecord fails { GraphError } {
+    let idx = resolve_pin(store, id)?
+    PinRecord {
+        port: store.pins.port[idx],
+        net: store.pins.net[idx],
+        port_slot: store.pins.port_slot[idx],
+        net_slot: store.pins.net_slot[idx],
+        alive: store.pins.alive[idx],
+    }
+}
+
+/// Attach `port` to `net` in O(1), creating a new `PinId`. Rejects duplicate `(port, net)`.
+pub fn GraphStore.connect_pin(
+    mut store: GraphStore,
+    port: PortId,
+    net: NetId,
+) -> PinId fails { GraphError } {
+    let p_idx = resolve_port(store, port)?
+    let n_idx = resolve_net(store, net)?
+    for existing in store.port_pins_list[p_idx] {
+        let e_idx = existing.index.to_u64()
+        if store.pins.alive[e_idx] && store.pins.net[e_idx] == net {
+            fail .AlreadyConnected
+        }
+    }
+    let h = alloc_handle(mut store.pin_handles)?
+    let pin = PinId.from_handle(h)
+    let idx = h.index.to_u64()
+    let port_slot = store.port_pins_list[p_idx].len().to_u32()
+    let net_slot = store.net_pins_list[n_idx].len().to_u32()
+    let rec = PinRecord { port, net, port_slot, net_slot, alive: true }
+    if idx < store.pins.len() {
+        try { store.pins.set(idx, rec)? } catch { NotFound => fail .StalePin(pin) }
+    } else {
+        store.pins.push(rec)
+    }
+    store.port_pins_list[p_idx].push(pin)
+    store.net_pins_list[n_idx].push(pin)
+    store.current_epoch += 1u64
+    pin
+}
+
+/// Disconnect a live pin from both its port and net in O(1) via back-indexed swap-remove.
+pub fn GraphStore.disconnect_pin(mut store: GraphStore, pin: PinId) fails { GraphError } {
+    let idx = resolve_pin(store, pin)?
+    let port = store.pins.port[idx]
+    let net = store.pins.net[idx]
+    let p_slot = store.pins.port_slot[idx].to_u64()
+    let n_slot = store.pins.net_slot[idx].to_u64()
+
+    let p_idx = port.index.to_u64()
+    let p_last = try { store.port_pins_list[p_idx].pop()? } catch { NotFound => pin }
+    if p_slot < store.port_pins_list[p_idx].len() {
+        store.port_pins_list[p_idx][p_slot] = p_last
+        store.pins.port_slot[p_last.index.to_u64()] = p_slot.to_u32()
+    }
+
+    let n_idx = net.index.to_u64()
+    let n_last = try { store.net_pins_list[n_idx].pop()? } catch { NotFound => pin }
+    if n_slot < store.net_pins_list[n_idx].len() {
+        store.net_pins_list[n_idx][n_slot] = n_last
+        store.pins.net_slot[n_last.index.to_u64()] = n_slot.to_u32()
+    }
+
+    store.pins.alive[idx] = false
+    let _freed = store.pin_handles.free(pin.to_handle())
+    store.current_epoch += 1u64
+}
+
+/// Connect two live distinct ports as a binary 2-pin net (atomic; rejects `src_port == dst_port`).
+pub fn GraphStore.connect_ports(
+    mut store: GraphStore,
+    src_port: PortId,
+    dst_port: PortId,
+) -> NetId fails { GraphError } {
+    let _s = resolve_port(store, src_port)?
+    let _d = resolve_port(store, dst_port)?
+    if src_port == dst_port { fail .AlreadyConnected }
+    let net = store.add_net(0u32)?
+    let _p1 = store.connect_pin(src_port, net)?
+    let _p2 = store.connect_pin(dst_port, net)?
+    net
+}
+
+/// Validate `(src_port -> dst_port)` against `SchemaRegistry` and atomically create a 2-pin net.
+pub fn GraphStore.connect_ports_validated(
+    mut store: GraphStore,
+    reg: vein.schema.SchemaRegistry,
+    src_port: PortId,
+    dst_port: PortId,
+) -> (NetId, vein.schema.ConnectVerdict) fails { GraphError } {
+    let s_idx = resolve_port(store, src_port)?
+    let d_idx = resolve_port(store, dst_port)?
+    let s_links = clamp_u16(store.port_pins_list[s_idx].len())
+    let d_links = clamp_u16(store.port_pins_list[d_idx].len())
+    let verdict = reg.can_connect(store.ports.spec[s_idx], store.ports.spec[d_idx], s_links, d_links)
+    if verdict is .Rejected(err) {
+        fail .SchemaRejected(err)
+    }
+    let net = store.connect_ports(src_port, dst_port)?
+    (net, verdict)
+}
+
+/// Remove a live net, disconnecting all incident pins.
+pub fn GraphStore.remove_net(mut store: GraphStore, net: NetId) fails { GraphError } {
+    let idx = resolve_net(store, net)?
+    while !store.net_pins_list[idx].is_empty() {
+        let pin = store.net_pins_list[idx][store.net_pins_list[idx].len() - 1u64]
+        store.disconnect_pin(pin)?
+    }
+    store.nets.alive[idx] = false
+    let _freed = store.net_handles.free(net.to_handle())
+    store.current_epoch += 1u64
+}
+
+/// Remove a live port, disconnecting all incident pins and unlinking from its owner node.
+pub fn GraphStore.remove_port(mut store: GraphStore, port: PortId) fails { GraphError } {
+    let idx = resolve_port(store, port)?
+    while !store.port_pins_list[idx].is_empty() {
+        let pin = store.port_pins_list[idx][store.port_pins_list[idx].len() - 1u64]
+        store.disconnect_pin(pin)?
+    }
+    let owner = store.ports.owner[idx]
+    let slot = store.ports.node_slot[idx].to_u64()
+    if store.node_handles.resolve(owner.to_handle()) is .Some(o_idx) {
+        let o = o_idx.to_u64()
+        let last = try { store.node_ports_list[o].pop()? } catch { NotFound => port }
+        if slot < store.node_ports_list[o].len() {
+            store.node_ports_list[o][slot] = last
+            store.ports.node_slot[last.index.to_u64()] = slot.to_u32()
+        }
+    }
+    store.ports.alive[idx] = false
+    let _freed = store.port_handles.free(port.to_handle())
+    store.current_epoch += 1u64
+}
+
+/// Remove a live node, cascading removal of its ports/pins, detaching children, and reclaiming overrides.
+pub fn GraphStore.remove_node(mut store: GraphStore, node: NodeId) fails { GraphError } {
+    let idx = resolve_node(store, node)?
+    while !store.node_ports_list[idx].is_empty() {
+        let port = store.node_ports_list[idx][store.node_ports_list[idx].len() - 1u64]
+        store.remove_port(port)?
+    }
+    if store.nodes.parent[idx] is .Some(p) {
+        detach_child_from_parent(mut store, p, node)
+    }
+    for child in store.node_children_list[idx] {
+        if store.node_handles.resolve(child.to_handle()) is .Some(c_idx) {
+            store.nodes.parent[c_idx.to_u64()] = .None
+        }
+    }
+    store.node_children_list[idx].clear()
+    for ov_key in store.instance_override_keys[idx] {
+        let _removed = store.overrides.remove(ov_key)
+    }
+    store.instance_override_keys[idx].clear()
+    store.nodes.alive[idx] = false
+    store.nodes.parent[idx] = .None
+    store.nodes.cell_def[idx] = .None
+    let _freed = store.node_handles.free(node.to_handle())
+    store.current_epoch += 1u64
+}
+
+// --- VLSI CellDef Prototype DAG, Flyweight Instancing & Sparse CoW Overrides ---
+
+/// Create a reusable `CellDef` prototype with an initial local bounding box.
+pub fn GraphStore.create_cell(
+    mut store: GraphStore,
+    name: str,
+    bounds: Aabb64,
+) -> CellId fails { GraphError } {
+    let h = alloc_handle(mut store.cell_handles)?
+    let id = CellId.from_handle(h)
+    let idx = h.index.to_u64()
+    let def = CellDef {
+        name: name.clone(),
+        bounds,
+        proto_nodes: [],
+        proto_ports: [],
+        proto_nets: [],
+        alive: true,
+        rev: 1u32,
+    }
+    if idx < store.cells.len() {
+        store.cells[idx] = move def
+    } else {
+        store.cells.push(move def)
+    }
+    store.current_epoch += 1u64
+    id
+}
+
+/// Add a prototype node to `cell`, enforcing DAG acyclicity on nested `child_cell` references.
+pub fn GraphStore.add_proto_node(
+    mut store: GraphStore,
+    cell: CellId,
+    node: ProtoNode,
+) fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    for existing in store.cells[idx].proto_nodes {
+        if existing.local_id == node.local_id { fail .DuplicateProtoId(node.local_id) }
+    }
+    if node.child_cell is .Some(child) {
+        let _c = resolve_cell(store, child)?
+        if cell_reaches(store, child, cell) { fail .CellCycle }
+    }
+    store.cells[idx].bounds = store.cells[idx].bounds.union(node.bounds)
+    store.cells[idx].proto_nodes.push(node)
+    store.cells[idx].rev += 1u32
+    store.current_epoch += 1u64
+}
+
+/// Add a prototype port to `cell`, verifying its owner prototype node exists and its ID is unique.
+pub fn GraphStore.add_proto_port(
+    mut store: GraphStore,
+    cell: CellId,
+    port: ProtoPort,
+) fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    let _owner = find_proto_default(store.cells[idx], port.owner_local_node)?
+    for existing in store.cells[idx].proto_ports {
+        if existing.local_id == port.local_id { fail .DuplicateProtoId(port.local_id) }
+    }
+    store.cells[idx].proto_ports.push(port)
+    store.cells[idx].rev += 1u32
+    store.current_epoch += 1u64
+}
+
+/// Add an internal prototype net to `cell`, verifying its ID is unique and every pin port exists.
+pub fn GraphStore.add_proto_net(
+    mut store: GraphStore,
+    cell: CellId,
+    move net: ProtoNet,
+) fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    for existing in store.cells[idx].proto_nets {
+        if existing.local_id == net.local_id { fail .DuplicateProtoId(net.local_id) }
+    }
+    for pid in net.pin_ports {
+        let found = for pp in store.cells[idx].proto_ports {
+            if pp.local_id == pid { break true }
+        } else { false }
+        if !found { fail .UnknownProtoPort(pid) }
+    }
+    store.cells[idx].proto_nets.push(move net)
+    store.cells[idx].rev += 1u32
+    store.current_epoch += 1u64
+}
+
+/// Read the local bounding box of a live `CellDef`.
+pub fn GraphStore.cell_bounds(store: GraphStore, cell: CellId) -> Aabb64 fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    store.cells[idx].bounds
+}
+
+/// Borrowed slice of prototype nodes in a live `CellDef`.
+pub fn GraphStore.cell_proto_nodes(store: GraphStore, cell: CellId) -> [ProtoNode] fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    store.cells[idx].proto_nodes.view_of()
+}
+
+/// Borrowed slice of prototype ports in a live `CellDef`.
+pub fn GraphStore.cell_proto_ports(store: GraphStore, cell: CellId) -> [ProtoPort] fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    store.cells[idx].proto_ports.view_of()
+}
+
+/// Borrowed slice of prototype nets in a live `CellDef`.
+pub fn GraphStore.cell_proto_nets(store: GraphStore, cell: CellId) -> [ProtoNet] fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    store.cells[idx].proto_nets.view_of()
+}
+
+/// Revision counter of a live `CellDef`.
+pub fn GraphStore.cell_rev(store: GraphStore, cell: CellId) -> u32 fails { GraphError } {
+    let idx = resolve_cell(store, cell)?
+    store.cells[idx].rev
+}
+
+/// Instantiate a `CellDef` flyweight at `origin` without duplicating internal prototype topology.
+pub fn GraphStore.instantiate_cell(
+    mut store: GraphStore,
+    cell: CellId,
+    origin: Vec2d,
+    parent: Option<NodeId>,
+    kind: vein.schema.NodeKindId,
+    flags: u32,
+) -> NodeId fails { GraphError } {
+    let c_idx = resolve_cell(store, cell)?
+    let cb = store.cells[c_idx].bounds
+    let world_bounds = if cb.is_empty() {
+        Aabb64.new(origin.x, origin.y, origin.x, origin.y)
+    } else {
+        Aabb64.new(origin.x + cb.min_x, origin.y + cb.min_y, origin.x + cb.max_x, origin.y + cb.max_y)
+    }
+    let id = store.add_node(world_bounds, parent, kind, flags)?
+    store.nodes.cell_def[id.index.to_u64()] = .Some(cell)
+    id
+}
+
+priv fn find_proto_default(cell: CellDef, local_node_id: u32) -> u64 fails { GraphError } {
+    for pn in cell.proto_nodes {
+        if pn.local_id == local_node_id { return pn.default_val }
+    }
+    fail .UnknownProtoNode(local_node_id)
+}
+
+/// Record a sparse copy-on-write property override on one cell instance without affecting siblings.
+pub fn GraphStore.set_instance_override(
+    mut store: GraphStore,
+    instance: NodeId,
+    local_node_id: u32,
+    prop_id: u32,
+    value: u64,
+) fails { GraphError } {
+    let idx = resolve_node(store, instance)?
+    let cell = match store.nodes.cell_def[idx] {
+        .Some(c) => c,
+        .None => fail .NotACellInstance,
+    }
+    let c_idx = resolve_cell(store, cell)?
+    let _def_val = find_proto_default(store.cells[c_idx], local_node_id)?
+    let key = OverrideKey { instance, local_node_id, prop_id }
+    if !store.overrides.contains(key) {
+        store.instance_override_keys[idx].push(key)
+    }
+    store.overrides.insert(key, value)
+    store.current_epoch += 1u64
+}
+
+/// Remove a sparse property override on an instance, reverting it to the prototype default.
+pub fn GraphStore.clear_instance_override(
+    mut store: GraphStore,
+    instance: NodeId,
+    local_node_id: u32,
+    prop_id: u32,
+) -> bool fails { GraphError } {
+    let idx = resolve_node(store, instance)?
+    let key = OverrideKey { instance, local_node_id, prop_id }
+    if store.overrides.remove(key) is .None { return false }
+    let len = store.instance_override_keys[idx].len()
+    for i in 0u64..len {
+        if store.instance_override_keys[idx][i] == key {
+            let last = try { store.instance_override_keys[idx].pop()? } catch { NotFound => key }
+            if i < store.instance_override_keys[idx].len() { store.instance_override_keys[idx][i] = last }
+            break
+        }
+    }
+    store.current_epoch += 1u64
+    true
+}
+
+/// Resolve the effective value of `(local_node_id, prop_id)` on `instance` (override or prototype default).
+pub fn GraphStore.get_effective_val(
+    store: GraphStore,
+    instance: NodeId,
+    local_node_id: u32,
+    prop_id: u32,
+) -> u64 fails { GraphError } {
+    let idx = resolve_node(store, instance)?
+    let cell = match store.nodes.cell_def[idx] {
+        .Some(c) => c,
+        .None => fail .NotACellInstance,
+    }
+    let c_idx = resolve_cell(store, cell)?
+    let default_val = find_proto_default(store.cells[c_idx], local_node_id)?
+    let key = OverrideKey { instance, local_node_id, prop_id }
+    match store.overrides.lookup(key) {
+        .Some(v) => v,
+        .None => default_val,
+    }
+}

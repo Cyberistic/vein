@@ -1,0 +1,356 @@
+namespace vein.exec
+
+// Failure-first and property fuzz tests for ExecIR v2:
+// 1. Real Bryant MOSSIM/COSMOS Switch-Level CMOS Transistor Simulator
+//    (strength lattice, bidirectional channels, exhaustive 4-state CMOS NOT/NAND2/NOR2/XOR2,
+//    short-circuit contention X & open-transistor fault injection, transistor-vs-gate fuzzer).
+// 2. Deterministic Time-Travel & Causal Trace (`TraceHistory`)
+//    (sparse deltas, causal edge blame attribution, fault injection + baseline diff,
+//    and random forward/backward scrub exact parity fuzzer).
+
+priv fn sw_bit(i: u64) -> LogicBit {
+    match i {
+        0 => .Zero
+        1 => .One
+        2 => .Z
+        _ => .X
+    }
+}
+
+priv fn sw_ref_not(a: LogicBit) -> LogicBit {
+    match a { .Zero => .One, .One => .Zero, _ => .X }
+}
+
+priv fn sw_ref_nand(a: LogicBit, b: LogicBit) -> LogicBit {
+    if a == .Zero || b == .Zero { return .One }
+    if a == .One && b == .One { return .Zero }
+    .X
+}
+
+priv fn sw_ref_nor(a: LogicBit, b: LogicBit) -> LogicBit {
+    if a == .One || b == .One { return .Zero }
+    if a == .Zero && b == .Zero { return .One }
+    .X
+}
+
+priv fn sw_ref_xor(a: LogicBit, b: LogicBit) -> LogicBit {
+    match (a, b) {
+        (.Zero, .Zero) | (.One, .One) => .Zero
+        (.Zero, .One) | (.One, .Zero) => .One
+        _ => .X
+    }
+}
+
+// ============================================================================
+// 1. Switch-Level CMOS MOSFET Simulator Tests
+// ============================================================================
+
+test "switch MOSFET simulator rejects invalid nets/mosfets and enforces strength lattice" {
+    let net = CmosNet.new()
+    assert (try net.net_val(999)).err() == .Some(.InvalidNet(999))
+    assert (try net.set_input(999, .One)).err() == .Some(.InvalidNet(999))
+    assert (try net.cut_mosfet(42)).err() == .Some(.InvalidMosfet(42))
+    assert (try net.add_mosfet(.Nmos, 999, net.gnd_net(), net.vdd_net(), .Strong)).err() == .Some(.InvalidNet(999))
+
+    // Strength lattice: Supply > Strong > Weak > HighZ; equal-strength opposite drives => X.
+    let s0 = SwitchNodeVal { bit: .Zero, strength: .Strong }
+    let s1 = SwitchNodeVal { bit: .One, strength: .Strong }
+    let w1 = SwitchNodeVal { bit: .One, strength: .Weak }
+    let sup1 = SwitchNodeVal { bit: .One, strength: .Supply }
+    let hz = SwitchNodeVal { bit: .Z, strength: .HighZ }
+
+    assert resolve_drive(hz, w1) == w1
+    assert resolve_drive(s0, w1) == s0
+    assert resolve_drive(s0, sup1) == sup1
+    assert resolve_drive(s0, s1) == SwitchNodeVal { bit: .X, strength: .Strong }
+}
+
+test "switch MOSFET channels conduct bidirectionally when gate is active" {
+    let net = CmosNet.new()
+    let g = net.add_input(.One)
+    let a = net.add_net()
+    let b = net.add_net()
+    // Connect NMOS between a and b, drive b -> observe on a (reverse direction!).
+    let _m = net.add_mosfet(.Nmos, g, a, b, .Strong)?
+    net.set_fault_short(b, .Zero, .Strong)?
+    let _iters = net.settle(32)?
+    assert net.net_bit(a)? == .Zero
+
+    // Turn gate off -> a floats back to HighZ.
+    net.set_input(g, .Zero)?
+    let _iters2 = net.settle(32)?
+    assert net.net_bit(a)? == .Z
+}
+
+test "real CMOS transistor gates (NOT, NAND2, NOR2, XOR2) match exhaustive IEEE-1364 4-state truth tables" {
+    // 1. CMOS NOT (2 transistors) across all 4 states.
+    let net_not = CmosNet.new()
+    let in_a = net_not.add_input(.Zero)
+    let out_not = build_cmos_not(mut net_not, in_a)?
+    assert net_not.mosfet_count() == 2
+    for i in 0..4u64 {
+        let a = sw_bit(i)
+        net_not.set_input(in_a, a)?
+        let _it = net_not.settle(32)?
+        assert net_not.net_bit(out_not)? == sw_ref_not(a)
+    }
+
+    // 2. CMOS NAND2 (4 transistors) across all 16 pairs (incl. NAND(0, X) == 1!).
+    let net_nand = CmosNet.new()
+    let na = net_nand.add_input(.Zero)
+    let nb = net_nand.add_input(.Zero)
+    let out_nand = build_cmos_nand2(mut net_nand, na, nb)?
+    assert net_nand.mosfet_count() == 4
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            let a = sw_bit(i)
+            let b = sw_bit(j)
+            net_nand.set_input(na, a)?
+            net_nand.set_input(nb, b)?
+            let _it = net_nand.settle(32)?
+            assert net_nand.net_bit(out_nand)? == sw_ref_nand(a, b)
+        }
+    }
+
+    // 3. CMOS NOR2 (4 transistors) across all 16 pairs (incl. NOR(1, X) == 0!).
+    let net_nor = CmosNet.new()
+    let oa = net_nor.add_input(.Zero)
+    let ob = net_nor.add_input(.Zero)
+    let out_nor = build_cmos_nor2(mut net_nor, oa, ob)?
+    assert net_nor.mosfet_count() == 4
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            let a = sw_bit(i)
+            let b = sw_bit(j)
+            net_nor.set_input(oa, a)?
+            net_nor.set_input(ob, b)?
+            let _it = net_nor.settle(32)?
+            assert net_nor.net_bit(out_nor)? == sw_ref_nor(a, b)
+        }
+    }
+
+    // 4. CMOS XOR2 (12 transistors) across all 16 pairs.
+    let net_xor = CmosNet.new()
+    let xa = net_xor.add_input(.Zero)
+    let xb = net_xor.add_input(.Zero)
+    let out_xor = build_cmos_xor2(mut net_xor, xa, xb)?
+    assert net_xor.mosfet_count() == 12
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            let a = sw_bit(i)
+            let b = sw_bit(j)
+            net_xor.set_input(xa, a)?
+            net_xor.set_input(xb, b)?
+            let _it = net_xor.settle(64)?
+            assert net_xor.net_bit(out_xor)? == sw_ref_xor(a, b)
+        }
+    }
+}
+
+test "CMOS fault injection produces physical contention X on short and Z on cut transistor" {
+    let net = CmosNet.new()
+    let a = net.add_input(.Zero)
+    let y = build_cmos_not(mut net, a)?
+    let _it0 = net.settle(32)?
+    assert net.net_bit(y)? == .One
+
+    // Inject Strong short-to-GND while PMOS pulls y Strong-to-VDD -> real physical contention X!
+    net.set_fault_short(y, .Zero, .Strong)?
+    let _it1 = net.settle(32)?
+    assert net.net_bit(y)? == .X
+
+    // Clear short -> recovers cleanly to One.
+    net.clear_fault(y)?
+    let _it2 = net.settle(32)?
+    assert net.net_bit(y)? == .One
+
+    // Cut the PMOS pull-up transistor (index 0) while input a = 0 (NMOS off) -> output floats Z!
+    net.cut_mosfet(0)?
+    let _it3 = net.settle(32)?
+    assert net.net_bit(y)? == .Z
+}
+
+test "fuzz 2-stage real CMOS transistor network matches Val64 gate-level oracle" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    // Build a 2-stage transistor circuit: y0 = op0(a, b), y1 = op1(y0, c), out = NOT(y1)
+    let net = CmosNet.new()
+    let a_b = sw_bit(t.pick(4))
+    let b_b = sw_bit(t.pick(4))
+    let c_b = sw_bit(t.pick(4))
+    let na = net.add_input(a_b)
+    let nb = net.add_input(b_b)
+    let nc = net.add_input(c_b)
+
+    let op0 = t.pick(3)
+    let y0 = match op0 {
+        0 => build_cmos_nand2(mut net, na, nb)?
+        1 => build_cmos_nor2(mut net, na, nb)?
+        _ => build_cmos_xor2(mut net, na, nb)?
+    }
+    let op1 = t.pick(3)
+    let y1 = match op1 {
+        0 => build_cmos_nand2(mut net, y0, nc)?
+        1 => build_cmos_nor2(mut net, y0, nc)?
+        _ => build_cmos_xor2(mut net, y0, nc)?
+    }
+    let out = build_cmos_not(mut net, y1)?
+    let _it = net.settle(64)?
+
+    // Compare against Val64 gate-level algebra.
+    let va = Val64.splat(a_b)
+    let vb = Val64.splat(b_b)
+    let vc = Val64.splat(c_b)
+    let g0 = match op0 {
+        0 => Val64.nand(va, vb)
+        1 => Val64.nor(va, vb)
+        _ => Val64.xor(va, vb)
+    }
+    let g1 = match op1 {
+        0 => Val64.nand(g0, vc)
+        1 => Val64.nor(g0, vc)
+        _ => Val64.xor(g0, vc)
+    }
+    let gout = Val64.not(g1)
+    assert net.net_bit(out)? == gout.lane(0)
+}
+
+// ============================================================================
+// 2. Deterministic Time-Travel & Causal Trace Tests
+// ============================================================================
+
+test "TraceHistory rejects out-of-range ticks and blames exact causal chain" {
+    let g = ReactiveGraph.new()
+    let x = g.add_input(2.0)?
+    let y = g.add_input(10.0)?
+    let k = g.add_const(3.0)?
+    let a = g.add_binary(.Mul, x, k)?     // depends on x
+    let b = g.add_binary(.Add, y, k)?     // depends on y (unchanged on tick 1)
+    let out = g.add_binary(.Add, a, b)?   // depends on a & b
+    g.compile()?
+
+    let tr = TraceHistory.capture_initial(g)?
+    assert tr.tick_count() == 0
+    assert (try tr.scrub_to(mut g, 5)).err() == .Some(.InvalidTick(5))
+    assert (try tr.blame_causes(1, out)).err() == .Some(.InvalidTick(1))
+
+    // Tick 1: change ONLY x from 2 -> 5. Causal blame for `out` must contain (x->a) and (a->out), NOT (y->b)!
+    g.set_input(x, 5.0)?
+    let t1 = tr.step_and_record(mut g)?
+    assert t1 == 1
+    assert g.value(out)? == 28.0
+
+    let causes = tr.blame_causes(t1, out)?
+    let saw_xa = false
+    let saw_aout = false
+    let saw_yb = false
+    for i in 0..causes.len() {
+        let cl = causes[i]
+        if cl.src_node == x && cl.dst_node == a { saw_xa = true }
+        if cl.src_node == a && cl.dst_node == out { saw_aout = true }
+        if cl.src_node == y || cl.src_node == b { saw_yb = true }
+    }
+    assert saw_xa && saw_aout && !saw_yb
+
+    // Tick 2: change y from 10 -> 20.
+    g.set_input(y, 20.0)?
+    let t2 = tr.step_and_record(mut g)?
+    assert t2 == 2 && g.value(out)? == 38.0
+
+    // Scrub back to tick 1 -> tick 0 -> tick 2 and verify exact values!
+    tr.scrub_to(mut g, 1)?
+    assert g.value(x)? == 5.0 && g.value(y)? == 10.0 && g.value(out)? == 28.0
+    tr.scrub_to(mut g, 0)?
+    assert g.value(x)? == 2.0 && g.value(y)? == 10.0 && g.value(out)? == 19.0
+    tr.scrub_to(mut g, 2)?
+    assert g.value(x)? == 5.0 && g.value(y)? == 20.0 && g.value(out)? == 38.0
+}
+
+test "TraceHistory inject_fault and diff_from_baseline isolate downstream impact cleanly" {
+    let g = ReactiveGraph.new()
+    let x = g.add_input(4.0)?
+    let k2 = g.add_const(2.0)?
+    let k10 = g.add_const(10.0)?
+    let mid = g.add_binary(.Mul, x, k2)?      // baseline = 8.0
+    let out = g.add_binary(.Add, mid, k10)?   // baseline = 18.0
+    let side = g.add_binary(.Add, x, k10)?    // baseline = 14.0 (not downstream of mid!)
+    g.compile()?
+
+    let tr = TraceHistory.capture_initial(g)?
+
+    // Inject fault forcing mid = 100.0 -> out becomes 110.0 while side stays 14.0!
+    tr.inject_fault(mut g, mid, 100.0)?
+    assert g.value(mid)? == 100.0
+    assert g.value(out)? == 110.0
+    assert g.value(side)? == 14.0
+
+    let diffs = tr.diff_from_baseline(g)?
+    assert diffs.len() == 2
+    let saw_mid = false
+    let saw_out = false
+    for i in 0..diffs.len() {
+        let d = diffs[i]
+        if d.node == mid && d.baseline_val == 8.0 && d.faulted_val == 100.0 { saw_mid = true }
+        if d.node == out && d.baseline_val == 18.0 && d.faulted_val == 110.0 { saw_out = true }
+    }
+    assert saw_mid && saw_out
+
+    // Clearing faults restores exact baseline!
+    tr.clear_faults(mut g)?
+    assert g.value(mid)? == 8.0 && g.value(out)? == 18.0
+    assert tr.diff_from_baseline(g)?.is_empty()
+}
+
+test "fuzz TraceHistory random forward/backward scrub_to matches ground-truth tick snapshots bit-for-bit" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let g = ReactiveGraph.new()
+    let ids: Vec<NodeId> = []
+    let n_in = t.uint_span(2, 4)
+    for _ in 0..n_in {
+        let init = (t.uint_span(0, 20).to_i64() - 10).to_f64()
+        ids.push(g.add_input(init)?)
+    }
+    let n_op = t.uint_span(4, 10)
+    for _ in 0..n_op {
+        let cur = ids.len()
+        let a = ids[t.uint_span(0, cur - 1)]
+        let b = ids[t.uint_span(0, cur - 1)]
+        let id = match t.pick(4) {
+            0 => g.add_binary(.Add, a, b)?
+            1 => g.add_binary(.Sub, a, b)?
+            2 => g.add_binary(.Mul, a, b)?
+            _ => g.add_binary(.CompareGt, a, b)?
+        }
+        ids.push(id)
+    }
+    g.compile()?
+
+    let tr = TraceHistory.capture_initial(g)?
+    let snapshots: Vec<Vec<u64>> = []
+
+    // Capture tick 0 ground truth.
+    let s0: Vec<u64> = []
+    for i in 0..ids.len() { s0.push(g.value(ids[i])?.to_bits()) }
+    snapshots.push(move s0)
+
+    // Record 10 random ticks.
+    let total_ticks: u64 = 10
+    for _ in 0..total_ticks {
+        let idx = t.uint_span(0, n_in - 1)
+        let nv = (t.uint_span(0, 20).to_i64() - 10).to_f64()
+        g.set_input(ids[idx], nv)?
+        let _tk = tr.step_and_record(mut g)?
+        let snap: Vec<u64> = []
+        for i in 0..ids.len() { snap.push(g.value(ids[i])?.to_bits()) }
+        snapshots.push(move snap)
+    }
+
+    // Scrub randomly forward & backward 16 times and verify 100% bit-exact parity!
+    for _ in 0..16u64 {
+        let target = t.uint_span(0, total_ticks)
+        tr.scrub_to(mut g, target)?
+        assert tr.current_tick() == target
+        for i in 0..ids.len() {
+            assert g.value(ids[i])?.to_bits() == snapshots[target][i]
+        }
+    }
+}

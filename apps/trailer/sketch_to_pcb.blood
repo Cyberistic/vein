@@ -1,0 +1,1085 @@
+/// Sketch to PCB. One unbroken MetalRT shot: freehand engineering sketch -> laser compile ->
+/// Capacity-Mesh 45-deg copper PCB -> staggered 3D hardware extrusion -> live signal hero orbit.
+/// Stage coordinates: 960 x 540 points (Retina2x -> 1920 x 1080 px @ 30 fps, 12.0 s).
+namespace bloodshot.sketch_to_pcb
+
+priv const DURATION_MS: u64 = 12000
+priv const BOARD_W: f32 = 5.6
+priv const BOARD_D: f32 = 2.8
+priv const PAPER_W: f32 = 6.6
+priv const PAPER_D: f32 = 3.6
+priv const N_STRIPS: u64 = 44u64
+
+priv const INK_WHITE: ui.Color = ui.Color.srgb(245u8, 247u8, 252u8, 1.0)
+priv const INK_MUTED: ui.Color = ui.Color.srgb(176u8, 188u8, 208u8, 1.0)
+priv const INK_CYAN: ui.Color = ui.Color.srgb(103u8, 232u8, 249u8, 1.0)
+priv const INK_GOLD: ui.Color = ui.Color.srgb(252u8, 211u8, 77u8, 1.0)
+priv const INK_RUBY: ui.Color = ui.Color.srgb(244u8, 63u8, 94u8, 1.0)
+priv const GLASS_TINT: ui.Color = ui.Color.srgb(10u8, 14u8, 22u8, 0.86)
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn sec(p: bloodshot.V3, r: f32) -> bloodshot.Sweep3D { bloodshot.section3d(p, r, r) }
+priv fn dist3(a: bloodshot.V3, b: bloodshot.V3) -> f32 {
+    let d = a.sub(b)
+    std.f32.sqrt(d.dot(d))
+}
+priv fn mix_f(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn mix_v(a: bloodshot.V3, b: bloodshot.V3, t: f32) -> bloodshot.V3 {
+    v(mix_f(a.x, b.x, t), mix_f(a.y, b.y, t), mix_f(a.z, b.z, t))
+}
+priv fn smooth01(x: f32) -> f32 {
+    let u = ui.clamp01(x)
+    u * u * (3.0 - 2.0 * u)
+}
+priv fn smoother01(x: f32) -> f32 {
+    let u = ui.clamp01(x)
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+priv fn spring_pop(x: f32) -> f32 {
+    let u = ui.clamp01(x)
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    // Snappy mechanical spring with 6% tactile overshoot
+    let e = std.f32.exp(-6.5 * u)
+    let w = std.f32.cos(10.5 * u)
+    let raw = 1.0 - e * w
+    raw / (1.0 - std.f32.exp(-6.5) * std.f32.cos(10.5))
+}
+priv fn hash01(x: i32, y: i32) -> f32 {
+    let s = std.f32.sin(x.to_f32() * 12.9898 + y.to_f32() * 78.233) * 43758.5453
+    s - std.f32.floor(s)
+}
+
+// ============================================================================
+// PROCEDURAL RGBA8 TEXTURE RASTERIZER (Drafting Paper, PCB Silkscreen, RF Shield)
+// ============================================================================
+
+priv fn put_px(mut buf: Vec<u8>, w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32) {
+    if x < 0 || x >= w || y < 0 || y >= h { return }
+    let idx = ((y * w + x) * 4).to_u64()
+    let ia = 1.0 - a
+    buf[idx] = (buf[idx].to_f32() * ia + r.to_f32() * a).to_u8()
+    buf[idx + 1u64] = (buf[idx + 1u64].to_f32() * ia + g.to_f32() * a).to_u8()
+    buf[idx + 2u64] = (buf[idx + 2u64].to_f32() * ia + b.to_f32() * a).to_u8()
+    buf[idx + 3u64] = 255u8
+}
+
+priv fn draw_rect_outline(
+    mut buf: Vec<u8>, w: i32, h: i32,
+    x0: i32, y0: i32, x1: i32, y1: i32,
+    thick: i32, r: u8, g: u8, b: u8, a: f32,
+) {
+    for t in 0..thick {
+        for x in x0..(x1 + 1) {
+            put_px(mut buf, w, h, x, y0 + t, r, g, b, a)
+            put_px(mut buf, w, h, x, y1 - t, r, g, b, a)
+        }
+        for y in y0..(y1 + 1) {
+            put_px(mut buf, w, h, x0 + t, y, r, g, b, a)
+            put_px(mut buf, w, h, x1 - t, y, r, g, b, a)
+        }
+    }
+}
+
+priv fn draw_line(
+    mut buf: Vec<u8>, w: i32, h: i32,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    thick: i32, jitter: f32, r: u8, g: u8, b: u8, a: f32,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    let steps = (len * 1.4).to_i32() + 1
+    for i in 0..(steps + 1) {
+        let u = i.to_f32() / steps.to_f32()
+        let jx = if jitter > 0.0 { std.f32.sin(u * 17.0 + x0 * 0.13) * jitter } else { 0.0 }
+        let jy = if jitter > 0.0 { std.f32.cos(u * 13.0 + y0 * 0.17) * jitter } else { 0.0 }
+        let px = (x0 + dx * u + jx).to_i32()
+        let py = (y0 + dy * u + jy).to_i32()
+        let rad = thick / 2
+        for oy in (-rad)..(rad + 1) {
+            for ox in (-rad)..(rad + 1) {
+                put_px(mut buf, w, h, px + ox, py + oy, r, g, b, a)
+            }
+        }
+    }
+}
+
+priv fn draw_circle(
+    mut buf: Vec<u8>, w: i32, h: i32,
+    cx: i32, cy: i32, rad: i32,
+    r: u8, g: u8, b: u8, a: f32,
+) {
+    let r2 = rad * rad
+    for oy in (-rad)..(rad + 1) {
+        for ox in (-rad)..(rad + 1) {
+            if ox * ox + oy * oy <= r2 {
+                put_px(mut buf, w, h, cx + ox, cy + oy, r, g, b, a)
+            }
+        }
+    }
+}
+
+// Compact 3x5 pixel glyph bitmap for crisp silkscreen & laser-etched markings
+priv fn glyph_bits(ch: u8) -> u32 {
+    match ch {
+        65u8 => 0b010_101_111_101_101u32 // A
+        66u8 => 0b110_101_110_101_110u32 // B
+        67u8 => 0b011_100_100_100_011u32 // C
+        68u8 => 0b110_101_101_101_110u32 // D
+        69u8 => 0b111_100_110_100_111u32 // E
+        70u8 => 0b111_100_110_100_100u32 // F
+        71u8 => 0b011_100_101_101_011u32 // G
+        72u8 => 0b101_101_111_101_101u32 // H
+        73u8 => 0b111_010_010_010_111u32 // I
+        74u8 => 0b001_001_001_101_010u32 // J
+        75u8 => 0b101_101_110_101_101u32 // K
+        76u8 => 0b100_100_100_100_111u32 // L
+        77u8 => 0b101_111_111_101_101u32 // M
+        78u8 => 0b110_101_101_101_101u32 // N
+        79u8 => 0b010_101_101_101_010u32 // O
+        80u8 => 0b110_101_110_100_100u32 // P
+        82u8 => 0b110_101_110_101_101u32 // R
+        83u8 => 0b011_100_010_001_110u32 // S
+        84u8 => 0b111_010_010_010_010u32 // T
+        85u8 => 0b101_101_101_101_111u32 // U
+        86u8 => 0b101_101_101_101_010u32 // V
+        87u8 => 0b101_101_111_111_101u32 // W
+        88u8 => 0b101_101_010_101_101u32 // X
+        90u8 => 0b111_001_010_100_111u32 // Z
+        48u8 => 0b111_101_101_101_111u32 // 0
+        49u8 => 0b010_110_010_010_111u32 // 1
+        50u8 => 0b110_001_010_100_111u32 // 2
+        51u8 => 0b110_001_010_001_110u32 // 3
+        52u8 => 0b101_101_111_001_001u32 // 4
+        53u8 => 0b111_100_110_001_110u32 // 5
+        54u8 => 0b011_100_111_101_111u32 // 6
+        56u8 => 0b111_101_111_101_111u32 // 8
+        43u8 => 0b000_010_111_010_000u32 // +
+        45u8 => 0b000_000_111_000_000u32 // -
+        46u8 => 0b000_000_000_000_010u32 // .
+        _ => 0u32
+    }
+}
+
+priv fn draw_label(
+    mut buf: Vec<u8>, w: i32, h: i32,
+    text: str, x0: i32, y0: i32, scale: i32,
+    r: u8, g: u8, b: u8, a: f32,
+) {
+    let bytes = std.bytes.of_str(text)
+    for ci in 0..bytes.len() {
+        let bits = glyph_bits(bytes[ci])
+        let gx = x0 + ci.to_i32() * 4 * scale
+        for row in 0..5i32 {
+            for col in 0..3i32 {
+                let shift = (14 - (row * 3 + col)).to_u32()
+                if ((bits >> shift) & 1u32) != 0u32 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            put_px(mut buf, w, h, gx + col * scale + sx, y0 + row * scale + sy, r, g, b, a)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_paper_texture(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w: i32 = 1024
+    let h: i32 = 512
+    let buf: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let grain = (hash01(x, y) - 0.5) * 9.0
+            let ux = (x.to_f32() / w.to_f32() - 0.5) * 2.0
+            let uy = (y.to_f32() / h.to_f32() - 0.5) * 2.0
+            let vig = 1.0 - 0.08 * (ux * ux + uy * uy)
+            let r = (242.0 * vig + grain)
+            let gr = (236.0 * vig + grain)
+            let b = (224.0 * vig + grain)
+            // Engineering drafting grid (minor every 16px, major every 64px)
+            if x % 64 == 0 || y % 64 == 0 {
+                r = r * 0.78 + 42.0 * 0.22
+                gr = gr * 0.80 + 98.0 * 0.20
+                b = b * 0.82 + 132.0 * 0.18
+            } else if x % 16 == 0 || y % 16 == 0 {
+                r = r * 0.92 + 72.0 * 0.08
+                gr = gr * 0.93 + 124.0 * 0.07
+                b = b * 0.94 + 150.0 * 0.06
+            }
+            buf.push(r.clamp(0.0, 255.0).to_u8())
+            buf.push(gr.clamp(0.0, 255.0).to_u8())
+            buf.push(b.clamp(0.0, 255.0).to_u8())
+            buf.push(255u8)
+        }
+    }
+    // Drafting border & architect title block in warm charcoal-indigo ink
+    draw_rect_outline(mut buf, w, h, 24, 20, w - 24, h - 20, 2, 72u8, 86u8, 102u8, 0.55)
+    draw_label(mut buf, w, h, "VEIN-S3  SKETCH  REV A", 40, 32, 3, 52u8, 62u8, 76u8, 0.72)
+    draw_label(mut buf, w, h, "56 X 28 MM", 805, 32, 3, 52u8, 62u8, 76u8, 0.72)
+    draw_label(mut buf, w, h, "USB-C", 88, 305, 3, 68u8, 52u8, 48u8, 0.72)
+    draw_label(mut buf, w, h, "3V3 LDO", 252, 118, 3, 68u8, 52u8, 48u8, 0.72)
+    draw_label(mut buf, w, h, "ESP32-S3", 576, 152, 4, 48u8, 54u8, 64u8, 0.75)
+    draw_label(mut buf, w, h, "2.4G ANT", 808, 344, 3, 68u8, 52u8, 48u8, 0.72)
+    draw_label(mut buf, w, h, "BOOT  RST", 242, 372, 3, 68u8, 52u8, 48u8, 0.68)
+    // Faint pencil dimension callout lines along bottom margin
+    draw_line(mut buf, w, h, 78.0, 466.0, 946.0, 466.0, 2, 0.7, 78u8, 84u8, 92u8, 0.45)
+    draw_line(mut buf, w, h, 78.0, 456.0, 78.0, 476.0, 2, 0.4, 78u8, 84u8, 92u8, 0.45)
+    draw_line(mut buf, w, h, 946.0, 456.0, 946.0, 476.0, 2, 0.4, 78u8, 84u8, 92u8, 0.45)
+    // Faint pencil board perimeter & rail sketch guide lines baked into paper so laser wipe clips cleanly
+    draw_line(mut buf, w, h, 72.0, 56.0, 952.0, 56.0, 3, 1.3, 44u8, 48u8, 56u8, 0.52)
+    draw_line(mut buf, w, h, 72.0, 456.0, 952.0, 456.0, 3, 1.3, 44u8, 48u8, 56u8, 0.52)
+    draw_line(mut buf, w, h, 212.0, 96.0, 816.0, 96.0, 3, 1.1, 44u8, 48u8, 56u8, 0.42)
+    draw_line(mut buf, w, h, 212.0, 416.0, 816.0, 416.0, 3, 1.1, 44u8, 48u8, 56u8, 0.42)
+    // Light hatched pencil shading inside ESP32 region
+    for i in 0..14 {
+        let hx = 540.0 + i.to_f32() * 19.0
+        draw_line(mut buf, w, h, hx, 194.0, hx - 22.0, 326.0, 1, 0.9, 64u8, 68u8, 76u8, 0.22)
+    }
+    g.image(w.to_u32(), h.to_u32(), buf.view_of())?
+}
+
+priv fn build_pcb_silk_texture(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w: i32 = 1024
+    let h: i32 = 512
+    let buf: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            // Subtle dark FR-4 weave & matte obsidian solder mask (#0A1016)
+            let weave = if ((x / 4) + (y / 4)) % 2 == 0 { 2.0 } else { 0.0 }
+            let n = (hash01(x, y) - 0.5) * 3.0
+            let r = 10.0 + weave + n
+            let gr = 16.0 + weave + n
+            let b = 22.0 + weave * 1.3 + n
+            // Subtle micro-dot fabrication grid
+            if x % 32 == 0 && y % 32 == 0 {
+                r = 34.0; gr = 48.0; b = 62.0
+            }
+            buf.push(r.clamp(0.0, 255.0).to_u8())
+            buf.push(gr.clamp(0.0, 255.0).to_u8())
+            buf.push(b.clamp(0.0, 255.0).to_u8())
+            buf.push(255u8)
+        }
+    }
+    // Crisp titanium-white board perimeter silkscreen
+    draw_rect_outline(mut buf, w, h, 14, 14, w - 14, h - 14, 3, 214u8, 224u8, 236u8, 0.85)
+    // Component silkscreen courtyards (board x in [-2.8, 2.8] -> px 0..1024, z in [-1.4, 1.4] -> py 0..512)
+    // USB-C courtyard (left edge)
+    draw_rect_outline(mut buf, w, h, 8, 172, 134, 340, 2, 220u8, 230u8, 240u8, 0.82)
+    // LDO U2 courtyard (upper mid-left)
+    draw_rect_outline(mut buf, w, h, 206, 114, 304, 198, 2, 220u8, 230u8, 240u8, 0.82)
+    // BOOT & RST switch courtyards (lower mid-left)
+    draw_rect_outline(mut buf, w, h, 200, 316, 266, 378, 2, 220u8, 230u8, 240u8, 0.78)
+    draw_rect_outline(mut buf, w, h, 286, 316, 352, 378, 2, 220u8, 230u8, 240u8, 0.78)
+    // ESP32-S3-WROOM courtyard (right)
+    draw_rect_outline(mut buf, w, h, 540, 102, 932, 410, 2, 226u8, 234u8, 244u8, 0.88)
+    // Antenna keepout dashed line on right
+    for i in 0..16 {
+        let ay = 112 + i * 18
+        draw_line(mut buf, w, h, 822.0, ay.to_f32(), 822.0, (ay + 9).to_f32(), 2, 0.0, 244u8, 190u8, 72u8, 0.75)
+    }
+    // Pin header rail silkscreen rectangles (top & bottom)
+    draw_rect_outline(mut buf, w, h, 148, 26, 874, 70, 2, 210u8, 222u8, 236u8, 0.72)
+    draw_rect_outline(mut buf, w, h, 148, 442, 874, 486, 2, 210u8, 222u8, 236u8, 0.72)
+    // Crisp silkscreen labels
+    draw_label(mut buf, w, h, "VEIN-S3  REV 2", 344, 82, 3, 226u8, 236u8, 248u8, 0.90)
+    draw_label(mut buf, w, h, "U1", 554, 114, 3, 226u8, 236u8, 248u8, 0.90)
+    draw_label(mut buf, w, h, "U2 3V3", 214, 94, 2, 220u8, 232u8, 244u8, 0.88)
+    draw_label(mut buf, w, h, "J1 USB-C", 24, 152, 2, 220u8, 232u8, 244u8, 0.88)
+    draw_label(mut buf, w, h, "BOOT", 210, 386, 2, 216u8, 228u8, 242u8, 0.85)
+    draw_label(mut buf, w, h, "RST", 300, 386, 2, 216u8, 228u8, 242u8, 0.85)
+    draw_label(mut buf, w, h, "D+ D- 0.000MM", 360, 286, 2, 103u8, 232u8, 249u8, 0.85)
+    // 4 Corner mounting-hole copper fiducials
+    draw_circle(mut buf, w, h, 42, 42, 15, 218u8, 174u8, 72u8, 0.92)
+    draw_circle(mut buf, w, h, 42, 42, 8, 8u8, 12u8, 16u8, 1.0)
+    draw_circle(mut buf, w, h, w - 42, 42, 15, 218u8, 174u8, 72u8, 0.92)
+    draw_circle(mut buf, w, h, w - 42, 42, 8, 8u8, 12u8, 16u8, 1.0)
+    draw_circle(mut buf, w, h, 42, h - 42, 15, 218u8, 174u8, 72u8, 0.92)
+    draw_circle(mut buf, w, h, 42, h - 42, 8, 8u8, 12u8, 16u8, 1.0)
+    draw_circle(mut buf, w, h, w - 42, h - 42, 15, 218u8, 174u8, 72u8, 0.92)
+    draw_circle(mut buf, w, h, w - 42, h - 42, 8, 8u8, 12u8, 16u8, 1.0)
+    g.image(w.to_u32(), h.to_u32(), buf.view_of())?
+}
+
+priv fn build_shield_texture(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w: i32 = 512
+    let h: i32 = 512
+    let buf: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        let streak = (hash01(0, y) - 0.5) * 14.0
+        for x in 0..w {
+            let fine = (hash01(x, y) - 0.5) * 4.0
+            let base = 186.0 + streak + fine
+            buf.push((base * 0.98).clamp(0.0, 255.0).to_u8())
+            buf.push((base * 1.00).clamp(0.0, 255.0).to_u8())
+            buf.push((base * 1.04).clamp(0.0, 255.0).to_u8())
+            buf.push(255u8)
+        }
+    }
+    // Recessed brushed border & crisp dark laser-etched markings
+    draw_rect_outline(mut buf, w, h, 26, 26, w - 26, h - 26, 4, 96u8, 102u8, 112u8, 0.72)
+    draw_label(mut buf, w, h, "VEIN-S3", 104, 158, 11, 58u8, 64u8, 74u8, 0.88)
+    draw_label(mut buf, w, h, "ESP32-S3  WROOM", 110, 254, 5, 72u8, 78u8, 90u8, 0.82)
+    draw_label(mut buf, w, h, "2.4GHZ   BLOOD", 118, 314, 5, 72u8, 78u8, 90u8, 0.78)
+    draw_circle(mut buf, w, h, 72, 72, 11, 68u8, 74u8, 84u8, 0.85)
+    g.image(w.to_u32(), h.to_u32(), buf.view_of())?
+}
+
+// ============================================================================
+// 3D MESH BUILDERS (Exact UV Quads, Paper Strips, Hand Sketch Strokes, PCB Traces)
+// ============================================================================
+
+priv fn build_uv_quad(x0: f32, x1: f32, z0: f32, z1: f32, u0: f32, u1: f32, v0: f32, v1: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n = v(0.0, 1.0, 0.0)
+    // Bloodshot Map3D v=0 is bottom of image; map image top (y=0) to -z (top of overhead view)
+    m.vertex(v(x0, 0.0, z0), n, u0, v1)
+    m.vertex(v(x1, 0.0, z0), n, u1, v1)
+    m.vertex(v(x1, 0.0, z1), n, u1, v0)
+    m.vertex(v(x0, 0.0, z1), n, u0, v0)
+    m.triangle(0u64, 3u64, 2u64)
+    m.triangle(0u64, 2u64, 1u64)
+    m
+}
+
+// Add a crisp rectilinear flat 3D ribbon segment between (x0,z0) and (x1,z1) with thickness h
+priv fn add_flat_segment(mut m: bloodshot.Mesh3D, x0: f32, z0: f32, x1: f32, z1: f32, half_w: f32, h: f32) {
+    let dx = x1 - x0
+    let dz = z1 - z0
+    let len = std.f32.sqrt(dx * dx + dz * dz)
+    if len < 0.0005 { return }
+    let tx = dx / len
+    let tz = dz / len
+    // Extend ends slightly by half_w * 0.85 for seamless mitered corners!
+    let ax = x0 - tx * half_w * 0.85
+    let az = z0 - tz * half_w * 0.85
+    let bx = x1 + tx * half_w * 0.85
+    let bz = z1 + tz * half_w * 0.85
+    let nx = -tz * half_w
+    let nz = tx * half_w
+    let base = m.positions.len()
+    let up = v(0.0, 1.0, 0.0)
+    // Top face (y = h)
+    m.vertex(v(ax - nx, h, az - nz), up, 0.0, 0.0)
+    m.vertex(v(ax + nx, h, az + nz), up, 1.0, 0.0)
+    m.vertex(v(bx + nx, h, bz + nz), up, 1.0, 1.0)
+    m.vertex(v(bx - nx, h, bz - nz), up, 0.0, 1.0)
+    m.triangle(base, base + 2u64, base + 1u64)
+    m.triangle(base, base + 3u64, base + 2u64)
+    // Side walls (0 -> h) for real 3D metallic edge catchlights!
+    let sn1 = v(-nx, 0.0, -nz)
+    let b1 = m.positions.len()
+    m.vertex(v(ax - nx, 0.0, az - nz), sn1, 0.0, 0.0)
+    m.vertex(v(ax - nx, h, az - nz), sn1, 0.0, 1.0)
+    m.vertex(v(bx - nx, h, bz - nz), sn1, 1.0, 1.0)
+    m.vertex(v(bx - nx, 0.0, bz - nz), sn1, 1.0, 0.0)
+    m.triangle(b1, b1 + 1u64, b1 + 2u64)
+    m.triangle(b1, b1 + 2u64, b1 + 3u64)
+    let sn2 = v(nx, 0.0, nz)
+    let b2 = m.positions.len()
+    m.vertex(v(ax + nx, 0.0, az + nz), sn2, 0.0, 0.0)
+    m.vertex(v(bx + nx, 0.0, bz + nz), sn2, 1.0, 0.0)
+    m.vertex(v(bx + nx, h, bz + nz), sn2, 1.0, 1.0)
+    m.vertex(v(ax + nx, h, az + nz), sn2, 0.0, 1.0)
+    m.triangle(b2, b2 + 1u64, b2 + 2u64)
+    m.triangle(b2, b2 + 2u64, b2 + 3u64)
+}
+
+// Build an authentic architect hand-sketched graphite stroke (crisp segments with slight hand wobble & overdrawn ends)
+priv fn build_sketch_stroke(pts: [(f32, f32)], r: f32, seed: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    if pts.len() < 2u64 { return m }
+    for s in 0..(pts.len() - 1u64) {
+        let (x0, z0) = pts[s]
+        let (x1, z1) = pts[s + 1u64]
+        let dx = x1 - x0
+        let dz = z1 - z0
+        let len = std.f32.sqrt(dx * dx + dz * dz)
+        let over = if len > 0.15 { 0.045 / len } else { 0.0 }
+        let subs: i32 = 8
+        for k in 0..subs {
+            let u0 = -over + (1.0 + 2.0 * over) * (k.to_f32() / subs.to_f32())
+            let u1 = -over + (1.0 + 2.0 * over) * ((k + 1).to_f32() / subs.to_f32())
+            let j0 = std.f32.sin(u0 * 9.5 + seed + s.to_f32() * 2.1) * 0.013
+            let j1 = std.f32.sin(u1 * 9.5 + seed + s.to_f32() * 2.1) * 0.013
+            let px0 = x0 + dx * u0 - (dz / (len + 0.001)) * j0
+            let pz0 = z0 + dz * u0 + (dx / (len + 0.001)) * j0
+            let px1 = x0 + dx * u1 - (dz / (len + 0.001)) * j1
+            let pz1 = z0 + dz * u1 + (dx / (len + 0.001)) * j1
+            add_flat_segment(mut m, px0, pz0, px1, pz1, r, 0.006)
+        }
+    }
+    m
+}
+
+// Build a precision 45-degree routed flat copper trace ribbon (razor-sharp PCB geometry)
+priv fn build_copper_trace(pts: [(f32, f32)], radius: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    if pts.len() < 2u64 { return m }
+    for i in 0..(pts.len() - 1u64) {
+        let (x0, z0) = pts[i]
+        let (x1, z1) = pts[i + 1u64]
+        add_flat_segment(mut m, x0, z0, x1, z1, radius, 0.010)
+    }
+    m
+}
+
+// Build the full 2.4 GHz gold PCB meander antenna on the right overhang of ESP32-S3
+priv fn build_antenna_mesh() -> bloodshot.Mesh3D {
+    build_copper_trace([
+        (1.88, -0.45), (2.10, -0.45), (2.10, -0.22), (2.42, -0.22),
+        (2.42, 0.00), (2.10, 0.00), (2.10, 0.22), (2.42, 0.22),
+        (2.42, 0.44), (2.06, 0.44), (2.06, 0.62), (2.44, 0.62)
+    ], 0.026)
+}
+
+// Build precision 45-degree Capacity-Mesh copper buses + USB D+/D- trombone meander
+priv fn build_all_copper_traces() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    // USB D+ differential pair (with trombone length-match meander!)
+    let dp: [(f32, f32)] = [
+        (-2.15, -0.07), (-1.45, -0.07), (-1.22, 0.10), (-0.78, 0.10),
+        (-0.68, 0.24), (-0.54, 0.24), (-0.44, 0.10), (-0.30, 0.10),
+        (-0.20, 0.24), (-0.06, 0.24), (0.04, 0.10), (0.44, 0.10)
+    ]
+    let dm: [(f32, f32)] = [
+        (-2.15, 0.07), (-1.48, 0.07), (-1.26, 0.22), (-0.82, 0.22),
+        (-0.72, 0.36), (-0.50, 0.36), (-0.40, 0.22), (-0.26, 0.22),
+        (-0.16, 0.36), (-0.02, 0.36), (0.08, 0.22), (0.44, 0.22)
+    ]
+    // 3V3 Power rail from USB-C -> LDO -> ESP32-S3 -> top header
+    let pwr: [(f32, f32)] = [
+        (-2.12, -0.28), (-1.82, -0.58), (-1.45, -0.58), (-0.95, -0.58),
+        (-0.72, -0.78), (0.44, -0.78), (0.68, -0.54)
+    ]
+    // Ground return rail from USB-C -> switches -> bottom rail
+    let gnd: [(f32, f32)] = [
+        (-2.12, 0.28), (-1.80, 0.60), (-1.42, 0.60), (-0.98, 0.60),
+        (-0.74, 0.84), (0.46, 0.84)
+    ]
+    let traces: [[(f32, f32)]] = [
+        dp, dm, pwr, gnd,
+        // Top GPIO fanout 45-deg traces (ESP32 -> top header rail)
+        [(0.46, -0.62), (0.18, -0.90), (-0.42, -0.90), (-0.64, -1.14)],
+        [(0.64, -0.74), (0.38, -1.00), (0.02, -1.00), (-0.12, -1.14)],
+        [(0.88, -0.78), (0.68, -0.98), (0.50, -0.98), (0.36, -1.14)],
+        [(1.14, -0.78), (1.02, -0.98), (0.88, -1.14)],
+        [(1.40, -0.78), (1.40, -1.14)],
+        [(1.68, -0.78), (1.84, -0.94), (1.92, -1.14)],
+        // Bottom GPIO fanout 45-deg traces (ESP32 -> bottom header rail)
+        [(0.46, 0.56), (0.14, 0.88), (-0.48, 0.88), (-0.64, 1.14)],
+        [(0.68, 0.72), (0.42, 0.98), (-0.02, 0.98), (-0.12, 1.14)],
+        [(0.92, 0.78), (0.72, 0.98), (0.46, 0.98), (0.36, 1.14)],
+        [(1.18, 0.78), (1.04, 0.98), (0.88, 1.14)],
+        [(1.44, 0.78), (1.40, 1.14)],
+        [(1.70, 0.78), (1.86, 0.96), (1.92, 1.14)],
+        // LDO -> top pin & Switches -> ESP32 EN/IO0
+        [(-1.45, -0.74), (-1.45, -1.00), (-1.62, -1.14)],
+        [(-1.14, 0.56), (-0.72, 0.56), (-0.52, 0.36), (0.44, 0.36)]
+    ]
+    for ti in 0..traces.len() {
+        let pts = traces[ti]
+        let r: f32 = if ti == 2u64 || ti == 3u64 { 0.032 } else { 0.020 }
+        for j in 0..(pts.len() - 1u64) {
+            let (x0, z0) = pts[j]
+            let (x1, z1) = pts[j + 1u64]
+            add_flat_segment(mut m, x0, z0, x1, z1, r, 0.011)
+        }
+    }
+    m
+}
+
+// ============================================================================
+// SCENE RIG
+// ============================================================================
+
+@derive(Copy)
+pub struct SketchPcbRig {
+    pub card: bloodshot.MeshId
+    pub desk_slab: bloodshot.MeshId
+    pub sweep_bg: bloodshot.MeshId
+    pub fr4_slab: bloodshot.MeshId
+    pub pcb_silk_quad: bloodshot.MeshId
+    pub paper_strips: [bloodshot.MeshId; 44]
+    pub paper_map: bloodshot.Map3D
+    pub pcb_silk_map: bloodshot.Map3D
+    pub shield_map: bloodshot.Map3D
+    // Progressive hand-drawn sketch strokes (12 ordered strokes)
+    pub strokes: [bloodshot.MeshId; 12]
+    // Precision routed copper + antenna + via ring
+    pub copper_traces: bloodshot.MeshId
+    pub antenna_mesh: bloodshot.MeshId
+    pub via_ring: bloodshot.MeshId
+    pub pad_ring: bloodshot.MeshId
+    // 3D Hardware component meshes
+    pub esp_subpcb: bloodshot.MeshId
+    pub esp_shield: bloodshot.MeshId
+    pub esp_shield_top: bloodshot.MeshId
+    pub usbc_shell: bloodshot.MeshId
+    pub usbc_cavity: bloodshot.MeshId
+    pub ldo_body: bloodshot.MeshId
+    pub ldo_tab: bloodshot.MeshId
+    pub sw_body: bloodshot.MeshId
+    pub sw_btn: bloodshot.MeshId
+    pub xtal_can: bloodshot.MeshId
+    pub smd_body: bloodshot.MeshId
+    pub smd_cap: bloodshot.MeshId
+    pub header_base: bloodshot.MeshId
+    pub header_pin: bloodshot.MeshId
+    pub led_body: bloodshot.MeshId
+    pub scan_beam: bloodshot.MeshId
+    pub pulse_sphere: bloodshot.MeshId
+}
+
+priv fn build_rig(mut g: bloodshot.Geometry3D) -> SketchPcbRig fails { bloodshot.Error } {
+    let paper_map = build_paper_texture(mut g)?
+    let pcb_silk_map = build_pcb_silk_texture(mut g)?
+    let shield_map = build_shield_texture(mut g)?
+
+    let paper_strips: [bloodshot.MeshId; 44] = [bloodshot.MeshId { index: 0u32 }; 44]
+    for i in 0..44u64 {
+        let u0 = i.to_f32() / 44.0
+        let u1 = (i + 1u64).to_f32() / 44.0
+        let x0 = -PAPER_W * 0.5 + PAPER_W * u0
+        let x1 = -PAPER_W * 0.5 + PAPER_W * u1
+        paper_strips[i] = g.add(build_uv_quad(x0, x1, -PAPER_D * 0.5, PAPER_D * 0.5, u0, u1, 0.0, 1.0))
+    }
+
+    // 12 hand-drawn graphite strokes (board outline, modules, rough wires, antenna squiggle)
+    let strokes: [bloodshot.MeshId; 12] = [
+        // 0..3: rough board perimeter
+        g.add(build_sketch_stroke([(-2.82, -1.42), (-0.9, -1.40), (1.0, -1.43), (2.82, -1.41)], 0.022, 1.1)),
+        g.add(build_sketch_stroke([(2.82, -1.41), (2.84, 0.0), (2.81, 1.42)], 0.022, 2.3)),
+        g.add(build_sketch_stroke([(2.81, 1.42), (0.8, 1.44), (-1.1, 1.40), (-2.82, 1.42)], 0.022, 3.7)),
+        g.add(build_sketch_stroke([(-2.82, 1.42), (-2.84, -0.1), (-2.82, -1.42)], 0.022, 4.9)),
+        // 4: hand-drawn ESP32-S3 module box
+        g.add(build_sketch_stroke([
+            (0.16, -0.84), (2.06, -0.86), (2.08, 0.85), (0.14, 0.84), (0.16, -0.84)
+        ], 0.021, 5.5)),
+        // 5: hand-drawn antenna squiggle
+        g.add(build_sketch_stroke([
+            (2.08, -0.44), (2.42, -0.44), (2.42, -0.14), (2.14, -0.14),
+            (2.14, 0.16), (2.44, 0.16), (2.44, 0.46), (2.12, 0.46)
+        ], 0.018, 6.4)),
+        // 6: hand-drawn USB-C box + LDO box
+        g.add(build_sketch_stroke([
+            (-2.82, -0.46), (-2.04, -0.44), (-2.06, 0.46), (-2.82, 0.44)
+        ], 0.020, 7.2)),
+        g.add(build_sketch_stroke([
+            (-1.74, -0.82), (-1.14, -0.80), (-1.16, -0.32), (-1.74, -0.34), (-1.74, -0.82)
+        ], 0.019, 8.1)),
+        // 7: hand-drawn top & bottom pin header sketch rows
+        g.add(build_sketch_stroke([(-1.92, -1.14), (0.0, -1.16), (1.96, -1.13)], 0.024, 9.0)),
+        g.add(build_sketch_stroke([(-1.92, 1.14), (0.0, 1.16), (1.96, 1.13)], 0.024, 9.8)),
+        // 8..11: loose curving freehand graphite nets connecting USB -> LDO -> ESP32 -> headers
+        g.add(build_sketch_stroke([(-2.06, 0.0), (-1.30, 0.12), (-0.42, 0.22), (0.18, 0.12)], 0.017, 10.6)),
+        g.add(build_sketch_stroke([
+            (-2.06, -0.26), (-1.76, -0.58), (-1.14, -0.58), (-0.45, -0.78), (0.18, -0.60)
+        ], 0.017, 11.4))
+    ]
+
+    SketchPcbRig {
+        card: g.add(bloodshot.Mesh3D.panel())
+        desk_slab: g.add(bloodshot.Mesh3D.slab(v(24.0, 0.24, 16.0), 0.02))
+        sweep_bg: g.add(bloodshot.Mesh3D.cyclorama(26.0, 6.0, -8.0, 2.4, 9.0))
+        fr4_slab: g.add(bloodshot.Mesh3D.slab(v(BOARD_W, 0.16, BOARD_D), 0.04))
+        pcb_silk_quad: g.add(build_uv_quad(-BOARD_W * 0.5, BOARD_W * 0.5, -BOARD_D * 0.5, BOARD_D * 0.5, 0.0, 1.0, 0.0, 1.0))
+        paper_strips
+        paper_map
+        pcb_silk_map
+        shield_map
+        strokes
+        copper_traces: g.add(build_all_copper_traces())
+        antenna_mesh: g.add(build_antenna_mesh())
+        via_ring: g.add(bloodshot.Mesh3D.ring(0.016, 0.042, 0.014, 0.004, 18u64))
+        pad_ring: g.add(bloodshot.Mesh3D.ring(0.038, 0.088, 0.016, 0.005, 22u64))
+        esp_subpcb: g.add(bloodshot.Mesh3D.slab(v(2.14, 0.08, 1.72), 0.02))
+        esp_shield: g.add(bloodshot.Mesh3D.slab(v(1.44, 0.30, 1.50), 0.03))
+        esp_shield_top: g.add(build_uv_quad(-0.68, 0.68, -0.71, 0.71, 0.0, 1.0, 0.0, 1.0))
+        usbc_shell: g.add(bloodshot.Mesh3D.slab(v(0.86, 0.30, 0.88), 0.06))
+        usbc_cavity: g.add(bloodshot.Mesh3D.slab(v(0.16, 0.16, 0.64), 0.04))
+        ldo_body: g.add(bloodshot.Mesh3D.slab(v(0.56, 0.17, 0.44), 0.02))
+        ldo_tab: g.add(bloodshot.Mesh3D.slab(v(0.32, 0.07, 0.18), 0.01))
+        sw_body: g.add(bloodshot.Mesh3D.slab(v(0.34, 0.14, 0.32), 0.02))
+        sw_btn: g.add(bloodshot.Mesh3D.ring(0.001, 0.09, 0.08, 0.015, 20u64))
+        xtal_can: g.add(bloodshot.Mesh3D.slab(v(0.32, 0.12, 0.24), 0.02))
+        smd_body: g.add(bloodshot.Mesh3D.slab(v(0.16, 0.08, 0.09), 0.01))
+        smd_cap: g.add(bloodshot.Mesh3D.slab(v(0.045, 0.084, 0.094), 0.008))
+        header_base: g.add(bloodshot.Mesh3D.slab(v(3.96, 0.20, 0.22), 0.02))
+        header_pin: g.add(bloodshot.Mesh3D.slab(v(0.058, 0.68, 0.058), 0.008))
+        led_body: g.add(bloodshot.Mesh3D.slab(v(0.15, 0.08, 0.10), 0.012))
+        scan_beam: g.add(bloodshot.Mesh3D.slab(v(0.055, 0.32, 3.85), 0.015))
+        pulse_sphere: g.add(bloodshot.Mesh3D.sphere(0.058, 2u64))
+    }
+}
+
+// ============================================================================
+// CONTINUOUS METALRT 3D EXPOSURE (t in 0.0 .. 12.0 s)
+// ============================================================================
+
+priv fn cam_pose(t: f32) -> (bloodshot.V3, bloodshot.V3, f32) {
+    // 0.0..5.2s: rock-steady centered drafting overhead push-in (0 roll!);
+    // 5.2..8.6s: dramatic crane descent & orbit; 8.6..12.0s: crisp macro hero orbit showing entire board
+    if t < 5.2 {
+        let u = smooth01(t / 5.2)
+        let eye = v(0.0, mix_f(8.65, 7.85, u), mix_f(0.85, 1.10, u))
+        let aim = v(0.0, 0.04, 0.0)
+        return (eye, aim, 8.0)
+    }
+    if t < 8.6 {
+        let u = smoother01((t - 5.2) / 3.4)
+        let eye = v(
+            mix_f(0.0, -2.55, u),
+            mix_f(7.85, 2.75, u),
+            mix_f(1.10, 5.25, u)
+        )
+        let aim = v(mix_f(0.0, 0.05, u), mix_f(0.04, 0.24, u), 0.0)
+        return (eye, aim, mix_f(8.0, 5.4, u))
+    }
+    let u = smoother01((t - 8.6) / 3.4)
+    let angle = mix_f(-0.45, 0.52, u)
+    let rad = mix_f(5.84, 5.45, u)
+    let eye = v(std.f32.sin(angle) * rad, mix_f(2.75, 2.38, u), std.f32.cos(angle) * rad)
+    let aim = v(mix_f(0.05, 0.14, u), 0.22, 0.0)
+    (eye, aim, 5.2)
+}
+
+priv fn eval_usb_pulse_pos(u: f32) -> (f32, f32) {
+    let pts: [(f32, f32)] = [
+        (-2.15, -0.07), (-1.45, -0.07), (-1.22, 0.10), (-0.78, 0.10),
+        (-0.68, 0.24), (-0.54, 0.24), (-0.44, 0.10), (-0.30, 0.10),
+        (-0.20, 0.24), (-0.06, 0.24), (0.04, 0.10), (0.44, 0.10)
+    ]
+    let segs = (pts.len() - 1u64).to_f32()
+    let f = ui.clamp01(u) * segs
+    let idx = f.to_u64()
+    let i0 = if idx >= pts.len() - 1u64 { pts.len() - 2u64 } else { idx }
+    let frac = f - i0.to_f32()
+    let (x0, z0) = pts[i0]
+    let (x1, z1) = pts[i0 + 1u64]
+    (mix_f(x0, x1, frac), mix_f(z0, z1, frac))
+}
+
+priv fn expose_sketch_to_pcb(r: SketchPcbRig, t: f32, mut s: bloodshot.Scene3D, shutter_s: f32) {
+    let (eye0, aim0, fstop0) = cam_pose(t)
+    let (eye1, aim1, _fstop1) = cam_pose(t + shutter_s)
+    let d0 = dist3(aim0, eye0)
+    let d1 = dist3(aim1, eye1)
+    let cam0 = bloodshot.Camera3D.photograph(eye0, aim0, d0, 0.24, 0.42, fstop0)
+    let cam1 = bloodshot.Camera3D.photograph(eye1, aim1, d1, 0.24, 0.42, fstop0)
+
+    let compile_u = smooth01((t - 3.0) / 1.65)
+    let scan_x = mix_f(-3.45, 3.45, compile_u)
+    let studio_u = smooth01((t - 3.6) / 2.2)
+
+    s.begin_shutter(cam0, cam1, bloodshot.Trace3D {
+        spp: 24u32, bounces: 6u32, sample_key: .Some(307u64)
+        denoise_passes: 3u32, coverage_filter: 0.65
+        environment: mix_v(v(0.032, 0.028, 0.022), v(0.010, 0.014, 0.020), studio_u)
+        exposure: mix_f(1.06, 1.24, studio_u)
+    })
+
+    // Studio desk transitions from warm drafting walnut mat -> silky wet obsidian glass mirror plinth
+    let desk_mat = bloodshot.Material3D {
+        albedo: mix_v(v(0.055, 0.044, 0.036), v(0.014, 0.018, 0.026), studio_u)
+        roughness: mix_f(0.68, 0.20, studio_u)
+        base_ior: 1.54
+        clearcoat: studio_u * 0.90, coat_roughness: 0.06
+        wetness: studio_u * 0.42
+    }
+    s.instance(r.desk_slab, bloodshot.Transform3D.at(v(0.0, -0.12, 0.0)), desk_mat)
+    s.instance(r.sweep_bg, bloodshot.Transform3D.at(v(0.0, -0.14, -5.2)), bloodshot.Material3D {
+        albedo: mix_v(v(0.030, 0.026, 0.022), v(0.008, 0.011, 0.017), studio_u)
+        roughness: 0.84
+    })
+
+    // --- PHYSICAL FR-4 BOARD & SILKSCREEN (revealed cleanly underneath paper behind scanline!) ---
+    let board_extrude = spring_pop((t - 5.35) / 0.85)
+    let board_h = mix_f(0.08, 1.0, board_extrude)
+    let board_top_y = 0.008 + 0.16 * board_h
+    if t >= 2.95 {
+        let fr4_mat = bloodshot.Material3D {
+            albedo: v(0.018, 0.026, 0.036), roughness: 0.36, base_ior: 1.52
+            clearcoat: 0.65, coat_roughness: 0.16
+        }
+        s.instance(r.fr4_slab, bloodshot.Transform3D.at(v(0.0, board_top_y - 0.08 * board_h, 0.0)).scaled(1.0, board_h, 1.0), fr4_mat)
+        let silk_mat = bloodshot.Material3D {
+            albedo: v(1.0, 1.0, 1.0), albedo_map: r.pcb_silk_map
+            roughness: 0.32, base_ior: 1.52, clearcoat: 0.55, coat_roughness: 0.18
+        }
+        s.instance(r.pcb_silk_quad, bloodshot.Transform3D.at(v(0.0, board_top_y + 0.002, 0.0)), silk_mat)
+    }
+
+    // --- WARM ARCHITECTURAL DRAFTING PAPER (y=0.044 sits cleanly ABOVE unrevealed 2D copper traces!) ---
+    if t < 4.72 {
+        let paper_mat = bloodshot.Material3D {
+            albedo: v(0.96, 0.94, 0.90), albedo_map: r.paper_map
+            roughness: 0.86, diffuse_roughness: 0.55
+        }
+        for i in 0..44u64 {
+            let sx = -PAPER_W * 0.5 + (i.to_f32() + 0.5) * (PAPER_W / 44.0)
+            if t < 3.0 || sx >= scan_x {
+                s.instance(r.paper_strips[i], bloodshot.Transform3D.at(v(0.0, 0.044, 0.0)), paper_mat)
+            }
+        }
+    }
+
+    // --- ACT 1: PROGRESSIVE HAND-DRAWN GRAPHITE SKETCH STROKES (0.10 -> 2.75 s, wiped cleanly by scanline) ---
+    if t < 4.55 {
+        let graphite = bloodshot.Material3D {
+            albedo: v(0.038, 0.042, 0.052), roughness: 0.74, metallic: 0.08
+        }
+        // Left-most X of each stroke so nothing overhangs onto the already-compiled obsidian PCB!
+        let stroke_left: [f32; 12] = [-2.82, 2.75, -2.82, -2.82, 0.14, 2.08, -2.82, -1.74, -1.92, -1.92, -2.06, -2.06]
+        for i in 0..12u64 {
+            let start_s = 0.08 + i.to_f32() * 0.20
+            let grow = smooth01((t - start_s) / 0.24)
+            if grow > 0.01 && (t < 3.0 || stroke_left[i] >= scan_x) {
+                s.instance(
+                    r.strokes[i],
+                    bloodshot.Transform3D.at(v(0.0, 0.046, 0.0)).scaled(1.0, grow, 1.0),
+                    graphite
+                )
+            }
+        }
+    }
+
+    // --- ACT 2: GLOWING CRIMSON-CYAN COMPILE SCANLINE LASER (3.0 -> 4.65 s) ---
+    if t >= 2.98 && t <= 4.70 {
+        let beam_a = smooth01((t - 2.98) / 0.14) * smooth01((4.70 - t) / 0.18)
+        let beam_mat = bloodshot.Material3D {
+            albedo: v(0.45, 0.92, 1.0), roughness: 0.08
+            emission: v(4.8 * beam_a, 14.0 * beam_a, 18.0 * beam_a)
+        }
+        s.instance(r.scan_beam, bloodshot.Transform3D.at(v(scan_x, 0.19, 0.0)), beam_mat)
+    }
+
+    // --- PRECISION 45-DEGREE GOLD ENIG COPPER TRACES, ANTENNA & PAD RINGS ---
+    let gold_mat = bloodshot.Material3D {
+        albedo: v(0.95, 0.76, 0.34), roughness: 0.17, metallic: 0.97
+    }
+    if t >= 3.10 {
+        let trace_pop = smooth01((t - 3.10) / 0.45)
+        let ty = board_top_y + 0.008
+        if trace_pop > 0.01 {
+            s.instance(r.copper_traces, bloodshot.Transform3D.at(v(0.0, ty, 0.0)).scaled(1.0, trace_pop, 1.0), gold_mat)
+        }
+        if scan_x >= 1.80 {
+            let ant_pop = smooth01((scan_x - 1.80) / 0.70)
+            if ant_pop > 0.01 {
+                s.instance(r.antenna_mesh, bloodshot.Transform3D.at(v(0.0, ty + 0.002, 0.0)).scaled(1.0, ant_pop, 1.0), gold_mat)
+            }
+        }
+        // 28 Gold ENIG header pads (top & bottom rails) + stitched copper vias
+        for col in 0..14 {
+            let px = -1.86 + col.to_f32() * 0.286
+            if px <= scan_x + 0.10 {
+                s.instance(r.pad_ring, bloodshot.Transform3D.at(v(px, ty, -1.14)), gold_mat)
+                s.instance(r.pad_ring, bloodshot.Transform3D.at(v(px, ty, 1.14)), gold_mat)
+            }
+        }
+        let vias: [(f32, f32)] = [
+            (-1.22, 0.10), (-0.78, 0.10), (-0.06, 0.24), (0.08, 0.22),
+            (-0.72, -0.78), (-0.74, 0.84), (0.18, -0.90), (0.14, 0.88),
+            (0.68, -0.98), (0.72, 0.98), (-1.45, -1.00), (-0.52, 0.36)
+        ]
+        for vi in 0..vias.len() {
+            let (vx, vz) = vias[vi]
+            if vx <= scan_x + 0.05 {
+                s.instance(r.via_ring, bloodshot.Transform3D.at(v(vx, ty, vz)), gold_mat)
+            }
+        }
+    }
+
+    // --- ACT 3 & 4: STAGGERED PHYSICAL 3D HARDWARE EXTRUSION (5.55 -> 8.20 s) ---
+    let polymer_black = bloodshot.Material3D {
+        albedo: v(0.025, 0.028, 0.034), roughness: 0.42, base_ior: 1.50
+    }
+    let steel_mat = bloodshot.Material3D {
+        albedo: v(0.76, 0.79, 0.84), roughness: 0.20, metallic: 0.96, anisotropy: 0.35
+    }
+    let shield_mat = bloodshot.Material3D {
+        albedo: v(0.80, 0.83, 0.88), roughness: 0.22, metallic: 0.95, anisotropy: 0.45
+    }
+    let shield_top_mat = bloodshot.Material3D {
+        albedo: v(0.92, 0.94, 0.97), albedo_map: r.shield_map
+        roughness: 0.26, metallic: 0.88, anisotropy: 0.40
+    }
+    let ceramic_mat = bloodshot.Material3D {
+        albedo: v(0.42, 0.28, 0.16), roughness: 0.34, clearcoat: 0.35, coat_roughness: 0.15
+    }
+
+    // 1. Domino-cascading 2x14 Gold Pin Headers + Black Polymer Shrouds (5.65 -> 6.80 s)
+    let rail_pop = spring_pop((t - 5.65) / 0.55)
+    if rail_pop > 0.01 {
+        s.instance(r.header_base, bloodshot.Transform3D.at(v(0.0, board_top_y + 0.10 * rail_pop, -1.14)).scaled(1.0, rail_pop, 1.0), polymer_black)
+        s.instance(r.header_base, bloodshot.Transform3D.at(v(0.0, board_top_y + 0.10 * rail_pop, 1.14)).scaled(1.0, rail_pop, 1.0), polymer_black)
+        for col in 0..14 {
+            let p_pop = spring_pop((t - (5.78 + col.to_f32() * 0.048)) / 0.42)
+            if p_pop > 0.01 {
+                let px = -1.86 + col.to_f32() * 0.286
+                let py = board_top_y + 0.34 * p_pop
+                s.instance(r.header_pin, bloodshot.Transform3D.at(v(px, py, -1.14)).scaled(1.0, p_pop, 1.0), gold_mat)
+                s.instance(r.header_pin, bloodshot.Transform3D.at(v(px, py, 1.14)).scaled(1.0, p_pop, 1.0), gold_mat)
+            }
+        }
+    }
+
+    // 2. Machined Stainless USB-C Receptacle (6.05 -> 6.75 s)
+    let usb_pop = spring_pop((t - 6.05) / 0.65)
+    if usb_pop > 0.01 {
+        s.instance(r.usbc_shell, bloodshot.Transform3D.at(v(-2.52, board_top_y + 0.15 * usb_pop, 0.0)).scaled(1.0, usb_pop, 1.0), steel_mat)
+        s.instance(r.usbc_cavity, bloodshot.Transform3D.at(v(-2.90, board_top_y + 0.15 * usb_pop, 0.0)).scaled(1.0, usb_pop, 1.0), polymer_black)
+    }
+
+    // 3. SOT-223 3.3V LDO Regulator + BOOT/RST Tactile Micro-Switches + 16MHz Crystal (6.30 -> 7.05 s)
+    let mid_pop = spring_pop((t - 6.30) / 0.62)
+    if mid_pop > 0.01 {
+        // LDO U2
+        s.instance(r.ldo_body, bloodshot.Transform3D.at(v(-1.45, board_top_y + 0.085 * mid_pop, -0.58)).scaled(1.0, mid_pop, 1.0), polymer_black)
+        s.instance(r.ldo_tab, bloodshot.Transform3D.at(v(-1.45, board_top_y + 0.035 * mid_pop, -0.84)).scaled(1.0, mid_pop, 1.0), steel_mat)
+        // BOOT & RST tactile switches
+        s.instance(r.sw_body, bloodshot.Transform3D.at(v(-1.52, board_top_y + 0.07 * mid_pop, 0.56)).scaled(1.0, mid_pop, 1.0), steel_mat)
+        s.instance(r.sw_btn, bloodshot.Transform3D.at(v(-1.52, board_top_y + 0.15 * mid_pop, 0.56)).scaled(1.0, mid_pop, 1.0), gold_mat)
+        s.instance(r.sw_body, bloodshot.Transform3D.at(v(-1.05, board_top_y + 0.07 * mid_pop, 0.56)).scaled(1.0, mid_pop, 1.0), steel_mat)
+        s.instance(r.sw_btn, bloodshot.Transform3D.at(v(-1.05, board_top_y + 0.15 * mid_pop, 0.56)).scaled(1.0, mid_pop, 1.0), gold_mat)
+        // 16 MHz crystal oscillator can
+        s.instance(r.xtal_can, bloodshot.Transform3D.at(v(-0.42, board_top_y + 0.06 * mid_pop, -0.44)).scaled(1.0, mid_pop, 1.0), steel_mat)
+        // 0603 SMD capacitors & resistors bank
+        let smds: [(f32, f32)] = [
+            (-0.92, -0.58), (-0.92, -0.34), (-0.54, -0.78),
+            (-0.44, 0.56), (-0.18, 0.56), (-0.06, -0.44)
+        ]
+        for si in 0..smds.len() {
+            let (sx, sz) = smds[si]
+            s.instance(r.smd_body, bloodshot.Transform3D.at(v(sx, board_top_y + 0.04 * mid_pop, sz)).scaled(1.0, mid_pop, 1.0), ceramic_mat)
+            s.instance(r.smd_cap, bloodshot.Transform3D.at(v(sx - 0.075, board_top_y + 0.042 * mid_pop, sz)).scaled(1.0, mid_pop, 1.0), steel_mat)
+            s.instance(r.smd_cap, bloodshot.Transform3D.at(v(sx + 0.075, board_top_y + 0.042 * mid_pop, sz)).scaled(1.0, mid_pop, 1.0), steel_mat)
+        }
+    }
+
+    // 4. Centerpiece ESP32-S3-WROOM-1 Sub-PCB & Brushed-Aluminum RF Shield Can (6.65 -> 7.65 s)
+    let esp_pop = spring_pop((t - 6.65) / 0.85)
+    if esp_pop > 0.01 {
+        let sub_h = 0.08 * esp_pop
+        s.instance(r.esp_subpcb, bloodshot.Transform3D.at(v(1.22, board_top_y + sub_h * 0.5, 0.0)).scaled(1.0, esp_pop, 1.0), polymer_black)
+        let sh_h = 0.30 * esp_pop
+        s.instance(r.esp_shield, bloodshot.Transform3D.at(v(0.95, board_top_y + sub_h + sh_h * 0.5, 0.0)).scaled(1.0, esp_pop, 1.0), shield_mat)
+        s.instance(r.esp_shield_top, bloodshot.Transform3D.at(v(0.95, board_top_y + sub_h + sh_h + 0.002, 0.0)), shield_top_mat)
+    }
+
+    // 5. Glowing Ruby Power LED & Cyan TX/RX Status LEDs (ignite at 7.35 s)
+    let led_on = smooth01((t - 7.35) / 0.45)
+    if mid_pop > 0.01 {
+        let ruby_pulse = 0.78 + 0.22 * std.f32.sin(t * 7.5)
+        let cyan_pulse = 0.65 + 0.35 * std.f32.sin(t * 14.0 + 1.2)
+        s.instance(r.led_body, bloodshot.Transform3D.at(v(-1.82, board_top_y + 0.04 * mid_pop, -0.22)).scaled(1.0, mid_pop, 1.0), bloodshot.Material3D {
+            albedo: v(0.95, 0.14, 0.24), roughness: 0.12
+            emission: v(14.0 * led_on * ruby_pulse, 1.2 * led_on * ruby_pulse, 2.6 * led_on * ruby_pulse)
+        })
+        s.instance(r.led_body, bloodshot.Transform3D.at(v(-1.82, board_top_y + 0.04 * mid_pop, 0.22)).scaled(1.0, mid_pop, 1.0), bloodshot.Material3D {
+            albedo: v(0.22, 0.90, 1.0), roughness: 0.12
+            emission: v(1.5 * led_on * cyan_pulse, 11.5 * led_on * cyan_pulse, 14.5 * led_on * cyan_pulse)
+        })
+    }
+
+    // 6. Act 4 Live Glowing Signal Packets racing along USB D+/D- & 3V3 traces (7.80 -> 12.0 s)
+    if t >= 7.80 {
+        let sig_a = smooth01((t - 7.80) / 0.45)
+        let pulse_cyan = bloodshot.Material3D {
+            albedo: v(0.45, 0.95, 1.0), roughness: 0.06
+            emission: v(2.5 * sig_a, 14.0 * sig_a, 18.0 * sig_a)
+        }
+        let pulse_ruby = bloodshot.Material3D {
+            albedo: v(1.0, 0.22, 0.34), roughness: 0.06
+            emission: v(16.0 * sig_a, 1.8 * sig_a, 3.2 * sig_a)
+        }
+        for k in 0..3 {
+            let phase = (t * 0.72 + k.to_f32() * 0.333)
+            let u = phase - std.f32.floor(phase)
+            let (px, pz) = eval_usb_pulse_pos(u)
+            s.instance(r.pulse_sphere, bloodshot.Transform3D.at(v(px, board_top_y + 0.055, pz)), pulse_cyan)
+        }
+        // Power rail ruby heartbeat traveling USB-C -> LDO -> ESP32
+        let p2 = t * 0.55
+        let u2 = p2 - std.f32.floor(p2)
+        let rx = mix_f(-2.12, 0.44, u2)
+        let rz = if u2 < 0.35 { mix_f(-0.28, -0.58, u2 / 0.35) } else { mix_f(-0.58, -0.78, (u2 - 0.35) / 0.65) }
+        s.instance(r.pulse_sphere, bloodshot.Transform3D.at(v(rx, board_top_y + 0.055, rz)).scaled(0.85, 0.85, 0.85), pulse_ruby)
+    }
+
+    // --- STUDIO LIGHTING (Warm Architect Desk Lamp -> Apple Keynote Softboxes + Crimson Rim) ---
+    let up = v(0.0, 1.0, 0.0)
+    // Main overhead softbox shifts smoothly from warm drafting lamp (3400K) to crisp cool studio key (6000K)
+    let key_col = mix_v(v(245.0, 224.0, 194.0), v(188.0, 204.0, 226.0), studio_u)
+    s.area_light(r.card, v(-1.6, 6.2, 2.2), v(0.2, 0.1, 0.0), up, 5.8, 3.6, key_col)
+    // Secondary grazing brushed-metal specular kicker (highlights RF shield & gold pins!)
+    let rim_col = mix_v(v(42.0, 48.0, 56.0), v(155.0, 185.0, 225.0), studio_u)
+    s.area_light(r.card, v(5.2, 4.6, -2.6), v(0.6, 0.2, 0.0), up, 4.2, 2.0, rim_col)
+    // Signature Vein crimson-ruby backlight (positioned high & far back so zero raw pink floor card!)
+    let vein_rim = mix_v(v(6.0, 5.0, 5.0), v(105.0, 14.0, 28.0), studio_u)
+    s.area_light(r.card, v(-3.6, 5.4, -6.2), v(0.0, 0.2, 0.0), up, 3.8, 1.6, vein_rim)
+}
+
+// ============================================================================
+// EDITORIAL HUD OVERLAY (Top Stage Pill + Bottom Glass Metric Lower-Third)
+// ============================================================================
+
+priv fn draw_stage_bar(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    t: f32,
+) {
+    let cw = stage.canvas.w
+    let labels = ["01 SKETCH", "02 ROUTE", "03 3D PCB", "04 LIVE"]
+    let active: u64 = if t < 3.0 { 0u64 } else if t < 5.4 { 1u64 } else if t < 8.6 { 2u64 } else { 3u64 }
+    let bar_w: f32 = 344.0
+    let bar_h: f32 = 30.0
+    let bx = (cw - bar_w) * 0.5
+    let by: f32 = 18.0
+    let rect = ui.Rect.new(bx, by, bar_w, bar_h)
+    let _ = bloodshot.draw_panel_spec(mut v, "sbar_bg", rect, bloodshot.PanelSpec {
+        radius: 15.0, fill: ui.Color.srgb(6u8, 10u8, 16u8, 0.90)
+    })
+    stage.surface(rect, bloodshot.gpu.Surface.glass(15.0).tinted(GLASS_TINT).rimmed(1.0), 0.92)
+    let step_w = bar_w / 4.0
+    for i in 0..4u64 {
+        let is_on = i == active
+        let ink = if is_on {
+            if i == 0u64 { INK_GOLD } else if i == 1u64 { INK_CYAN } else if i == 2u64 { INK_WHITE } else { INK_RUBY }
+        } else {
+            ui.Color.srgb(168u8, 180u8, 200u8, 1.0)
+        }
+        let st = bloodshot.TypeStyle.new(10.5, ui.FACE_MEDIUM, ink).tracking(0.06)
+        let tw = st.width(labels[i])
+        let cx = bx + step_w * i.to_f32() + (step_w - tw) * 0.5
+        stage.type_line(mut v, "sbar_$i", labels[i], cx, by + 9.0, st)
+    }
+}
+
+priv fn draw_lower_third(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    title: str,
+    metric: str,
+    alpha: f32,
+) {
+    if alpha <= 0.01 { return }
+    let title_st = bloodshot.TypeStyle.new(17.5, ui.FACE_SEMIBOLD, INK_WHITE).tracking(-0.01)
+    let metric_st = bloodshot.TypeStyle.new(10.5, ui.FACE_MEDIUM, INK_CYAN).tracking(0.06)
+    let tw = title_st.width(title)
+    let mw = metric_st.width(metric)
+    let pad_x: f32 = 18.0
+    let gap: f32 = 14.0
+    let pill_w = pad_x * 2.0 + tw + gap + mw
+    let pill_h: f32 = 38.0
+    let x: f32 = 28.0
+    let y = stage.canvas.h - 24.0 - pill_h
+    let rect = ui.Rect.new(x, y, pill_w, pill_h)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        opacity: alpha, ty: (1.0 - alpha) * 8.0
+    })
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", rect, bloodshot.PanelSpec {
+        radius: 19.0, fill: ui.Color.srgb(6u8, 9u8, 15u8, 0.80)
+    })
+    stage.surface(rect, bloodshot.gpu.Surface.glass(19.0).tinted(GLASS_TINT).rimmed(1.1), 0.94)
+    stage.type_line(mut v, "${key}_t", title, x + pad_x, y + 9.0, title_st)
+    stage.type_line(mut v, "${key}_m", metric, x + pad_x + tw + gap, y + 13.5, metric_st)
+    stage.layer_end(v)
+}
+
+priv fn win_a(t: f32, a: f32, b: f32, fade: f32) -> f32 {
+    if t < a || t >= b { return 0.0 }
+    let i = smooth01((t - a) / fade)
+    let o = smooth01((b - t) / fade)
+    if i < o { i } else { o }
+}
+
+impl bloodshot.Painter for SketchPcbRig {
+    fn draw(r: SketchPcbRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns.to_f32() / 1000000000.0
+        expose_sketch_to_pcb(r, t, mut stage.scene3d, stage.shutter_s)
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark())
+            draw_stage_bar(mut v, mut stage, t)
+            draw_lower_third(mut v, mut stage, "lt1", "Sketch the circuit.", "FREEHAND IDEA -> VEIN GRAPH IR", win_a(t, 0.20, 2.95, 0.28))
+            draw_lower_third(mut v, mut stage, "lt2", "Auto-route in 1.36 ms.", "CAPACITY-MESH · 0.000 MM USB SKEW · 0 DRC", win_a(t, 3.05, 5.35, 0.28))
+            draw_lower_third(mut v, mut stage, "lt3", "Extrude to real hardware.", "ESP32-S3 FOOTPRINTS · METALRT 3D · 0 THREE.JS", win_a(t, 5.45, 8.65, 0.28))
+            draw_lower_third(mut v, mut stage, "lt4", "Sketch to silicon.", "VEIN PCB ENGINE · 45.9 KB BR WASM", win_a(t, 8.75, 11.95, 0.32))
+        }
+    }
+}
+
+// ============================================================================
+// SCENE & BEAT-SYNCED AUDIO MASTER (-22.0 LUFS / -2.5 dBTP)
+// ============================================================================
+
+priv fn build_audio() -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur_ns = bloodshot.ms(DURATION_MS)
+    let track = audio.sfx.Track.new(dur_ns, 48000u32)
+    // Tactile drafting ticks during sketch strokes (0.1 -> 2.6 s)
+    for i in 0..10 {
+        let ts = 0.20 + i.to_f32() * 0.24
+        let hz = 420.0 + (i % 4).to_f32() * 65.0
+        track.add_harmonic_tick(ts.to_f64(), hz.to_f64(), -0.22 + (i % 3).to_f32() * 0.22, -24.0)
+    }
+    // Compile laser sweep riser & snap lock (3.0 s)
+    track.add_anticipation_riser(3.0, 0.45, -20.0)
+    track.add_harmonic_tick(3.0, 528.0, 0.0, -14.0)
+    track.add_harmonic_tick(4.55, 660.0, 0.25, -15.0)
+    // 3D Camera swoop & staggered hardware extrusion clicks (5.4 -> 7.6 s)
+    track.add_anticipation_riser(5.4, 0.55, -19.0)
+    track.add_harmonic_tick(5.65, 396.0, -0.28, -16.0)
+    track.add_harmonic_tick(6.05, 440.0, -0.18, -16.0)
+    track.add_harmonic_tick(6.35, 528.0, 0.08, -16.0)
+    track.add_harmonic_tick(6.70, 594.0, 0.22, -14.0)
+    // Live LED ignite & hero lockup chord (7.4 s & 8.8 s)
+    track.add_harmonic_tick(7.40, 792.0, 0.0, -15.0)
+    track.add_anticipation_riser(8.80, 0.50, -21.0)
+    track.add_harmonic_tick(8.80, 440.0, -0.25, -15.0)
+    track.add_harmonic_tick(8.80, 660.0, 0.25, -16.0)
+    let path = "target/sketch_to_pcb.wav"
+    bloodshot.write_wav_i16(path, track.master_clean(-22.0, -2.5))?
+    path
+}
+
+pub fn sketch_to_pcb_scene() -> bloodshot.Scene<SketchPcbRig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Sketch")
+    seq.seek(bloodshot.ms(3000u64))
+    let _ = seq.beat("CompileRoute")
+    seq.seek(bloodshot.ms(5400u64))
+    let _ = seq.beat("Extrude3D")
+    seq.seek(bloodshot.ms(8600u64))
+    let _ = seq.beat("LiveHero")
+    seq.seek(bloodshot.ms(DURATION_MS))
+
+    let g = bloodshot.Geometry3D {}
+    let rig = build_rig(mut g)?
+    let audio_path = build_audio()?
+
+    bloodshot.Scene<SketchPcbRig> {
+        title: "Sketch to PCB"
+        duration_ns: bloodshot.ms(DURATION_MS)
+        tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec {
+            fps: bloodshot.Fps(30u32)
+            shutter_samples: bloodshot.SubSamples(1u8)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        rig: move rig
+        geometry: move g
+        audio: [bloodshot.AudioClip.single(audio_path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(sketch_to_pcb_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("Sketch to PCB: ${e.detail}"); 1u8 }
+        }
+    }
+}

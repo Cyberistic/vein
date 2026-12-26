@@ -1,0 +1,432 @@
+// Failure-first, stability, symmetry, zero-alloc budget, and property fuzz tests for vein_fluid.
+
+// --- Zero-allocation budget test wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_inject(mut field: BloodField, x: f32, y: f32, r: f32, s: f32) {
+    inject_impulse(mut field, x, y, r, s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_dipole(mut field: BloodField, x: f32, y: f32, vx: f32, vy: f32, r: f32, s: f32) {
+    inject_dipole(mut field, x, y, vx, vy, r, s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_pan(mut field: BloodField, dx: i32, dy: i32) {
+    pan_origin(mut field, dx, dy)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_step(mut field: BloodField, dt_s: f32) {
+    step(mut field, dt_s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_sample_all(
+    field: BloodField,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    damp: f32,
+) -> (f32, f32, f32, NodeTilt3D) {
+    let h = sample_height(field, u0, v0)
+    let (gx, gy) = sample_grad(field, u0, v0)
+    let tilt = sample_node_buoyancy(field, u0, v0, u1, v1, damp)
+    (h, gx, gy, tilt)
+}
+
+// --- Helper invariants ---
+
+priv fn assert_field_well_formed(field: BloodField) {
+    let n = (field.config.width * field.config.height).to_u64()
+    assert field.h_curr.len() == n
+    assert field.h_prev.len() == n
+    assert field.nx.len() == n
+    assert field.ny.len() == n
+    assert field.wetness.len() == n
+    for i in 0..n {
+        let hc = field.h_curr[i]
+        let hp = field.h_prev[i]
+        let gx = field.nx[i]
+        let gy = field.ny[i]
+        let w = field.wetness[i]
+        assert hc.is_finite()
+        assert hp.is_finite()
+        assert gx.is_finite()
+        assert gy.is_finite()
+        assert w.is_finite()
+        assert std.f32.abs(hc) <= MAX_HEIGHT + 1e-4f32
+        assert std.f32.abs(hp) <= MAX_HEIGHT + 1e-4f32
+        assert w >= 0.0f32 && w <= 1.0f32
+    }
+}
+
+priv fn max_abs_height(field: BloodField) -> f32 {
+    let best: f32 = 0.0f32
+    for i in 0..field.h_curr.len() {
+        let a = std.f32.abs(field.h_curr[i])
+        if a > best { best = a }
+    }
+    best
+}
+
+// --- 1. Failure-first config & grid validation ---
+
+test "invalid grid sizes return FluidError InvalidGridSize" {
+    let base = BloodFluidConfig.default()
+
+    assert (try BloodField.new(BloodFluidConfig { width: 0u32, ..base })) is .Err(.InvalidGridSize)
+    assert (try BloodField.new(BloodFluidConfig { height: 0u32, ..base })) is .Err(.InvalidGridSize)
+    assert (try BloodField.new(BloodFluidConfig { width: 4u32, height: 4u32, ..base })) is .Err(.InvalidGridSize)
+    assert (try BloodField.new(BloodFluidConfig { width: 48u32, height: 64u32, ..base })) is .Err(.InvalidGridSize)
+    assert (try BloodField.new(BloodFluidConfig { width: 64u32, height: 63u32, ..base })) is .Err(.InvalidGridSize)
+    assert (try BloodField.new(BloodFluidConfig { width: 1024u32, height: 64u32, ..base })) is .Err(.InvalidGridSize)
+    assert (try BloodField.new(BloodFluidConfig { width: 64u32, height: 2048u32, ..base })) is .Err(.InvalidGridSize)
+}
+
+test "invalid physical config parameters return FluidError InvalidConfig" {
+    let base = BloodFluidConfig.default()
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+
+    assert (try BloodField.new(BloodFluidConfig { wave_speed: 0.0f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { wave_speed: -5.0f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { wave_speed: nan, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { viscosity_damping: -0.1f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { viscosity_damping: inf, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { shear_thinning: -0.1f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { shear_thinning: 1.0f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { cfl_max_dt: 0.0f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { world_extent: -10.0f32, ..base })) is .Err(.InvalidConfig)
+    assert (try BloodField.new(BloodFluidConfig { sponge_width: 32u32, ..base })) is .Err(.InvalidConfig)
+}
+
+test "valid power-of-two configs initialize calm zero field" {
+    let f64 = BloodField.new(BloodFluidConfig.with_size(64u32))?
+    assert f64.origin_x == 0i32 && f64.origin_y == 0i32
+    assert f64.energy() == 0.0f32
+    assert sample_height(f64, 0.5f32, 0.5f32) == 0.0f32
+    assert sample_grad(f64, 0.5f32, 0.5f32) == (0.0f32, 0.0f32)
+
+    let rect = BloodField.new(BloodFluidConfig { width: 32u32, height: 16u32, sponge_width: 2u32, ..BloodFluidConfig.default() })?
+    assert rect.h_curr.len() == 512
+    assert_field_well_formed(rect)
+}
+
+// --- 2. Adversarial NaN / Inf / extreme inputs ---
+
+test "adversarial NaN Inf and extreme inputs never corrupt field" {
+    let field = BloodField.new(BloodFluidConfig.with_size(32u32))?
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+
+    inject_impulse(mut field, nan, 16.0f32, 3.0f32, 5.0f32)
+    inject_impulse(mut field, 16.0f32, inf, 3.0f32, 5.0f32)
+    inject_impulse(mut field, 16.0f32, 16.0f32, -2.0f32, 5.0f32)
+    inject_impulse(mut field, 16.0f32, 16.0f32, 3.0f32, nan)
+    assert field.energy() == 0.0f32
+
+    // Extreme strength clamps safely within MAX_HEIGHT.
+    inject_impulse(mut field, 16.0f32, 16.0f32, 4.0f32, 100000.0f32)
+    assert_field_well_formed(field)
+
+    // Invalid dt_s are no-ops; huge dt_s stays CFL-stable.
+    step(mut field, 0.0f32)
+    step(mut field, -1.0f32)
+    step(mut field, nan)
+    step(mut field, inf)
+    step(mut field, 100.0f32)
+    assert_field_well_formed(field)
+
+    // Sampling with non-finite UVs returns clean zeros.
+    assert sample_height(field, nan, 0.5f32) == 0.0f32
+    assert sample_grad(field, 0.5f32, inf) == (0.0f32, 0.0f32)
+    assert sample_node_buoyancy(field, nan, 0.2f32, 0.4f32, 0.4f32, 1.0f32) == NodeTilt3D.flat()
+
+    // Extreme i32.MIN pan_origin does not overflow and clears whole grid cleanly.
+    pan_origin(mut field, std.i32.MIN, std.i32.MAX)
+    assert max_abs_height(field) == 0.0f32
+    assert field.energy() == 0.0f32
+}
+
+// --- 3. CFL stability & monotonic energy decay proof (500 steps) ---
+
+test "500 consecutive steps after violent impulses stay CFL-stable and monotonically decay to zero" {
+    let field = BloodField.new(BloodFluidConfig.with_size(64u32))?
+
+    // Violent multi-point splash + dipole wake + border strike.
+    inject_impulse(mut field, 32.0f32, 32.0f32, 4.5f32, 500.0f32)
+    inject_impulse(mut field, 20.0f32, 44.0f32, 3.0f32, -400.0f32)
+    inject_dipole(mut field, 42.0f32, 24.0f32, 10.0f32, -6.0f32, 3.5f32, 250.0f32)
+    inject_impulse(mut field, 2.0f32, 2.0f32, 3.0f32, 300.0f32)
+
+    let dt = 1.0f32 / 60.0f32
+    step(mut field, dt)
+    let initial_energy = field.energy()
+    assert initial_energy > 1.0f32
+    let prev_energy = initial_energy
+
+    for _ in 0..500 {
+        step(mut field, dt)
+        let e = field.energy()
+        assert e.is_finite()
+        // Exact Crank-Nicolson Lyapunov energy decay (tiny f32 rounding slack).
+        assert e <= prev_energy + 1e-3f32
+        prev_energy = e
+    }
+
+    assert_field_well_formed(field)
+    // After 500 viscous steps (~8.3 s), wave energy has decayed to near-zero equilibrium.
+    assert prev_energy < initial_energy * 1e-4f32
+    assert max_abs_height(field) < 1e-2f32
+}
+
+test "excessive wave_speed is CFL-clamped and never diverges" {
+    let cfg = BloodFluidConfig {
+        width: 32u32,
+        height: 32u32,
+        wave_speed: 50000.0f32,
+        viscosity_damping: 2.0f32,
+        shear_thinning: 0.5f32,
+        sponge_width: 4u32,
+        cfl_max_dt: 1.0f32 / 60.0f32,
+        world_extent: 64.0f32,
+    }
+    let field = BloodField.new(cfg)?
+    inject_impulse(mut field, 16.0f32, 16.0f32, 2.5f32, 12.0f32)
+    let dt = 1.0f32 / 60.0f32
+    step(mut field, dt)
+    let prev_e = field.energy()
+    assert prev_e > 0.0f32
+
+    for _ in 0..200 {
+        step(mut field, dt)
+        let e = field.energy()
+        assert e.is_finite()
+        assert e <= prev_e + 1e-3f32
+        prev_e = e
+    }
+    assert_field_well_formed(field)
+    assert prev_e < 1e-2f32
+}
+
+// --- 4. Toroidal wrap & pan continuity proof ---
+
+test "pan_origin shifts interior wave peaks without smear and zeroes newly exposed strips" {
+    let w: u32 = 32u32
+    let field = BloodField.new(BloodFluidConfig.with_size(w))?
+    inject_impulse(mut field, 16.0f32, 18.0f32, 3.0f32, 6.0f32)
+    step(mut field, 1.0f32 / 60.0f32)
+    step(mut field, 1.0f32 / 60.0f32)
+
+    let wf = w.to_f32()
+    // Snapshot interior region [5..32) x [3..32) before pan (+5, +3).
+    let snap_h: Vec<f32> = []
+    let snap_gx: Vec<f32> = []
+    let snap_gy: Vec<f32> = []
+    for ly in 3u32..w {
+        for lx in 5u32..w {
+            let u = lx.to_f32() / wf
+            let v = ly.to_f32() / wf
+            snap_h.push(sample_height(field, u, v))
+            let (gx, gy) = sample_grad(field, u, v)
+            snap_gx.push(gx)
+            snap_gy.push(gy)
+        }
+    }
+
+    pan_origin(mut field, 5i32, 3i32)
+    assert field.origin_x == 5i32 && field.origin_y == 3i32
+
+    // Interior shifted to [0..27) x [0..29) must be bit-identical (zero smear!).
+    let k: u64 = 0
+    for ly in 0u32..(w - 3u32) {
+        for lx in 0u32..(w - 5u32) {
+            let u = lx.to_f32() / wf
+            let v = ly.to_f32() / wf
+            assert sample_height(field, u, v) == snap_h[k]
+            let (gx, gy) = sample_grad(field, u, v)
+            assert gx == snap_gx[k]
+            assert gy == snap_gy[k]
+            k += 1
+        }
+    }
+
+    // Newly exposed right strip [27..32) and bottom strip [29..32) must be cleanly 0.0.
+    for ly in 0u32..w {
+        for lx in (w - 5u32)..w {
+            assert sample_height(field, lx.to_f32() / wf, ly.to_f32() / wf) == 0.0f32
+            assert sample_grad(field, lx.to_f32() / wf, ly.to_f32() / wf) == (0.0f32, 0.0f32)
+        }
+    }
+    for ly in (w - 3u32)..w {
+        for lx in 0u32..w {
+            assert sample_height(field, lx.to_f32() / wf, ly.to_f32() / wf) == 0.0f32
+            assert sample_grad(field, lx.to_f32() / wf, ly.to_f32() / wf) == (0.0f32, 0.0f32)
+        }
+    }
+
+    // Now pan negative across origin (0 -> negative coordinates): (-9, -6).
+    let peak_before = sample_height(field, 11.0f32 / wf, 15.0f32 / wf)
+    assert peak_before != 0.0f32
+    pan_origin(mut field, -9i32, -6i32)
+    assert field.origin_x == -4i32 && field.origin_y == -3i32
+    assert sample_height(field, 20.0f32 / wf, 21.0f32 / wf) == peak_before
+
+    // Newly exposed left strip [0..9) and top strip [0..6) must be cleanly 0.0.
+    for ly in 0u32..w {
+        for lx in 0u32..9u32 {
+            assert sample_height(field, lx.to_f32() / wf, ly.to_f32() / wf) == 0.0f32
+        }
+    }
+    for ly in 0u32..6u32 {
+        for lx in 0u32..w {
+            assert sample_height(field, lx.to_f32() / wf, ly.to_f32() / wf) == 0.0f32
+        }
+    }
+
+    // Toroidal UV wrap continuity: u == u + 1.0 == u - 1.0.
+    let h0 = sample_height(field, 0.625f32, 0.65625f32)
+    assert sample_height(field, 1.625f32, -0.34375f32) == h0
+    assert sample_grad(field, 1.625f32, -0.34375f32) == sample_grad(field, 0.625f32, 0.65625f32)
+}
+
+// --- 5. Buoyancy symmetry, slope response, inertia & damping proof ---
+
+test "buoyancy flat fluid is zero sloped waves tilt symmetrically and damping zero locks flat" {
+    let field = BloodField.new(BloodFluidConfig.with_size(64u32))?
+
+    // Flat resting fluid -> exact zero tilt and zero meniscus.
+    let flat = sample_node_buoyancy(field, 0.4f32, 0.4f32, 0.6f32, 0.6f32, 1.0f32)
+    assert flat == NodeTilt3D.flat()
+
+    // Impulse on the +X (right) side of a centered slab [0.4375..0.5625] -> cells [28..36].
+    let f_right = BloodField.new(BloodFluidConfig.with_size(64u32))?
+    inject_impulse(mut f_right, 38.0f32, 32.0f32, 5.0f32, 6.0f32)
+    let t_right = sample_node_buoyancy(f_right, 0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32, 1.0f32)
+    assert t_right.z_heave > 0.0f32
+    assert t_right.roll_y < 0.0f32
+    assert std.f32.abs(t_right.pitch_x) < 1e-5f32
+    assert t_right.meniscus > 0.0f32 && t_right.meniscus <= 1.0f32
+
+    // Mirror impulse on the -X (left) side (cell 26, symmetric around 32) -> exact opposite roll_y.
+    let f_left = BloodField.new(BloodFluidConfig.with_size(64u32))?
+    inject_impulse(mut f_left, 26.0f32, 32.0f32, 5.0f32, 6.0f32)
+    let t_left = sample_node_buoyancy(f_left, 0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32, 1.0f32)
+    assert t_left.roll_y > 0.0f32
+    assert std.f32.abs(t_left.roll_y + t_right.roll_y) < 1e-5f32
+    assert std.f32.abs(t_left.z_heave - t_right.z_heave) < 1e-5f32
+    assert std.f32.abs(t_left.meniscus - t_right.meniscus) < 1e-5f32
+
+    // Impulse on +Y (bottom) vs -Y (top) -> symmetric opposite pitch_x.
+    let f_bot = BloodField.new(BloodFluidConfig.with_size(64u32))?
+    inject_impulse(mut f_bot, 32.0f32, 38.0f32, 5.0f32, 6.0f32)
+    let t_bot = sample_node_buoyancy(f_bot, 0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32, 1.0f32)
+    assert t_bot.pitch_x > 0.0f32
+    assert std.f32.abs(t_bot.roll_y) < 1e-5f32
+
+    let f_top = BloodField.new(BloodFluidConfig.with_size(64u32))?
+    inject_impulse(mut f_top, 32.0f32, 26.0f32, 5.0f32, 6.0f32)
+    let t_top = sample_node_buoyancy(f_top, 0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32, 1.0f32)
+    assert t_top.pitch_x < 0.0f32
+    assert std.f32.abs(t_top.pitch_x + t_bot.pitch_x) < 1e-5f32
+
+    // damping_factor = 0 locks edited/focused node completely flat while meniscus remains wet.
+    let t_locked = sample_node_buoyancy(f_right, 0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32, 0.0f32)
+    assert t_locked.z_heave == 0.0f32
+    assert t_locked.pitch_x == 0.0f32
+    assert t_locked.roll_y == 0.0f32
+    assert t_locked.meniscus == t_right.meniscus
+
+    // damping_factor = 0.5 scales heave and tilt down smoothly.
+    let t_half = sample_node_buoyancy(f_right, 0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32, 0.5f32)
+    assert std.f32.abs(t_half.z_heave - t_right.z_heave * 0.5f32) < 1e-5f32
+    assert std.f32.abs(t_half.roll_y - t_right.roll_y * 0.5f32) < 1e-5f32
+
+    // Aabb32 convenience wrapper matches 4-coordinate signature identically.
+    let uv_box = Aabb32.new(0.4375f32, 0.4375f32, 0.5625f32, 0.5625f32)
+    assert sample_node_buoyancy_aabb(f_right, uv_box, 1.0f32) == t_right
+}
+
+// --- 6. Zero-allocation hot-path @budget proof ---
+
+test "step inject pan and sample_node_buoyancy perform zero heap allocations" {
+    let field = BloodField.new(BloodFluidConfig.with_size(32u32))?
+
+    // Warm up then run all hot paths under @budget(max_heap_allocs: 0).
+    budget_inject(mut field, 16.0f32, 16.0f32, 3.0f32, 4.0f32)
+    budget_dipole(mut field, 12.0f32, 14.0f32, 4.0f32, -2.0f32, 2.5f32, 3.0f32)
+    budget_pan(mut field, 3i32, -2i32)
+    budget_step(mut field, 1.0f32 / 60.0f32)
+    let (h, gx, gy, tilt) = budget_sample_all(field, 0.35f32, 0.35f32, 0.55f32, 0.55f32, 1.0f32)
+    assert h.is_finite() && gx.is_finite() && gy.is_finite()
+    assert tilt.z_heave.is_finite() && tilt.pitch_x.is_finite() && tilt.roll_y.is_finite() && tilt.meniscus.is_finite()
+}
+
+// --- 7. Property fuzzer over random impulse + pan + step + buoyancy sequences ---
+
+test "fuzz random impulse pan step and buoyancy sequences remain finite bounded and decay" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let field = BloodField.new(BloodFluidConfig.with_size(16u32))?
+    let ops = random.uint_span(4, 16)
+
+    for _ in 0..ops {
+        let kind = random.uint_span(0, 4)
+        if kind == 0 {
+            let x = random.int_span(-3, 19).to_f32()
+            let y = random.int_span(-3, 19).to_f32()
+            let r = random.uint_span(1, 6).to_f32() * 0.75f32
+            let s = random.int_span(-80, 80).to_f32() * 0.5f32
+            budget_inject(mut field, x, y, r, s)
+        } else if kind == 1 {
+            let x = random.uint_span(0, 15).to_f32()
+            let y = random.uint_span(0, 15).to_f32()
+            let vx = random.int_span(-20, 20).to_f32()
+            let vy = random.int_span(-20, 20).to_f32()
+            let r = random.uint_span(1, 5).to_f32()
+            let s = random.int_span(-40, 40).to_f32() * 0.25f32
+            budget_dipole(mut field, x, y, vx, vy, r, s)
+        } else if kind == 2 {
+            let dx = random.int_span(-20, 20).to_i32()
+            let dy = random.int_span(-20, 20).to_i32()
+            budget_pan(mut field, dx, dy)
+        } else {
+            let dt_ms = random.uint_span(0, 50).to_f32()
+            budget_step(mut field, dt_ms * 0.001f32)
+        }
+
+        // Sample random buoyancy slab and verify strict bounds.
+        let u0 = random.int_span(-50, 150).to_f32() * 0.01f32
+        let v0 = random.int_span(-50, 150).to_f32() * 0.01f32
+        let du = random.uint_span(0, 40).to_f32() * 0.01f32
+        let dv = random.uint_span(0, 40).to_f32() * 0.01f32
+        let damp = random.uint_span(0, 4).to_f32() * 0.25f32
+        let (h, gx, gy, tilt) = budget_sample_all(field, u0, v0, u0 + du, v0 + dv, damp)
+        assert h.is_finite() && gx.is_finite() && gy.is_finite()
+        assert tilt.z_heave.is_finite()
+        assert tilt.pitch_x.is_finite() && std.f32.abs(tilt.pitch_x) <= MAX_TILT_RAD + 1e-5f32
+        assert tilt.roll_y.is_finite() && std.f32.abs(tilt.roll_y) <= MAX_TILT_RAD + 1e-5f32
+        assert tilt.meniscus.is_finite() && tilt.meniscus >= 0.0f32 && tilt.meniscus <= 1.0f32
+        if damp == 0.0f32 {
+            assert tilt.z_heave == 0.0f32 && tilt.pitch_x == 0.0f32 && tilt.roll_y == 0.0f32
+        }
+    }
+
+    assert_field_well_formed(field)
+
+    // Calm decay after the random storm must strictly decrease energy without NaN/Inf.
+    let dt = 1.0f32 / 60.0f32
+    budget_step(mut field, dt)
+    let e_start = field.energy()
+    let e_prev = e_start
+    for _ in 0..16 {
+        budget_step(mut field, dt)
+        let e = field.energy()
+        assert e.is_finite()
+        assert e <= e_prev + 1e-3f32
+        e_prev = e
+    }
+    assert e_prev <= e_start + 1e-3f32
+}

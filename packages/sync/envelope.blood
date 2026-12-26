@@ -1,0 +1,841 @@
+namespace vein.sync
+
+// Typed multiplayer sync envelopes and hardened CRDT-backed ReplicaState (Plan 013 C1-C10):
+// - C1: Monotonic HLC receive on every remote apply and snapshot restore (never discarded).
+// - C2: Bounded causal VersionVector deduplication replacing unbounded `seen_ops`.
+// - C3: Independent per-field LWW cells for node alive, kind, x, y, w, h, and properties
+//       so dragging a node never stomps concurrent kind/size/property edits.
+// - C4: Add-wins Observed-Remove Set (`OrLinkSet`) for concurrent net connect/disconnect.
+// - C5: Spatial filter gap tracking (`CellWatermark` / `FilterApplyReport`) so filtered-out
+//       cells immediately trigger resync on pan-back instead of silently diverging.
+// - C6: MoveTree delete-as-move to `TRASH` sentinel support.
+// - C7: Collision-free `EntityId` allocator alongside legacy `u32` IDs.
+
+/// Node geometry and kind payload reconstructed from independent per-field LWW cells.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeData {
+    pub kind: u32
+    pub x_bits: u64
+    pub y_bits: u64
+}
+
+/// Composite key identifying a property cell on a node.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PropKey {
+    pub node_id: u32
+    pub prop_id: u32
+}
+
+/// Composite key identifying a port-to-net attachment.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NetLinkKey {
+    pub net_id: u32
+    pub port_id: u32
+}
+
+/// Per-cell sequence watermark and gap status for spatial-filtered replication.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellWatermark {
+    pub cell: CellKey
+    pub last_seq: u64
+    pub skipped_ops: u64
+    pub gap_detected: bool
+}
+
+/// Structured report returned by `ReplicaState.apply_filtered_tracked`.
+@derive(Eq, Show)
+pub struct FilterApplyReport {
+    pub applied: u64
+    pub filtered_out: u64
+    pub gaps_detected: u64
+    pub resync_cells: Vec<CellKey>
+}
+
+/// Atomic graph mutation carried inside a Vein `SyncEnvelope`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SyncOp {
+    NodeUpsert { node_id: u32, kind: u32, x_bits: u64, y_bits: u64 }
+    NodeDelete { node_id: u32 }
+    PropSet { node_id: u32, prop_id: u32, val_bits: u64 }
+    MoveParent(MoveOp)
+    NetConnect { net_id: u32, port_id: u32 }
+    NetDisconnect { net_id: u32, port_id: u32 }
+    NodeMove { node_id: u32, x_bits: u64, y_bits: u64 }
+    NodeResize { node_id: u32, w_bits: u64, h_bits: u64 }
+    NodeSetKind { node_id: u32, kind: u32 }
+    NetConnectDot { net_id: u32, port_id: u32, dot: Dot }
+    NetDisconnectDot { net_id: u32, port_id: u32, dot: Dot }
+}
+
+/// Spatial-cell-addressed multiplayer sync envelope.
+@derive(Eq, Hash, Show)
+pub struct SyncEnvelope {
+    pub seq: u64
+    pub cell: CellKey
+    pub ts: Hlc
+    pub op: SyncOp
+}
+
+/// Replicated multiplayer graph state backed by HLC, VersionVector, independent per-field LWW cells,
+/// add-wins OR-Set net links, Kleppmann cycle-free MoveTree (with TRASH), and cell gap watermarks.
+pub struct ReplicaState {
+    priv replica_id: u32
+    priv clock: Hlc
+    priv next_seq: u64
+    priv entity_alloc: EntityAllocator
+    priv vv: VersionVector
+    priv zero_seq_seen: Set<Hlc>
+    priv node_alive: Map<u32, LwwReg<u8>>
+    priv node_kind: Map<u32, LwwReg<u32>>
+    priv node_x: Map<u32, LwwReg<u64>>
+    priv node_y: Map<u32, LwwReg<u64>>
+    priv node_w: Map<u32, LwwReg<u64>>
+    priv node_h: Map<u32, LwwReg<u64>>
+    priv props: Map<PropKey, LwwReg<u64>>
+    priv nets_or: OrLinkSet
+    priv nets_legacy: Map<NetLinkKey, LwwReg<u8>>
+    priv tree: MoveTree
+    priv move_ops: Vec<MoveOp>
+    priv cell_watermarks: Map<CellKey, CellWatermark>
+}
+
+/// Create a fresh empty ReplicaState for `replica_id`.
+pub fn ReplicaState.new(replica_id: u32) -> ReplicaState {
+    ReplicaState {
+        replica_id
+        clock: Hlc.zero(replica_id)
+        next_seq: 1
+        entity_alloc: EntityAllocator.new(replica_id)
+        vv: VersionVector.new()
+        zero_seq_seen: Set.new<Hlc>()
+        node_alive: Map.new<u32, LwwReg<u8>>()
+        node_kind: Map.new<u32, LwwReg<u32>>()
+        node_x: Map.new<u32, LwwReg<u64>>()
+        node_y: Map.new<u32, LwwReg<u64>>()
+        node_w: Map.new<u32, LwwReg<u64>>()
+        node_h: Map.new<u32, LwwReg<u64>>()
+        props: Map.new<PropKey, LwwReg<u64>>()
+        nets_or: OrLinkSet.new()
+        nets_legacy: Map.new<NetLinkKey, LwwReg<u8>>()
+        tree: MoveTree.new()
+        move_ops: []
+        cell_watermarks: Map.new<CellKey, CellWatermark>()
+    }
+}
+
+priv fn merge_u8_cell(mut tbl: Map<u32, LwwReg<u8>>, id: u32, incoming: LwwReg<u8>) {
+    if tbl.lookup(id) is .Some(existing) {
+        tbl.insert(id, LwwReg.merge(existing, incoming))
+    } else {
+        tbl.insert(id, incoming)
+    }
+}
+
+priv fn merge_u32_cell(mut tbl: Map<u32, LwwReg<u32>>, id: u32, incoming: LwwReg<u32>) {
+    if tbl.lookup(id) is .Some(existing) {
+        tbl.insert(id, LwwReg.merge(existing, incoming))
+    } else {
+        tbl.insert(id, incoming)
+    }
+}
+
+priv fn merge_u64_cell(mut tbl: Map<u32, LwwReg<u64>>, id: u32, incoming: LwwReg<u64>) {
+    if tbl.lookup(id) is .Some(existing) {
+        tbl.insert(id, LwwReg.merge(existing, incoming))
+    } else {
+        tbl.insert(id, incoming)
+    }
+}
+
+priv fn apply_op_internal(mut st: ReplicaState, ts: Hlc, op: SyncOp) {
+    match op {
+        .NodeUpsert { node_id, kind, x_bits, y_bits } => {
+            merge_u8_cell(mut st.node_alive, node_id, LwwReg.set(ts, 1u8))
+            merge_u32_cell(mut st.node_kind, node_id, LwwReg.set(ts, kind))
+            merge_u64_cell(mut st.node_x, node_id, LwwReg.set(ts, x_bits))
+            merge_u64_cell(mut st.node_y, node_id, LwwReg.set(ts, y_bits))
+        }
+        .NodeDelete { node_id } => {
+            merge_u8_cell(mut st.node_alive, node_id, LwwReg.tombstone<u8>(ts))
+        }
+        .NodeMove { node_id, x_bits, y_bits } => {
+            merge_u64_cell(mut st.node_x, node_id, LwwReg.set(ts, x_bits))
+            merge_u64_cell(mut st.node_y, node_id, LwwReg.set(ts, y_bits))
+        }
+        .NodeResize { node_id, w_bits, h_bits } => {
+            merge_u64_cell(mut st.node_w, node_id, LwwReg.set(ts, w_bits))
+            merge_u64_cell(mut st.node_h, node_id, LwwReg.set(ts, h_bits))
+        }
+        .NodeSetKind { node_id, kind } => {
+            merge_u32_cell(mut st.node_kind, node_id, LwwReg.set(ts, kind))
+        }
+        .PropSet { node_id, prop_id, val_bits } => {
+            let key = PropKey { node_id, prop_id }
+            let incoming = LwwReg.set(ts, val_bits)
+            if st.props.lookup(key) is .Some(existing) {
+                st.props.insert(key, LwwReg.merge(existing, incoming))
+            } else {
+                st.props.insert(key, incoming)
+            }
+        }
+        .MoveParent(m) => {
+            let stamped = MoveOp.new(ts, m.child, m.new_parent, m.meta)
+            if st.tree.apply_op(stamped) {
+                st.move_ops.push(stamped)
+            }
+        }
+        .NetConnect { net_id, port_id } => {
+            let key = NetLinkKey { net_id, port_id }
+            let incoming = LwwReg.set(ts, 1u8)
+            if st.nets_legacy.lookup(key) is .Some(existing) {
+                st.nets_legacy.insert(key, LwwReg.merge(existing, incoming))
+            } else {
+                st.nets_legacy.insert(key, incoming)
+            }
+        }
+        .NetDisconnect { net_id, port_id } => {
+            let key = NetLinkKey { net_id, port_id }
+            let tomb = LwwReg.tombstone<u8>(ts)
+            if st.nets_legacy.lookup(key) is .Some(existing) {
+                st.nets_legacy.insert(key, LwwReg.merge(existing, tomb))
+            } else {
+                st.nets_legacy.insert(key, tomb)
+            }
+        }
+        .NetConnectDot { net_id, port_id, dot } => {
+            let _ = st.nets_or.add(pack_pair(net_id, port_id), dot)
+        }
+        .NetDisconnectDot { net_id, port_id, dot } => {
+            let _ = st.nets_or.remove_dot(pack_pair(net_id, port_id), dot)
+        }
+    }
+}
+
+/// Allocate a collision-free globally unique `EntityId` scoped to this replica.
+pub fn ReplicaState.alloc_entity_id(mut st: ReplicaState) -> EntityId {
+    st.entity_alloc.next_id()
+}
+
+/// Emit and optimistically apply a local operation, returning a broadcastable `SyncEnvelope`.
+pub fn ReplicaState.emit_local(
+    mut st: ReplicaState,
+    cell: CellKey,
+    now_ms: u64,
+    op: SyncOp,
+) -> SyncEnvelope {
+    let ts = st.clock.tick(now_ms)
+    let seq = st.next_seq
+    st.next_seq += 1
+    let normalized = match op {
+        .MoveParent(m) => SyncOp.MoveParent(MoveOp.new(ts, m.child, m.new_parent, m.meta))
+        other => other
+    }
+    let _obs = st.vv.observe(Dot.new(ts.replica, seq))
+    apply_op_internal(mut st, ts, normalized)
+    SyncEnvelope { seq, cell, ts, op: normalized }
+}
+
+/// Emit a true add-wins OR-Set net connection tagged with this replica's unique causal `Dot`.
+pub fn ReplicaState.emit_net_connect(
+    mut st: ReplicaState,
+    cell: CellKey,
+    now_ms: u64,
+    net_id: u32,
+    port_id: u32,
+) -> SyncEnvelope {
+    let dot = Dot.new(st.replica_id, st.next_seq)
+    st.emit_local(cell, now_ms, SyncOp.NetConnectDot { net_id, port_id, dot })
+}
+
+/// Emit add-wins OR-Set disconnect envelopes removing ONLY currently observed dots for `(net_id, port_id)`.
+/// Any concurrent remote `emit_net_connect` with a fresh dot survives (add-wins convergence!).
+pub fn ReplicaState.emit_net_disconnect(
+    mut st: ReplicaState,
+    cell: CellKey,
+    now_ms: u64,
+    net_id: u32,
+    port_id: u32,
+) -> Vec<SyncEnvelope> {
+    let dots = st.nets_or.observed_dots(pack_pair(net_id, port_id))
+    let out: Vec<SyncEnvelope> = Vec.with_capacity<SyncEnvelope>(dots.len())
+    for i in 0..dots.len() {
+        out.push(st.emit_local(cell, now_ms, SyncOp.NetDisconnectDot { net_id, port_id, dot: dots[i] }))
+    }
+    out
+}
+
+/// Apply a remote (or replayed) `SyncEnvelope` with monotonic HLC merge (C1)
+/// and bounded `VersionVector` deduplication (C2).
+/// Returns `true` if newly applied, `false` if already observed.
+pub fn ReplicaState.apply_envelope(mut st: ReplicaState, env: SyncEnvelope, now_ms: u64) -> bool {
+    let is_new = if env.seq > 0u64 {
+        st.vv.observe(Dot.new(env.ts.replica, env.seq))
+    } else {
+        st.zero_seq_seen.insert(env.ts)
+    }
+    if !is_new {
+        return false
+    }
+    st.clock = st.clock.receive_remote(env.ts, now_ms)
+    apply_op_internal(mut st, env.ts, env.op)
+    true
+}
+
+/// Apply only envelopes whose spatial cell is subscribed in `coverage`, tracking per-cell
+/// sequence watermarks and flagging gaps so panning back into skipped cells triggers resync.
+pub fn ReplicaState.apply_filtered_tracked(
+    mut st: ReplicaState,
+    envs: [SyncEnvelope],
+    coverage: ViewportCoverage,
+    now_ms: u64,
+) -> FilterApplyReport {
+    let applied: u64 = 0
+    let filtered_out: u64 = 0
+    let gaps_detected: u64 = 0
+    let resync_cells: Vec<CellKey> = []
+
+    for i in 0..envs.len() {
+        let env = envs[i]
+        let cell = env.cell
+        if coverage.contains_cell(cell) {
+            let wm = st.cell_watermarks.lookup(cell)
+                ?? CellWatermark { cell, last_seq: 0u64, skipped_ops: 0u64, gap_detected: false }
+            let seq_gap = env.seq > 0u64 && wm.last_seq > 0u64 && env.seq > wm.last_seq + 1u64
+            let had_skipped = wm.skipped_ops > 0u64
+            let has_gap = wm.gap_detected || seq_gap || had_skipped
+            if has_gap && !resync_cells.contains(cell) {
+                resync_cells.push(cell)
+                gaps_detected += 1
+            }
+            if st.apply_envelope(env, now_ms) {
+                applied += 1
+            }
+            let next_last = if env.seq > wm.last_seq { env.seq } else { wm.last_seq }
+            st.cell_watermarks.insert(cell, CellWatermark {
+                cell
+                last_seq: next_last
+                skipped_ops: wm.skipped_ops
+                gap_detected: has_gap
+            })
+        } else {
+            filtered_out += 1
+            let wm = st.cell_watermarks.lookup(cell)
+                ?? CellWatermark { cell, last_seq: 0u64, skipped_ops: 0u64, gap_detected: false }
+            st.cell_watermarks.insert(cell, CellWatermark {
+                cell
+                last_seq: wm.last_seq
+                skipped_ops: wm.skipped_ops + 1
+                gap_detected: true
+            })
+        }
+    }
+
+    FilterApplyReport { applied, filtered_out, gaps_detected, resync_cells }
+}
+
+/// Apply only envelopes whose spatial cell is subscribed in `coverage`.
+/// Returns the count of newly applied envelopes while recording cell gap watermarks.
+pub fn ReplicaState.apply_filtered(
+    mut st: ReplicaState,
+    envs: [SyncEnvelope],
+    coverage: ViewportCoverage,
+    now_ms: u64,
+) -> u64 {
+    let report = st.apply_filtered_tracked(envs, coverage, now_ms)
+    report.applied
+}
+
+/// Query the tracked spatial watermark for `cell`, if any.
+pub fn ReplicaState.cell_watermark(st: ReplicaState, cell: CellKey) -> Option<CellWatermark> {
+    st.cell_watermarks.lookup(cell)
+}
+
+/// Return all cells in `coverage` that have a detected gap and require snapshot+tail resync.
+pub fn ReplicaState.cells_needing_resync(st: ReplicaState, coverage: ViewportCoverage) -> Vec<CellKey> {
+    let out: Vec<CellKey> = []
+    for i in 0..coverage.cells.len() {
+        let c = coverage.cells[i]
+        if st.cell_watermarks.lookup(c) is .Some(wm) {
+            if wm.gap_detected {
+                out.push(c)
+            }
+        }
+    }
+    out
+}
+
+/// Mark `cell` cleanly resynchronized through `at_seq` after fetching a VGP2 segment snapshot.
+pub fn ReplicaState.mark_cell_synced(mut st: ReplicaState, cell: CellKey, at_seq: u64) {
+    st.cell_watermarks.insert(cell, CellWatermark {
+        cell
+        last_seq: at_seq
+        skipped_ops: 0u64
+        gap_detected: false
+    })
+}
+
+/// Look up live node data reconstructed from independent per-field LWW cells (`.None` if absent/tombstoned).
+pub fn ReplicaState.get_node(st: ReplicaState, node_id: u32) -> Option<NodeData> {
+    let .Some(alive_reg) = st.node_alive.lookup(node_id) else { return .None }
+    if alive_reg.is_deleted() || alive_reg.value.is_none() {
+        return .None
+    }
+    let kind = if st.node_kind.lookup(node_id) is .Some(r) { r.get_cloned() ?? 0u32 } else { 0u32 }
+    let x_bits = if st.node_x.lookup(node_id) is .Some(r) { r.get_cloned() ?? 0u64 } else { 0u64 }
+    let y_bits = if st.node_y.lookup(node_id) is .Some(r) { r.get_cloned() ?? 0u64 } else { 0u64 }
+    .Some(NodeData { kind, x_bits, y_bits })
+}
+
+/// Look up a live node's `(w_bits, h_bits)` dimensions from its independent size LWW cells.
+pub fn ReplicaState.get_node_size(st: ReplicaState, node_id: u32) -> Option<(u64, u64)> {
+    let .Some(alive_reg) = st.node_alive.lookup(node_id) else { return .None }
+    if alive_reg.is_deleted() || alive_reg.value.is_none() {
+        return .None
+    }
+    let w = if st.node_w.lookup(node_id) is .Some(r) { r.get_cloned() ?? 0u64 } else { 0u64 }
+    let h = if st.node_h.lookup(node_id) is .Some(r) { r.get_cloned() ?? 0u64 } else { 0u64 }
+    .Some((w, h))
+}
+
+/// Look up a live node property value (returns `.None` if absent or tombstoned).
+pub fn ReplicaState.get_prop(st: ReplicaState, node_id: u32, prop_id: u32) -> Option<u64> {
+    let .Some(reg) = st.props.lookup(PropKey { node_id, prop_id }) else { return .None }
+    reg.get_cloned()
+}
+
+/// True if `(net_id, port_id)` is currently connected via add-wins OR-Set or legacy LWW link.
+pub fn ReplicaState.is_net_connected(st: ReplicaState, net_id: u32, port_id: u32) -> bool {
+    if st.nets_or.contains(pack_pair(net_id, port_id)) {
+        return true
+    }
+    let .Some(reg) = st.nets_legacy.lookup(NetLinkKey { net_id, port_id }) else { return false }
+    !reg.is_deleted() && reg.value.is_some()
+}
+
+/// Look up currently observed OR-Set dots for `(net_id, port_id)`.
+pub fn ReplicaState.net_observed_dots(st: ReplicaState, net_id: u32, port_id: u32) -> Vec<Dot> {
+    st.nets_or.observed_dots(pack_pair(net_id, port_id))
+}
+
+/// Look up a node's current parent in the Kleppmann MoveTree.
+pub fn ReplicaState.parent_of(st: ReplicaState, node_id: u32) -> Option<u32> {
+    st.tree.parent_of(node_id)
+}
+
+/// True iff `node_id` is trashed (under `TRASH` sentinel) in the Kleppmann MoveTree.
+pub fn ReplicaState.is_trashed(st: ReplicaState, node_id: u32) -> bool {
+    st.tree.is_trashed(node_id)
+}
+
+/// Invariant check: true iff the replicated MoveTree contains any cycle (must always be false).
+pub fn ReplicaState.has_cycle(st: ReplicaState) -> bool {
+    st.tree.has_cycle()
+}
+
+/// Current replica Hybrid Logical Clock.
+pub fn ReplicaState.clock(st: ReplicaState) -> Hlc {
+    st.clock
+}
+
+/// Export sorted causal version vector entries `(replica, contiguous_seq)`.
+pub fn ReplicaState.version_vector_entries(st: ReplicaState) -> Vec<VvEntry> {
+    st.vv.sorted_entries()
+}
+
+/// Current bounded deduplication entry count (`replicas + pending_ooo + zero_seq_fallback`).
+pub fn ReplicaState.dedupe_footprint(st: ReplicaState) -> u64 {
+    st.vv.replica_count() + st.vv.pending_ooo_count() + st.zero_seq_seen.len()
+}
+
+@overflow(wrap)
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+priv fn mix_hlc(h: u64, ts: Hlc) -> u64 {
+    let h1 = mix_u64(h, ts.wall_ms)
+    let h2 = mix_u64(h1, ts.logical.to_u64())
+    mix_u64(h2, ts.replica.to_u64())
+}
+
+priv fn mix_u8_map(h_in: u64, tag: u64, tbl: Map<u32, LwwReg<u8>>) -> u64 {
+    let h = mix_u64(h_in, tag)
+    let keys: Vec<u32> = []
+    let kv = tbl.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tbl.lookup(k) is .Some(reg) {
+            h = mix_u64(h, k.to_u64())
+            h = mix_hlc(h, reg.ts)
+            h = mix_u64(h, if reg.deleted { 1u64 } else { 0u64 })
+            if reg.value is .Some(v) { h = mix_u64(h, v.to_u64()) }
+        }
+    }
+    h
+}
+
+priv fn mix_u32_map(h_in: u64, tag: u64, tbl: Map<u32, LwwReg<u32>>) -> u64 {
+    let h = mix_u64(h_in, tag)
+    let keys: Vec<u32> = []
+    let kv = tbl.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tbl.lookup(k) is .Some(reg) {
+            h = mix_u64(h, k.to_u64())
+            h = mix_hlc(h, reg.ts)
+            h = mix_u64(h, if reg.deleted { 1u64 } else { 0u64 })
+            if reg.value is .Some(v) { h = mix_u64(h, v.to_u64()) }
+        }
+    }
+    h
+}
+
+priv fn mix_u64_map(h_in: u64, tag: u64, tbl: Map<u32, LwwReg<u64>>) -> u64 {
+    let h = mix_u64(h_in, tag)
+    let keys: Vec<u32> = []
+    let kv = tbl.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tbl.lookup(k) is .Some(reg) {
+            h = mix_u64(h, k.to_u64())
+            h = mix_hlc(h, reg.ts)
+            h = mix_u64(h, if reg.deleted { 1u64 } else { 0u64 })
+            if reg.value is .Some(v) { h = mix_u64(h, v) }
+        }
+    }
+    h
+}
+
+/// Order-independent deterministic FNV-1a/64 digest over all converged CRDT state.
+pub fn ReplicaState.digest_hash(st: ReplicaState) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+
+    // 1. Independent per-field node LWW tables.
+    h = mix_u8_map(h, 0x1101u64, st.node_alive)
+    h = mix_u32_map(h, 0x1102u64, st.node_kind)
+    h = mix_u64_map(h, 0x1103u64, st.node_x)
+    h = mix_u64_map(h, 0x1104u64, st.node_y)
+    h = mix_u64_map(h, 0x1105u64, st.node_w)
+    h = mix_u64_map(h, 0x1106u64, st.node_h)
+
+    // 2. Sorted properties LWW table.
+    let prop_keys: Vec<PropKey> = []
+    let pk_view = st.props.keys_view()
+    for i in 0..pk_view.len() { prop_keys.push(pk_view[i]) }
+    prop_keys.sort()
+    h = mix_u64(h, 0x2222u64)
+    for i in 0..prop_keys.len() {
+        let k = prop_keys[i]
+        if st.props.lookup(k) is .Some(reg) {
+            h = mix_u64(h, k.node_id.to_u64())
+            h = mix_u64(h, k.prop_id.to_u64())
+            h = mix_hlc(h, reg.ts)
+            h = mix_u64(h, if reg.deleted { 1u64 } else { 0u64 })
+            if reg.value is .Some(v) { h = mix_u64(h, v) }
+        }
+    }
+
+    // 3a. Add-wins OR-Set net links (live dots + tombstones).
+    h = mix_u64(h, 0x3301u64)
+    let or_elems = st.nets_or.sorted_elements()
+    for i in 0..or_elems.len() {
+        let elem = or_elems[i]
+        h = mix_u64(h, elem)
+        let dots = st.nets_or.observed_dots(elem)
+        for j in 0..dots.len() {
+            h = mix_u64(h, dots[j].replica.to_u64())
+            h = mix_u64(h, dots[j].seq)
+        }
+    }
+    h = mix_u64(h, 0x3302u64)
+    let or_tombs = st.nets_or.sorted_tombstones()
+    for i in 0..or_tombs.len() {
+        h = mix_u64(h, or_tombs[i].replica.to_u64())
+        h = mix_u64(h, or_tombs[i].seq)
+    }
+
+    // 3b. Legacy LWW nets table.
+    let net_keys: Vec<NetLinkKey> = []
+    let ek_view = st.nets_legacy.keys_view()
+    for i in 0..ek_view.len() { net_keys.push(ek_view[i]) }
+    net_keys.sort()
+    h = mix_u64(h, 0x3333u64)
+    for i in 0..net_keys.len() {
+        let k = net_keys[i]
+        if st.nets_legacy.lookup(k) is .Some(reg) {
+            h = mix_u64(h, k.net_id.to_u64())
+            h = mix_u64(h, k.port_id.to_u64())
+            h = mix_hlc(h, reg.ts)
+            h = mix_u64(h, if reg.deleted { 1u64 } else { 0u64 })
+        }
+    }
+
+    // 4. Sorted MoveTree structure (converged parent + meta per unique node).
+    let tree_ids: Vec<u32> = []
+    for i in 0..st.move_ops.len() {
+        let m = st.move_ops[i]
+        tree_ids.push(m.child)
+        tree_ids.push(m.new_parent)
+    }
+    tree_ids.sort()
+    h = mix_u64(h, 0x4444u64)
+    for i in 0..tree_ids.len() {
+        if i == 0 || tree_ids[i] != tree_ids[i - 1] {
+            let nid = tree_ids[i]
+            h = mix_u64(h, nid.to_u64())
+            if st.tree.parent_of(nid) is .Some(p) {
+                h = mix_u64(h, 1u64)
+                h = mix_u64(h, p.to_u64())
+            } else {
+                h = mix_u64(h, 0u64)
+            }
+            if st.tree.meta_of(nid) is .Some(meta) {
+                h = mix_u64(h, meta)
+            }
+        }
+    }
+
+    h
+}
+
+// Package-internal snapshot serialization helpers (consumed by vgp.blood).
+@derive(Copy)
+priv struct FieldU8Entry {
+    priv node_id: u32
+    priv reg: LwwReg<u8>
+}
+
+@derive(Copy)
+priv struct FieldU32Entry {
+    priv node_id: u32
+    priv reg: LwwReg<u32>
+}
+
+@derive(Copy)
+priv struct FieldU64Entry {
+    priv node_id: u32
+    priv reg: LwwReg<u64>
+}
+
+@derive(Copy)
+priv struct PropEntry {
+    priv key: PropKey
+    priv reg: LwwReg<u64>
+}
+
+@derive(Copy)
+priv struct NetEntry {
+    priv key: NetLinkKey
+    priv reg: LwwReg<u8>
+}
+
+@derive(Copy)
+priv struct OrDotEntry {
+    priv elem: u64
+    priv dot: Dot
+}
+
+priv fn export_u8_cells(tbl: Map<u32, LwwReg<u8>>) -> Vec<FieldU8Entry> {
+    let keys: Vec<u32> = []
+    let kv = tbl.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    let out: Vec<FieldU8Entry> = Vec.with_capacity<FieldU8Entry>(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tbl.lookup(k) is .Some(reg) { out.push(FieldU8Entry { node_id: k, reg }) }
+    }
+    out
+}
+
+priv fn export_u32_cells(tbl: Map<u32, LwwReg<u32>>) -> Vec<FieldU32Entry> {
+    let keys: Vec<u32> = []
+    let kv = tbl.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    let out: Vec<FieldU32Entry> = Vec.with_capacity<FieldU32Entry>(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tbl.lookup(k) is .Some(reg) { out.push(FieldU32Entry { node_id: k, reg }) }
+    }
+    out
+}
+
+priv fn export_u64_cells(tbl: Map<u32, LwwReg<u64>>) -> Vec<FieldU64Entry> {
+    let keys: Vec<u32> = []
+    let kv = tbl.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    let out: Vec<FieldU64Entry> = Vec.with_capacity<FieldU64Entry>(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tbl.lookup(k) is .Some(reg) { out.push(FieldU64Entry { node_id: k, reg }) }
+    }
+    out
+}
+
+priv fn export_sorted_props(st: ReplicaState) -> Vec<PropEntry> {
+    let keys: Vec<PropKey> = []
+    let kv = st.props.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    let out: Vec<PropEntry> = Vec.with_capacity<PropEntry>(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if st.props.lookup(k) is .Some(reg) { out.push(PropEntry { key: k, reg }) }
+    }
+    out
+}
+
+priv fn export_sorted_nets(st: ReplicaState) -> Vec<NetEntry> {
+    let keys: Vec<NetLinkKey> = []
+    let kv = st.nets_legacy.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i]) }
+    keys.sort()
+    let out: Vec<NetEntry> = Vec.with_capacity<NetEntry>(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if st.nets_legacy.lookup(k) is .Some(reg) { out.push(NetEntry { key: k, reg }) }
+    }
+    out
+}
+
+priv fn export_sorted_or_live(st: ReplicaState) -> Vec<OrDotEntry> {
+    let elems = st.nets_or.sorted_elements()
+    let out: Vec<OrDotEntry> = []
+    for i in 0..elems.len() {
+        let elem = elems[i]
+        let dots = st.nets_or.observed_dots(elem)
+        for j in 0..dots.len() {
+            out.push(OrDotEntry { elem, dot: dots[j] })
+        }
+    }
+    out
+}
+
+priv fn export_sorted_or_tombs(st: ReplicaState) -> Vec<Dot> {
+    st.nets_or.sorted_tombstones()
+}
+
+priv fn export_sorted_moves(st: ReplicaState) -> Vec<MoveOp> {
+    let out = st.move_ops.clone()
+    out.sort_by { a, b => compare_move_op(a, b) }
+    out
+}
+
+priv fn export_vv(st: ReplicaState) -> Vec<VvEntry> {
+    st.vv.sorted_entries()
+}
+
+priv fn restore_from_columns(
+    replica_id: u32,
+    vv_entries: [VvEntry],
+    alive: [FieldU8Entry],
+    kinds: [FieldU32Entry],
+    xs: [FieldU64Entry],
+    ys: [FieldU64Entry],
+    ws: [FieldU64Entry],
+    hs: [FieldU64Entry],
+    props: [PropEntry],
+    or_live: [OrDotEntry],
+    or_tombs: [Dot],
+    nets: [NetEntry],
+    moves: [MoveOp],
+) -> ReplicaState {
+    let st = ReplicaState.new(replica_id)
+    for i in 0..vv_entries.len() {
+        st.vv.advance_to(vv_entries[i].replica, vv_entries[i].seq)
+    }
+    let max_seq: u64 = st.vv.get(replica_id)
+    let max_owned_node: u32 = 0u32
+    for i in 0..alive.len() {
+        let e = alive[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        if e.reg.ts.replica == replica_id && e.node_id > max_owned_node {
+            max_owned_node = e.node_id
+        }
+        merge_u8_cell(mut st.node_alive, e.node_id, e.reg)
+    }
+    for i in 0..kinds.len() {
+        let e = kinds[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        if e.reg.ts.replica == replica_id && e.node_id > max_owned_node {
+            max_owned_node = e.node_id
+        }
+        merge_u32_cell(mut st.node_kind, e.node_id, e.reg)
+    }
+    for i in 0..xs.len() {
+        let e = xs[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        if e.reg.ts.replica == replica_id && e.node_id > max_owned_node {
+            max_owned_node = e.node_id
+        }
+        merge_u64_cell(mut st.node_x, e.node_id, e.reg)
+    }
+    for i in 0..ys.len() {
+        let e = ys[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        merge_u64_cell(mut st.node_y, e.node_id, e.reg)
+    }
+    for i in 0..ws.len() {
+        let e = ws[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        merge_u64_cell(mut st.node_w, e.node_id, e.reg)
+    }
+    for i in 0..hs.len() {
+        let e = hs[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        merge_u64_cell(mut st.node_h, e.node_id, e.reg)
+    }
+    for i in 0..props.len() {
+        let e = props[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        if st.props.lookup(e.key) is .Some(prev) {
+            st.props.insert(e.key, LwwReg.merge(prev, e.reg))
+        } else {
+            st.props.insert(e.key, e.reg)
+        }
+    }
+    for i in 0..or_tombs.len() {
+        let d = or_tombs[i]
+        if d.replica == replica_id && d.seq > max_seq { max_seq = d.seq }
+        st.nets_or.insert_tombstone(d)
+    }
+    for i in 0..or_live.len() {
+        let d = or_live[i].dot
+        if d.replica == replica_id && d.seq > max_seq { max_seq = d.seq }
+        let _ = st.nets_or.add(or_live[i].elem, d)
+    }
+    for i in 0..nets.len() {
+        let e = nets[i]
+        st.clock = st.clock.receive_remote(e.reg.ts, 0)
+        if st.nets_legacy.lookup(e.key) is .Some(prev) {
+            st.nets_legacy.insert(e.key, LwwReg.merge(prev, e.reg))
+        } else {
+            st.nets_legacy.insert(e.key, e.reg)
+        }
+    }
+    for i in 0..moves.len() {
+        let m = moves[i]
+        st.clock = st.clock.receive_remote(m.ts, 0)
+        if st.tree.apply_op(m) {
+            st.move_ops.push(m)
+        }
+    }
+    // Advance local sequence & entity allocator past all restored state for `replica_id`
+    // so post-crash local edits never collide with peer VersionVectors or OR-Set tombstones.
+    st.next_seq = if max_seq < std.u64.MAX { max_seq + 1u64 } else { std.u64.MAX }
+    let seq_u32: u32 = if max_seq > 65536u64 { 65536u32 } else { max_seq.to_u32() }
+    let owned_cap: u32 = if max_owned_node > 65536u32 { 65536u32 } else { max_owned_node }
+    let adv: u32 = if owned_cap > seq_u32 { owned_cap } else { seq_u32 }
+    for _ in 0u32..adv {
+        let _ = st.entity_alloc.next_id()
+    }
+    st
+}

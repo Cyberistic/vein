@@ -1,0 +1,35 @@
+// 2D Morton Z-order space-filling curve encoding and decoding.
+
+@overflow(wrap)
+priv fn split_by_1(n: u32) -> u64 {
+    let x = n.to_u64()
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFFu64
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FFu64
+    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333u64
+    x = (x | (x << 1)) & 0x5555_5555_5555_5555u64
+    x
+}
+
+@overflow(wrap)
+priv fn compact_by_1(n: u64) -> u32 {
+    let x = n & 0x5555_5555_5555_5555u64
+    x = (x | (x >> 1)) & 0x3333_3333_3333_3333u64
+    x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FFu64
+    x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFFu64
+    x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFFu64
+    x.to_u32()
+}
+
+/// Interleave the 32 bits of `x` (even bits) and `y` (odd bits) into a 64-bit Morton code.
+@overflow(wrap)
+pub fn morton_encode_u32(x: u32, y: u32) -> u64 {
+    split_by_1(x) | (split_by_1(y) << 1)
+}
+
+/// Deinterleave a 64-bit Morton code back into its `(x, y)` 32-bit coordinates.
+@overflow(wrap)
+pub fn morton_decode_u32(code: u64) -> (u32, u32) {
+    (compact_by_1(code), compact_by_1(code >> 1))
+}

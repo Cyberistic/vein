@@ -1,0 +1,432 @@
+namespace vein.abi_core
+
+// Slim production C-ABI / freestanding WebAssembly package (`vein-core.wasm`).
+// Zero unsafe, zero host imports, host-owned output arena, std.hot generational handles.
+// Exports ONLY the 9 core graph-engine symbols so zero demo/CNN/shader/fluid/DSL `.rodata` links in.
+
+pub const VEIN_ABI_VERSION: u32 = 0x0001_0000u32
+pub const NODE_INSTANCE_WORDS: u32 = 13u32
+pub const VEIN_ABI_SURFACE_REV: u32 = 2u32
+
+pub const FRAME_FLAG_TRUNCATED: u32 = 4u32
+pub const FRAME_FLAG_FULL_REDRAW: u32 = 8u32
+
+pub const VEIN_OK: i32 = 0i32
+pub const VEIN_E_HANDLE: i32 = -1i32
+pub const VEIN_E_ARG: i32 = -2i32
+pub const VEIN_E_CAPACITY: i32 = -3i32
+pub const VEIN_E_VERSION: i32 = -5i32
+pub const VEIN_E_LAYOUT: i32 = -105i32
+pub const VEIN_E_ROUTE_BLOCKED_START: i32 = -106i32
+pub const VEIN_E_ROUTE_BLOCKED_GOAL: i32 = -107i32
+pub const VEIN_E_ROUTE_BUDGET: i32 = -108i32
+pub const VEIN_E_ROUTE_NO_PATH: i32 = -109i32
+
+priv const LOGICAL_NODES_1M: u32 = 1_048_576u32
+
+/// 104-byte align-8 C-ABI frame header matching `vein.abi.VeinFrameHdr` byte-for-byte.
+@repr(C)
+@derive(Eq, Show)
+pub struct VeinFrameHdr {
+    pub abi_version: u32
+    pub status: i32
+    pub flags: u32
+    pub scale_bucket: u32
+    pub frame_seq: u64
+    pub graph_epoch: u64
+    pub cx: f64
+    pub cy: f64
+    pub zoom: f64
+    pub vw: f32
+    pub vh: f32
+    pub dpr: f32
+    pub time_s: f32
+    pub node_count: u32
+    pub edge_count: u32
+    pub bus_count: u32
+    pub label_count: u32
+    pub total_logical_nodes: u32
+    pub hover_key: u32
+    pub selected_key: u32
+    pub reserved: u32
+}
+
+pub fn main() -> u8 {
+    0u8
+}
+
+@overflow(wrap)
+priv fn fnv1a_mix_u64(hash: u64, val: u64) -> u64 {
+    let h = hash
+    for shift in 0u64..8u64 {
+        let byte = (val >> (shift * 8u64)) & 0xFFu64
+        h = (h ^ byte) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+/// Return the packed ABI version (`0x0001_0000`).
+@export("vein_abi_version")
+pub fn vein_abi_version() -> u32 {
+    VEIN_ABI_VERSION
+}
+
+/// Return the compile-time FNV-1a structural layout hash (identical to `vein_abi` v2).
+@export("vein_layout_hash")
+pub fn vein_layout_hash() -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = fnv1a_mix_u64(h, VEIN_ABI_VERSION.to_u64())
+    h = fnv1a_mix_u64(h, std.mem.size_of<VeinFrameHdr>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<VeinFrameHdr>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<NodeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<NodeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<EdgeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<EdgeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<BusInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<BusInstance>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<LabelInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<LabelInstance>())
+    h = fnv1a_mix_u64(h, NODE_INSTANCE_WORDS.to_u64())
+    h = fnv1a_mix_u64(h, std.mem.size_of<SpatialBox>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<SpatialBox>())
+    h = fnv1a_mix_u64(h, VEIN_ABI_SURFACE_REV.to_u64())
+    h
+}
+
+priv fn status_label(status: i32) -> str {
+    match status {
+        0i32 => "ok"
+        -1i32 => "invalid_handle"
+        -2i32 => "invalid_arg"
+        -3i32 => "capacity"
+        -5i32 => "abi_version_mismatch"
+        -105i32 => "layout_error"
+        -106i32 => "route_blocked_start"
+        -107i32 => "route_blocked_goal"
+        -108i32 => "route_budget_exceeded"
+        -109i32 => "route_no_collision_free_path"
+        _ => "unknown_error"
+    }
+}
+
+/// Copy a static UTF-8 label for `status` into `out` and return the full byte length.
+@export("vein_status_text")
+pub fn vein_status_text(status: i32, mut out: [u8]) -> u32 {
+    let bytes: [u8] = status_label(status)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    for i in 0u64..n {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_u32()
+}
+
+priv struct Lod1mState {
+    priv tree: LodTree
+    priv items: Vec<LodRenderItem>
+    priv hydrate: Vec<u32>
+    priv style: DrawStyle
+    priv frame_seq: u64
+}
+
+priv fn build_1m_tree() -> LodTree fails { LodError } {
+    let tree = LodTree.with_capacity(69_905u64)
+    let root = tree.add_root(
+        Aabb64.new(0.0, 0.0, 1_000_000.0, 1_000_000.0),
+        LOGICAL_NODES_1M,
+        2_097_152u32,
+        .Hydrated,
+        0xDC1F_3AFFu32,
+    )
+
+    for gy1 in 0u64..4u64 {
+        for gx1 in 0u64..4u64 {
+            let x1 = gx1.to_f64() * 250_000.0
+            let y1 = gy1.to_f64() * 250_000.0
+            let c1 = tree.add_child(
+                root,
+                Aabb64.new(x1, y1, x1 + 240_000.0, y1 + 240_000.0),
+                65_536u32,
+                131_072u32,
+                .Hydrated,
+                0xB818_2EFFu32,
+            )?
+            for gy2 in 0u64..4u64 {
+                for gx2 in 0u64..4u64 {
+                    let x2 = x1 + gx2.to_f64() * 60_000.0
+                    let y2 = y1 + gy2.to_f64() * 60_000.0
+                    let c2 = tree.add_child(
+                        c1,
+                        Aabb64.new(x2, y2, x2 + 58_000.0, y2 + 58_000.0),
+                        4_096u32,
+                        8_192u32,
+                        .Hydrated,
+                        0x8F11_24FFu32,
+                    )?
+                    for gy3 in 0u64..4u64 {
+                        for gx3 in 0u64..4u64 {
+                            let x3 = x2 + gx3.to_f64() * 14_500.0
+                            let y3 = y2 + gy3.to_f64() * 14_500.0
+                            let c3 = tree.add_child(
+                                c2,
+                                Aabb64.new(x3, y3, x3 + 14_000.0, y3 + 14_000.0),
+                                256u32,
+                                512u32,
+                                .Hydrated,
+                                0x6B0C_1BFFu32,
+                            )?
+                            for gy4 in 0u64..4u64 {
+                                for gx4 in 0u64..4u64 {
+                                    let x4 = x3 + gx4.to_f64() * 3_500.0
+                                    let y4 = y3 + gy4.to_f64() * 3_500.0
+                                    let _leaf = tree.add_child(
+                                        c3,
+                                        Aabb64.new(x4, y4, x4 + 3_200.0, y4 + 3_200.0),
+                                        16u32,
+                                        32u32,
+                                        .Hydrated,
+                                        0x3D06_10FFu32,
+                                    )?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tree.finalize()
+    tree
+}
+
+/// Allocate and finalize a 1,048,576-node (69,905-cluster) hierarchical LOD engine handle.
+@export("vein_lod_1m_create")
+pub fn vein_lod_1m_create() -> u64 {
+    let tree = build_1m_tree() catch { LodError.InvalidParent => return 0u64 }
+    let state = Lod1mState {
+        tree,
+        items: Vec.with_capacity<LodRenderItem>(512u64),
+        hydrate: Vec.with_capacity<u32>(64u64),
+        style: DrawStyle.default(),
+        frame_seq: 0u64,
+    }
+    match std.hot.try_box_new(move state) {
+        .Ok(h) => h
+        .Err(_s) => 0u64
+    }
+}
+
+/// Destroy a 1M-node LOD engine handle.
+@export("vein_lod_1m_destroy")
+pub fn vein_lod_1m_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Lod1mState>(handle) { VEIN_OK } else { VEIN_E_HANDLE }
+}
+
+/// Return the number of hierarchical clusters in the 1M-node LOD tree (0 on bad handle).
+@export("vein_lod_1m_cluster_count")
+pub fn vein_lod_1m_cluster_count(handle: u64) -> u32 {
+    std.hot.try_with_box<Lod1mState, u32>(handle) { s => s.tree.cluster_count() } ?? 0u32
+}
+
+/// Run O(visited) `compute_lod_cut_monotone` over the 1M-node hierarchy, writing packed
+/// `NodeInstance` records straight into caller-owned `out_nodes`.
+@export("vein_lod_cut_1m")
+pub fn vein_lod_cut_1m(
+    handle: u64,
+    mut hdr: VeinFrameHdr,
+    expand_px: f32,
+    fade_band_px: f32,
+    max_primitives: u32,
+    mut out_nodes: [NodeInstance],
+) -> i32 {
+    if hdr.abi_version != VEIN_ABI_VERSION {
+        hdr.status = VEIN_E_VERSION
+        return VEIN_E_VERSION
+    }
+    let res = std.hot.try_with_box_mut<Lod1mState, i32>(handle) { mut s =>
+        let cam = Camera64.new(hdr.cx, hdr.cy, hdr.zoom, hdr.vw, hdr.vh)
+        let policy = LodPolicy.new(expand_px, fade_band_px, max_primitives)
+        let _stats = compute_lod_cut_monotone(s.tree, cam, policy, mut s.items, mut s.hydrate)
+
+        let items = s.items.view_of()
+        let needed = items.len()
+        let cap = out_nodes.len()
+        let write_n = if needed < cap { needed } else { cap }
+        let style = s.style
+        let min_label_px = if style.min_label_px > 0.0f32 { style.min_label_px } else { 0.0f32 }
+        let pad = if style.label_padding_px > 0.0f32 { style.label_padding_px } else { 0.0f32 }
+        let label_count: u32 = 0u32
+
+        for i in 0u64..write_n {
+            let item = items[i]
+            let w = item.local_bounds.width()
+            let h = item.local_bounds.height()
+            let half_min = 0.5f32 * std.f32.min(w, h)
+            let rad = std.f32.min(style.corner_radius, half_min)
+            let flags = if item.is_proxy { NODE_FLAG_PROXY } else { 0u32 }
+            out_nodes[i] = NodeInstance {
+                x: item.local_bounds.min_x,
+                y: item.local_bounds.min_y,
+                w,
+                h,
+                z_elevation: item.depth.to_f32() * style.depth_elevation_step,
+                tilt_x: 0.0f32,
+                tilt_y: 0.0f32,
+                corner_radius: if rad > 0.0f32 { rad } else { 0.0f32 },
+                fill_rgba: item.proxy_color,
+                border_rgba: style.border_rgba,
+                flags,
+                lod_alpha: item.alpha,
+                node_key: item.cluster_id,
+            }
+            if item.screen_px >= min_label_px && item.alpha > 0.01f32 && (w - 2.0f32 * pad) > 0.0f32 {
+                label_count += 1u32
+            }
+        }
+
+        s.frame_seq += 1u64
+        hdr.frame_seq = s.frame_seq
+        hdr.node_count = needed.to_u32()
+        hdr.edge_count = 0u32
+        hdr.bus_count = 0u32
+        hdr.label_count = label_count
+        hdr.total_logical_nodes = LOGICAL_NODES_1M
+
+        if needed > cap {
+            hdr.flags = (hdr.flags & (0xFFFF_FFFFu32 ^ FRAME_FLAG_FULL_REDRAW)) | FRAME_FLAG_TRUNCATED
+            hdr.status = VEIN_E_CAPACITY
+            VEIN_E_CAPACITY
+        } else {
+            hdr.flags = (hdr.flags & (0xFFFF_FFFFu32 ^ FRAME_FLAG_TRUNCATED)) | FRAME_FLAG_FULL_REDRAW
+            hdr.status = VEIN_OK
+            VEIN_OK
+        }
+    }
+    match res {
+        .Some(rc) => rc
+        .None => {
+            hdr.status = VEIN_E_HANDLE
+            VEIN_E_HANDLE
+        }
+    }
+}
+
+/// Run `vein_layout.layout_layered` over flat node dimensions and directed edges.
+@export("vein_layout_layered")
+pub fn vein_layout_layered(
+    widths: [f32],
+    heights: [f32],
+    src: [u32],
+    dst: [u32],
+    node_gap: f32,
+    layer_gap: f32,
+    sweeps: u32,
+    mut out_xs: [f32],
+    mut out_ys: [f32],
+) -> i32 {
+    let n = widths.len()
+    if heights.len() != n || src.len() != dst.len() {
+        return VEIN_E_ARG
+    }
+    if out_xs.len() < n || out_ys.len() < n {
+        return VEIN_E_CAPACITY
+    }
+
+    let input = LayoutInput.new()
+    for i in 0u64..n {
+        let _id = input.add_node(widths[i], heights[i])
+    }
+    for e in 0u64..src.len() {
+        input.add_edge(src[e], dst[e])
+    }
+
+    let cfg = LayeredConfig {
+        node_gap,
+        layer_gap,
+        sweeps,
+        anchor_weight: 0.0f32,
+    }
+    let .Ok(res) = (try layout_layered(input, cfg)) else { return VEIN_E_LAYOUT }
+    for i in 0u64..n {
+        out_xs[i] = res.xs[i]
+        out_ys[i] = res.ys[i]
+    }
+    res.crossings.to_i32()
+}
+
+priv fn decode_port_side(code: u32) -> Option<PortSide> {
+    match code {
+        0u32 => .Some(PortSide.East)
+        1u32 => .Some(PortSide.West)
+        2u32 => .Some(PortSide.North)
+        3u32 => .Some(PortSide.South)
+        _ => .None
+    }
+}
+
+/// Run `vein_routing.route_manhattan_strict` over caller obstacle boxes `[min_x, min_y, max_x, max_y, ...]`.
+@export("vein_route_strict")
+pub fn vein_route_strict(
+    src_x: f32,
+    src_y: f32,
+    src_side: u32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_side: u32,
+    stub_len: f32,
+    obstacle_pad: f32,
+    obstacles_xyxy: [f32],
+    mut out_xs: [f32],
+    mut out_ys: [f32],
+) -> i32 {
+    if (obstacles_xyxy.len() % 4u64) != 0u64 {
+        return VEIN_E_ARG
+    }
+    let .Some(s_side) = decode_port_side(src_side) else { return VEIN_E_ARG }
+    let .Some(d_side) = decode_port_side(dst_side) else { return VEIN_E_ARG }
+
+    let obs_count = obstacles_xyxy.len() / 4u64
+    let obs: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(obs_count)
+    for i in 0u64..obs_count {
+        let base = i * 4u64
+        obs.push(SpatialBox.new(
+            obstacles_xyxy[base],
+            obstacles_xyxy[base + 1u64],
+            obstacles_xyxy[base + 2u64],
+            obstacles_xyxy[base + 3u64],
+        ))
+    }
+
+    let bvh = BvhIndex.build_slice(obs.view_of())
+    let base_cfg = RouteConfig.default()
+    let cfg = RouteConfig { stub_len, obstacle_pad, ..base_cfg }
+    let buf = PolylineBuffer.with_capacity(64u64)
+
+    let route = match (try route_manhattan_strict(
+        RouteAnchor.new(src_x, src_y, s_side),
+        RouteAnchor.new(dst_x, dst_y, d_side),
+        cfg,
+        obs.view_of(),
+        bvh,
+        mut buf,
+    )) {
+        .Ok(r) => r
+        .Err(RouteError.InvalidAnchor) => return VEIN_E_ARG
+        .Err(RouteError.BlockedStart) => return VEIN_E_ROUTE_BLOCKED_START
+        .Err(RouteError.BlockedGoal) => return VEIN_E_ROUTE_BLOCKED_GOAL
+        .Err(RouteError.ExpansionBudgetExceeded) => return VEIN_E_ROUTE_BUDGET
+        .Err(RouteError.NoCollisionFreePath) => return VEIN_E_ROUTE_NO_PATH
+    }
+
+    let rxs = buf.route_xs(route)
+    let rys = buf.route_ys(route)
+    let plen = rxs.len()
+    if out_xs.len() < plen || out_ys.len() < plen {
+        return VEIN_E_CAPACITY
+    }
+    for i in 0u64..plen {
+        out_xs[i] = rxs[i]
+        out_ys[i] = rys[i]
+    }
+    plen.to_i32()
+}

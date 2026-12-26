@@ -1,0 +1,243 @@
+// Universal multi-shape 2D Signed Distance Functions (SDFs), hit-testing,
+// and lossless flag packing into bits [8..12] of `NodeInstance.flags`.
+
+/// Bit offset of the 4-bit `NodeShape` field inside `NodeInstance.flags`.
+pub const NODE_FLAG_SHAPE_SHIFT: u32 = 8u32
+/// Bit mask covering bits `[8..12]` of `NodeInstance.flags`.
+pub const NODE_FLAG_SHAPE_MASK: u32 = 0x0F00u32
+
+/// Universal visual & hit-test shape discriminant for Vein node slabs.
+@derive(Copy, Eq, Hash, Show)
+pub enum NodeShape {
+    Rect
+    Circle
+    Diamond
+    Hexagon
+    Pill
+    GateAnd
+    GateOr
+    GateXor
+    GateNot
+    Chip
+}
+
+/// Encode a `NodeShape` to its compact 4-bit code (`0..=9`).
+pub fn NodeShape.to_u32(shape: NodeShape) -> u32 {
+    match shape {
+        .Rect => 0u32
+        .Circle => 1u32
+        .Diamond => 2u32
+        .Hexagon => 3u32
+        .Pill => 4u32
+        .GateAnd => 5u32
+        .GateOr => 6u32
+        .GateXor => 7u32
+        .GateNot => 8u32
+        .Chip => 9u32
+    }
+}
+
+/// Decode a 4-bit shape code back to `NodeShape` (unknown codes default safely to `.Rect`).
+pub fn NodeShape.from_u32(code: u32) -> NodeShape {
+    match code & 0x0Fu32 {
+        1u32 => .Circle
+        2u32 => .Diamond
+        3u32 => .Hexagon
+        4u32 => .Pill
+        5u32 => .GateAnd
+        6u32 => .GateOr
+        7u32 => .GateXor
+        8u32 => .GateNot
+        9u32 => .Chip
+        _ => .Rect
+    }
+}
+
+/// Pack `shape` losslessly into bits `[8..12]` of `flags`, preserving all other flag bits.
+pub fn pack_shape_flag(flags: u32, shape: NodeShape) -> u32 {
+    (flags & ~NODE_FLAG_SHAPE_MASK) | ((shape.to_u32() & 0x0Fu32) << NODE_FLAG_SHAPE_SHIFT)
+}
+
+/// Extract the `NodeShape` stored in bits `[8..12]` of `flags`.
+pub fn unpack_shape_flag(flags: u32) -> NodeShape {
+    NodeShape.from_u32((flags & NODE_FLAG_SHAPE_MASK) >> NODE_FLAG_SHAPE_SHIFT)
+}
+
+/// Return a copy of `inst` with `shape` packed into `inst.flags` (keeping all other fields intact).
+pub fn NodeInstance.with_shape(inst: NodeInstance, shape: NodeShape) -> NodeInstance {
+    NodeInstance { flags: pack_shape_flag(inst.flags, shape), ..inst }
+}
+
+/// Read the `NodeShape` encoded in `inst.flags`.
+pub fn NodeInstance.shape(inst: NodeInstance) -> NodeShape {
+    unpack_shape_flag(inst.flags)
+}
+
+priv fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let ex = bx - ax
+    let ey = by - ay
+    let len_sq = ex * ex + ey * ey
+    let t = if len_sq > 0.0f32 {
+        std.f32.clamp(((px - ax) * ex + (py - ay) * ey) / len_sq, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let dx = px - (ax + ex * t)
+    let dy = py - (ay + ey * t)
+    std.f32.hypot(dx, dy)
+}
+
+priv fn sdf_rounded_box(px: f32, py: f32, hw: f32, hh: f32, radius: f32) -> f32 {
+    let max_r = std.f32.min(hw, hh)
+    let r = if std.f32.is_finite(radius) { std.f32.clamp(radius, 0.0f32, max_r) } else { 0.0f32 }
+    let qx = px.abs() - (hw - r)
+    let qy = py.abs() - (hh - r)
+    let out_d = std.f32.hypot(std.f32.max(qx, 0.0f32), std.f32.max(qy, 0.0f32))
+    let in_d = std.f32.min(std.f32.max(qx, qy), 0.0f32)
+    out_d + in_d - r
+}
+
+priv fn sdf_ellipse(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    let nx = px / hw
+    let ny = py / hh
+    let k0 = std.f32.hypot(nx, ny)
+    if k0 == 0.0f32 {
+        return -std.f32.min(hw, hh)
+    }
+    let k1 = std.f32.hypot(nx / hw, ny / hh)
+    k0 * (k0 - 1.0f32) / k1
+}
+
+priv fn sdf_diamond(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    let ax = px.abs()
+    let ay = py.abs()
+    let d = dist_to_segment(ax, ay, hw, 0.0f32, 0.0f32, hh)
+    if ax * hh + ay * hw <= hw * hh { -d } else { d }
+}
+
+priv fn sdf_hexagon(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    let ax = px.abs()
+    let ay = py.abs()
+    let hx = 0.5f32 * hw
+    let d_top = dist_to_segment(ax, ay, 0.0f32, hh, hx, hh)
+    let d_side = dist_to_segment(ax, ay, hx, hh, hw, 0.0f32)
+    let d = std.f32.min(d_top, d_side)
+    let inside = ay <= hh && (2.0f32 * ax * hh + ay * hw <= 2.0f32 * hw * hh)
+    if inside { -d } else { d }
+}
+
+priv fn sdf_gate_and(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    if px <= 0.0f32 {
+        let qx = -px - hw
+        let qy = py.abs() - hh
+        let out_d = std.f32.hypot(std.f32.max(qx, 0.0f32), std.f32.max(qy, 0.0f32))
+        let in_d = std.f32.min(std.f32.max(qx, qy), 0.0f32)
+        out_d + in_d
+    } else {
+        sdf_ellipse(px, py, hw, hh)
+    }
+}
+
+priv fn sdf_or_shield_norm(u: f32, v: f32) -> f32 {
+    // Symmetric pointed ogive centered at (-1, -1.5) R=2.5, minus concave back arc at (-2.25, 0).
+    let r_back = 1.6007811f32
+    let d_ogive = std.f32.hypot(u + 1.0f32, v + 1.5f32) - 2.5f32
+    let d_cut = r_back - std.f32.hypot(u + 2.25f32, v)
+    let d_left = -1.0f32 - u
+    std.f32.max(std.f32.max(d_ogive, d_cut), d_left)
+}
+
+priv fn sdf_gate_or(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    let scale = std.f32.min(hw, hh)
+    sdf_or_shield_norm(px / hw, py.abs() / hh) * scale
+}
+
+priv fn sdf_gate_xor(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    let scale = std.f32.min(hw, hh)
+    let u = px / hw
+    let v = py.abs() / hh
+    // Shifted OR shield body + detached curved input crescent bar on the left.
+    let d_body = sdf_or_shield_norm((u - 0.14f32) / 0.86f32, v)
+    let r_back = 1.6007811f32
+    let d_arc = (std.f32.hypot(u + 2.25f32, v) - r_back).abs() - 0.06f32
+    let d_bar = std.f32.max(std.f32.max(d_arc, v - 0.96f32), std.f32.max(-1.02f32 - u, u + 0.55f32))
+    std.f32.min(d_body, d_bar) * scale
+}
+
+priv fn sdf_gate_not(px: f32, py: f32, hw: f32, hh: f32) -> f32 {
+    let ay = py.abs()
+    let tip_x = 0.65f32 * hw
+    let d_left = dist_to_segment(px, ay, -hw, 0.0f32, -hw, hh)
+    let d_slope = dist_to_segment(px, ay, -hw, hh, tip_x, 0.0f32)
+    let d_tri_abs = std.f32.min(d_left, d_slope)
+    let tri_span = tip_x + hw
+    let tri_inside = px >= -hw && px <= tip_x && (ay * tri_span <= hh * (tip_x - px))
+    let d_tri = if tri_inside { -d_tri_abs } else { d_tri_abs }
+
+    let r_bub = std.f32.min(0.18f32 * hw, 0.35f32 * hh)
+    let d_bub = std.f32.hypot(px - 0.82f32 * hw, ay) - r_bub
+    std.f32.min(d_tri, d_bub)
+}
+
+priv fn sdf_chip(px: f32, py: f32, hw: f32, hh: f32, radius: f32) -> f32 {
+    let d_body = sdf_rounded_box(px, py, hw, hh, radius)
+    let r_notch = std.f32.min(hw, hh) * 0.22f32
+    let d_notch = r_notch - std.f32.hypot(px, py + hh)
+    std.f32.max(d_body, d_notch)
+}
+
+/// Evaluate the exact 2D Signed Distance Function (`< 0` inside, `0` on boundary, `> 0` outside)
+/// centered at `(0, 0)` for a node slab with half-extents `(half_w, half_h)`. Zero heap allocations.
+pub fn sdf_node_shape(
+    shape: NodeShape,
+    px: f32,
+    py: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+) -> f32 {
+    if !std.f32.is_finite(px)
+        || !std.f32.is_finite(py)
+        || !std.f32.is_finite(half_w)
+        || !std.f32.is_finite(half_h)
+        || half_w <= 0.0f32
+        || half_h <= 0.0f32
+    {
+        return std.f32.INFINITY
+    }
+    match shape {
+        .Rect => sdf_rounded_box(px, py, half_w, half_h, radius)
+        .Circle => sdf_ellipse(px, py, half_w, half_h)
+        .Diamond => sdf_diamond(px, py, half_w, half_h)
+        .Hexagon => sdf_hexagon(px, py, half_w, half_h)
+        .Pill => sdf_rounded_box(px, py, half_w, half_h, std.f32.min(half_w, half_h))
+        .GateAnd => sdf_gate_and(px, py, half_w, half_h)
+        .GateOr => sdf_gate_or(px, py, half_w, half_h)
+        .GateXor => sdf_gate_xor(px, py, half_w, half_h)
+        .GateNot => sdf_gate_not(px, py, half_w, half_h)
+        .Chip => sdf_chip(px, py, half_w, half_h, radius)
+    }
+}
+
+/// Exact shape-aware hit test for point `(local_x, local_y)` in `[0, w] x [0, h]` relative to
+/// a node's top-left corner. Returns `false` for invalid/non-finite dimensions or coordinates.
+pub fn hit_node_shape(
+    shape: NodeShape,
+    local_x: f32,
+    local_y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+) -> bool {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w <= 0.0f32 || h <= 0.0f32 {
+        return false
+    }
+    let hw = 0.5f32 * w
+    let hh = 0.5f32 * h
+    sdf_node_shape(shape, local_x - hw, local_y - hh, hw, hh, radius) <= 0.0f32
+}
+
+/// Exact shape-aware hit test against a packed `NodeInstance` at camera-local `(x, y)`.
+pub fn NodeInstance.hit_test(inst: NodeInstance, x: f32, y: f32) -> bool {
+    hit_node_shape(inst.shape(), x - inst.x, y - inst.y, inst.w, inst.h, inst.corner_radius)
+}

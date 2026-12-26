@@ -1,0 +1,233 @@
+:root {
+  --font-serif: 'STIX Two Text', Georgia, serif;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #070a12;
+  color: #edf2f8;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.doom-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+  background: radial-gradient(circle at 46% 42%, #111829 0%, #080b14 58%, #04060b 100%);
+}
+
+.doom-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.hud-top-left {
+  position: absolute;
+  top: 18px;
+  left: 22px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  pointer-events: none;
+}
+
+.hud-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hud-title-row h1 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  font-size: 20px;
+  letter-spacing: -0.01em;
+  color: #f4f7fc;
+}
+
+.hud-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+
+.hud-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* Live Picture-in-Picture DOOM CRT when zoomed into L1 CPU / L2 Gates / L3 Transistors */
+.pip-crt {
+  position: absolute;
+  top: 18px;
+  right: 22px;
+  z-index: 28;
+  width: 268px;
+  border-radius: 14px;
+  background: rgba(10, 14, 24, 0.92);
+  border: 1.5px solid rgba(244, 63, 94, 0.55);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.68), 0 0 24px rgba(244, 63, 94, 0.16);
+  padding: 9px;
+  backdrop-filter: blur(12px);
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.pip-crt.is-faulted {
+  border-color: #f59e0b;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72), 0 0 32px rgba(245, 158, 11, 0.38);
+}
+
+.pip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #cbd5e1;
+  margin-bottom: 6px;
+}
+
+.pip-status {
+  color: #34d399;
+  font-weight: 600;
+}
+
+.pip-crt.is-faulted .pip-status {
+  color: #fbbf24;
+}
+
+.pip-canvas-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: #04060a;
+}
+
+.pip-canvas-wrap canvas {
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  display: block;
+}
+
+.crt-scanlines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.22) 3px
+  );
+}
+
+.pip-foot {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: #94a3b8;
+  margin-top: 6px;
+}
+
+/* Bottom interactive portal depth & silicon fault dock */
+.doom-dock {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 14px;
+  background: rgba(12, 16, 28, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(14px);
+}
+
+.dock-sep {
+  width: 1px;
+  height: 20px;
+  background: rgba(148, 163, 184, 0.22);
+}
+
+.dock-btn {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.dock-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.dock-btn.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #7dd3fc;
+}
+
+.dock-btn.fault-on {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.78);
+  color: #fcd34d;
+}
+
+.dock-btn.danger-on {
+  background: rgba(244, 63, 94, 0.24);
+  border-color: rgba(244, 63, 94, 0.82);
+  color: #fda4af;
+}
+
+.pip-stack {
+  position: absolute;
+  top: 16px;
+  right: 18px;
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pip-stack .pip-crt {
+  position: static;
+  width: 244px;
+}
+
+.pip-stack .pip-ba {
+  width: 176px;
+  align-self: flex-end;
+  border-color: rgba(226, 232, 240, 0.45);
+}

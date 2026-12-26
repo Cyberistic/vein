@@ -1,0 +1,289 @@
+// Plan 023a SOTA verification tests:
+// 1) Corrected Brandes-Kopf (0 raw overlaps on cyclic block graphs + port-offset 0-bend alignment)
+// 2) Tarjan SCC-first FAS (0 inter-SCC reversals)
+// 3) PACE 2024 exact OSCM bitmask DP (matches brute-force minimum crossings on n <= 6)
+// 4) Two-Phase Shake-and-Lock ImPrEd (strictly crossing-monotone Phase 2 + 0-alloc shake_step + ShakeGestureDetector)
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shake_tick(mut st: ShakeState, cfg: ShakeConfig) -> f32 {
+    shake_step(mut st, cfg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shake_inject(mut st: ShakeState, mask: [f32], intensity: f32, cfg: ShakeConfig) {
+    shake_inject_impulse(mut st, mask, intensity, cfg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_gesture_sample(
+    mut det: ShakeGestureDetector,
+    sx: f32,
+    sy: f32,
+    t_ms: u32,
+    cfg: ShakeGestureConfig,
+) -> bool {
+    det.sample(sx, sy, t_ms, cfg)
+}
+
+priv fn perm_crossings(perm: [u32], k: u64, c_mat: [u32]) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..k {
+        let u = perm[i].to_u64()
+        for j in (i + 1u64)..k {
+            let v = perm[j].to_u64()
+            total += c_mat[u * k + v].to_u64()
+        }
+    }
+    total
+}
+
+priv fn brute_force_oscm_min(k: u64, c_mat: [u32]) -> u64 {
+    // Heap's algorithm over all k! permutations for small k <= 6.
+    let perm: Vec<u32> = Vec.with_capacity<u32>(k)
+    let c = Vec.filled(k, 0u64)
+    for i in 0u64..k { perm.push(i.to_u32()) }
+    let best = perm_crossings(perm.view_of(), k, c_mat)
+    let i: u64 = 0u64
+    while i < k {
+        if c[i] < i {
+            let swap_idx = if (i & 1u64) == 0u64 { 0u64 } else { c[i] }
+            let tmp = perm[swap_idx]
+            perm[swap_idx] = perm[i]
+            perm[i] = tmp
+            let cur = perm_crossings(perm.view_of(), k, c_mat)
+            if cur < best { best = cur }
+            c[i] += 1u64
+            i = 0u64
+        } else {
+            c[i] = 0u64
+            i += 1u64
+        }
+    }
+    best
+}
+
+test "Plan 023a: raw BK passes have 0 overlaps on cyclic block graphs and honor port offsets" {
+    // Construct an asymmetric multi-class graph with crossing long edges & heterogeneous widths
+    // (classic trigger for BK02 Flaws S/A and cyclic block graphs).
+    let g = LayoutInput.new()
+    let n0 = g.add_node(180.0f32, 40.0f32)
+    let n1 = g.add_node(60.0f32, 40.0f32)
+    let n2 = g.add_node(220.0f32, 40.0f32)
+    let n3 = g.add_node(80.0f32, 40.0f32)
+    let n4 = g.add_node(140.0f32, 40.0f32)
+    let n5 = g.add_node(90.0f32, 40.0f32)
+    let n6 = g.add_node(200.0f32, 40.0f32)
+    let n7 = g.add_node(70.0f32, 40.0f32)
+    g.add_edge(n0, n3); g.add_edge(n0, n6)
+    g.add_edge(n1, n4); g.add_edge(n1, n7)
+    g.add_edge(n2, n3); g.add_edge(n2, n5)
+    g.add_edge(n3, n6); g.add_edge(n4, n5); g.add_edge(n5, n7)
+    g.add_edge(n0, n7); g.add_edge(n2, n6)
+
+    let cfg = LayeredConfig.default()
+    // All 4 individual raw BK passes MUST be overlap-free BEFORE median4_avg and without clamping!
+    assert verify_raw_bk_passes_overlap_free(g, cfg)?
+    let res = layout_layered(g, cfg)?
+    assert !has_overlap(g, res, 0.0f32)
+
+    // Port-offset alignment proof: two stacked nodes with asymmetric port offsets (+30 -> -20)
+    // must align so `cx_u + 30 == cx_v - 20` (razor-straight 0-bend wire!).
+    let gp = LayoutInput.new()
+    let a = gp.add_node(120.0f32, 40.0f32)
+    let b = gp.add_node(120.0f32, 40.0f32)
+    gp.add_edge_with_port_offsets(a, b, 0u32, 30.0f32, -20.0f32)
+    let resp = layout_layered(gp, cfg)?
+    let port_a_x = resp.xs[0] + 60.0f32 + 30.0f32
+    let port_b_x = resp.xs[1] + 60.0f32 - 20.0f32
+    assert std.f32.abs(port_a_x - port_b_x) < 1.0e-2f32
+}
+
+test "Plan 023a: Tarjan SCC-FAS reverses 0 inter-SCC edges across multi-SCC cyclic graphs" {
+    // 3 SCCs in chain: SCC0={0,1,2} -> SCC1={3,4} -> SCC2={5,6,7} with dense internal cycles
+    // and multiple inter-SCC forward bridges (which naive ELS FAS can mistakenly reverse!).
+    let g = LayoutInput.new()
+    for _ in 0u32..8u32 { let _ = g.add_node(100.0f32, 40.0f32) }
+    // SCC0 cycle
+    g.add_edge(0u32, 1u32); g.add_edge(1u32, 2u32); g.add_edge(2u32, 0u32)
+    g.add_edge(0u32, 2u32); g.add_edge(2u32, 1u32)
+    // Inter-SCC bridges SCC0 -> SCC1 and SCC0 -> SCC2
+    g.add_edge(1u32, 3u32); g.add_edge(2u32, 3u32); g.add_edge(2u32, 5u32)
+    // SCC1 cycle
+    g.add_edge(3u32, 4u32); g.add_edge(4u32, 3u32)
+    // Inter-SCC bridges SCC1 -> SCC2
+    g.add_edge(4u32, 5u32); g.add_edge(4u32, 6u32)
+    // SCC2 cycle
+    g.add_edge(5u32, 6u32); g.add_edge(6u32, 7u32); g.add_edge(7u32, 5u32)
+
+    assert count_reversed_inter_scc_edges(g)? == 0u32
+    let res = layout_layered(g, LayeredConfig.default())?
+    assert !has_overlap(g, res, 0.0f32)
+}
+
+test "Plan 023a: PACE 2024 exact OSCM bitmask DP matches brute-force minimum crossings" {
+    // Tricky 5-node bipartite free layer where greedy barycenter ties/suboptimally orders nodes.
+    let layer: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 4u32]
+    let nbrs: Vec<Vec<u32>> = [
+        [0u32, 3u32, 4u32],
+        [1u32, 2u32],
+        [0u32, 2u32, 4u32],
+        [1u32, 3u32],
+        [0u32, 1u32, 4u32],
+    ]
+    let k: u64 = 5u64
+    let c_mat = Vec.filled(k * k, 0u32)
+    for i in 0u64..k {
+        for j in (i + 1u64)..k {
+            let (cij, cji) = pair_cross_sorted(nbrs[i].view_of(), nbrs[j].view_of())
+            c_mat[i * k + j] = cij
+            c_mat[j * k + i] = cji
+        }
+    }
+    let brute_min = brute_force_oscm_min(k, c_mat.view_of())
+    let dp_perm = solve_oscm_exact_dp(k, c_mat.view_of())
+    assert perm_crossings(dp_perm.view_of(), k, c_mat.view_of()) == brute_min
+
+    let oscm_order = solve_oscm_layer(layer, nbrs.view_of(), 14u64)
+    assert perm_crossings(oscm_order.view_of(), k, c_mat.view_of()) == brute_min
+}
+
+test "Plan 023a: Two-Phase Shake-and-Lock ImPrEd is crossing-monotone and 0-alloc + gesture detector" {
+    // 1. Gesture detector: slow jitter MUST NOT trigger; 3 fast wide reversals MUST trigger with 0 allocs!
+    let det = ShakeGestureDetector.new()
+    let gcfg = ShakeGestureConfig.default()
+    // Small 6px stylus jitter over 200ms -> never triggers.
+    assert !zero_alloc_gesture_sample(mut det, 100.0f32, 100.0f32, 0u32, gcfg)
+    assert !zero_alloc_gesture_sample(mut det, 106.0f32, 100.0f32, 20u32, gcfg)
+    assert !zero_alloc_gesture_sample(mut det, 100.0f32, 100.0f32, 40u32, gcfg)
+    assert !zero_alloc_gesture_sample(mut det, 106.0f32, 100.0f32, 60u32, gcfg)
+    assert !zero_alloc_gesture_sample(mut det, 100.0f32, 100.0f32, 80u32, gcfg)
+
+    // Fast left-right-left-right swings (60px each in 40ms -> 1500 px/s) -> triggers on 3rd reversal!
+    det.reset()
+    assert !zero_alloc_gesture_sample(mut det, 100.0f32, 100.0f32, 100u32, gcfg)
+    assert !zero_alloc_gesture_sample(mut det, 160.0f32, 100.0f32, 140u32, gcfg) // initial right swing
+    assert !zero_alloc_gesture_sample(mut det, 90.0f32, 100.0f32, 180u32, gcfg)  // rev 1 (left)
+    assert !zero_alloc_gesture_sample(mut det, 165.0f32, 100.0f32, 220u32, gcfg) // rev 2 (right)
+    assert zero_alloc_gesture_sample(mut det, 85.0f32, 100.0f32, 260u32, gcfg)  // rev 3 (left) -> TRIGGER!
+
+    // 2. Tangled X-crossed 4-node DAG (0->3 and 1->2 crossed initially).
+    let g = LayoutInput.new()
+    for _ in 0u32..4u32 { let _ = g.add_node(60.0f32, 30.0f32) }
+    g.add_edge(0u32, 3u32)
+    g.add_edge(1u32, 2u32)
+    let init_xs: [f32; 4] = [0.0f32, 200.0f32, 0.0f32, 200.0f32]
+    let init_ys: [f32; 4] = [0.0f32, 0.0f32, 160.0f32, 160.0f32]
+
+    let scfg = ShakeConfig.default()
+    let st = ShakeState.init(g, init_xs, init_ys, scfg)?
+    assert shake_count_crossings(st) == 1u32
+
+    let mask: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    shake_set_pin(mut st, 0u32, true)
+    shake_set_pin(mut st, 1u32, true)
+    zero_alloc_shake_inject(mut st, mask, 0.8f32, scfg)
+    assert st.phase == .HotUntangle
+
+    // Step through Phase 1 (HotUntangle) and Phase 2 (ImPrEdPolish) with ZERO heap allocations!
+    let in_polish = false
+    let prev_polish_cross: u32 = 0xFFFF_FFFFu32
+    for _ in 0u32..60u32 {
+        let was_polish = st.phase == .ImPrEdPolish
+        let before_c = shake_count_crossings(st)
+        let _disp = zero_alloc_shake_tick(mut st, scfg)
+        let after_c = shake_count_crossings(st)
+        if was_polish {
+            in_polish = true
+            // ImPrEd strict crossing monotonicity invariant: crossings NEVER increase in Phase 2!
+            assert after_c <= before_c
+            if prev_polish_cross != 0xFFFF_FFFFu32 {
+                assert after_c <= prev_polish_cross
+            }
+            prev_polish_cross = after_c
+        }
+        if st.phase == .Idle { break }
+    }
+    assert in_polish
+    let final_res = shake_extract_result(st)
+    assert final_res.xs.len() == 4u64
+    // Pinned top nodes remained strictly immobile relative to each other.
+    assert std.f32.abs((st.cx[1] - st.cx[0]) - 200.0f32) < 1.0e-3f32
+}
+
+test "fuzz Plan 023a: BK raw overlap-free, 0 inter-SCC reversals, exact OSCM, and ImPrEd monotonicity" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let n = t.uint_span(4, 10)
+    let g = LayoutInput.new()
+    for _ in 0u64..n {
+        let w = t.uint_span(40, 180).to_f32()
+        let h = t.uint_span(24, 60).to_f32()
+        let _ = g.add_node(w, h)
+    }
+    let m = t.uint_span(n, n * 2u64)
+    for _ in 0u64..m {
+        let u = t.pick(n).to_u32()
+        let v = t.pick(n).to_u32()
+        if u != v {
+            g.add_edge(u, v)
+        }
+    }
+
+    let cfg = LayeredConfig.default()
+    // 1. Zero inter-SCC edge reversals on every random cyclic graph.
+    assert count_reversed_inter_scc_edges(g)? == 0u32
+    // 2. Every individual raw BK pass is overlap-free without post-hoc clamping!
+    assert verify_raw_bk_passes_overlap_free(g, cfg)?
+    let res = layout_layered(g, cfg)?
+    assert !has_overlap(g, res, 0.0f32)
+
+    // 3. Exact OSCM matches brute-force on random 5-node bipartite free layer.
+    let layer: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 4u32]
+    let nbrs: Vec<Vec<u32>> = []
+    for _ in 0u64..5u64 {
+        let deg = t.uint_span(0, 4)
+        let rs: Vec<u32> = []
+        for _ in 0u64..deg { rs.push(t.pick(5).to_u32()) }
+        if rs.len() > 1u64 { rs.sort() }
+        nbrs.push(move rs)
+    }
+    let c_mat = Vec.filled(25u64, 0u32)
+    for i in 0u64..5u64 {
+        for j in (i + 1u64)..5u64 {
+            let (cij, cji) = pair_cross_sorted(nbrs[i].view_of(), nbrs[j].view_of())
+            c_mat[i * 5u64 + j] = cij
+            c_mat[j * 5u64 + i] = cji
+        }
+    }
+    let opt_perm = solve_oscm_layer(layer, nbrs.view_of(), 14u64)
+    assert perm_crossings(opt_perm.view_of(), 5u64, c_mat.view_of()) == brute_force_oscm_min(5u64, c_mat.view_of())
+
+    // 4. ImPrEd Phase 2 strict crossing monotonicity on random graph!
+    let scfg = ShakeConfig {
+        ideal_edge_len: 100.0f32,
+        node_gap: 16.0f32,
+        layer_gap: 48.0f32,
+        edge_clearance_gamma: 16.0f32,
+        max_anchor_stiffness: 2.0f32,
+        rac_weight: 0.2f32,
+        dag_vertical: true,
+        hot_steps: 2u32,
+        polish_steps: 6u32,
+        settle_eps: 0.01f32,
+        seed: seed,
+    }
+    let st = ShakeState.init(g, res.xs.view_of(), res.ys.view_of(), scfg)?
+    let mask = Vec.filled(n, 1.0f32)
+    shake_inject_impulse(mut st, mask.view_of(), 0.4f32, scfg)
+    for _ in 0u32..10u32 {
+        let was_polish = st.phase == .ImPrEdPolish
+        let c_before = shake_count_crossings(st)
+        let _d = shake_step(mut st, scfg)
+        let c_after = shake_count_crossings(st)
+        if was_polish {
+            assert c_after <= c_before
+        }
+    }
+    assert st.n == n
+}

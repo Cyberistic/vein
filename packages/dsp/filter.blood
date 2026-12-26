@@ -1,0 +1,256 @@
+namespace vein.dsp
+
+// Resonant 4-pole ZDF Moog-style ladder low-pass filter, ADSR envelope,
+// pre-allocated stereo ping-pong feedback delay, and blood overdrive saturation.
+
+/// Maximum stereo delay buffer length (1.0 s at 48 kHz; pre-allocated once).
+pub const MAX_DELAY_SAMPLES: u64 = 48_000
+
+/// Smooth tanh soft-clipper strictly guaranteeing finite output in `[-1.0, 1.0]`.
+pub fn soft_clip(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0f32 }
+    if x > 8.0f32 { return 1.0f32 }
+    if x < -8.0f32 { return -1.0f32 }
+    clamp_finite(std.f32.tanh(x), -1.0f32, 1.0f32, 0.0f32)
+}
+
+/// Asymmetric arterial blood overdrive saturator (`drive` clamped to `[1.0, 24.0]`).
+pub fn blood_overdrive(x: f32, drive: f32) -> f32 {
+    let s = sanitize_f32(x, 0.0f32)
+    let d = clamp_finite(drive, 1.0f32, 24.0f32, 1.0f32)
+    let bias = 0.08f32 * (d - 1.0f32) / 23.0f32
+    let wet = soft_clip(s * d + bias) - soft_clip(bias)
+    clamp_finite(wet, -1.0f32, 1.0f32, 0.0f32)
+}
+
+/// 4-pole resonant Zero-Delay-Feedback (ZDF) Moog-style ladder low-pass filter.
+/// Clamps cutoff/resonance and saturates internal states so it never produces NaN/Inf.
+@derive(Copy, Eq, Show)
+pub struct LadderFilter {
+    priv s0: f32
+    priv s1: f32
+    priv s2: f32
+    priv s3: f32
+}
+
+/// Create a zeroed 4-pole resonant ladder filter.
+pub fn LadderFilter.new() -> LadderFilter {
+    LadderFilter { s0: 0.0f32, s1: 0.0f32, s2: 0.0f32, s3: 0.0f32 }
+}
+
+/// Reset all 4 filter integrator states to zero.
+pub fn LadderFilter.reset(mut f: LadderFilter) {
+    f.s0 = 0.0f32
+    f.s1 = 0.0f32
+    f.s2 = 0.0f32
+    f.s3 = 0.0f32
+}
+
+/// Process one sample through the 4-pole resonant ladder VCF (zero allocations, strictly bounded).
+pub fn LadderFilter.process(
+    mut f: LadderFilter,
+    input: f32,
+    cutoff_hz: f32,
+    resonance: f32,
+    sample_rate: f32,
+) -> f32 {
+    let sr = clamp_finite(sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    let fc = clamp_finite(cutoff_hz, 20.0f32, sr * 0.42f32, 1200.0f32)
+    let res = clamp_finite(resonance, 0.0f32, 0.96f32, 0.0f32)
+    let x = soft_clip(input)
+
+    // Pre-warped ZDF integrator coefficient g = tan(pi * fc / sr).
+    let g_raw = std.f32.tan(std.f32.PI * fc / sr)
+    let g = clamp_finite(g_raw, 0.001f32, 1.8f32, 0.1f32)
+    let big_g = g / (1.0f32 + g)
+    let g2 = big_g * big_g
+    let g3 = g2 * big_g
+    let g4 = g2 * g2
+
+    // Resonance feedback k in [0, 3.7] with exact ZDF denominator (1 + k * G^4).
+    let k = res * 3.7f32
+    let big_s = g3 * f.s0 + g2 * f.s1 + big_g * f.s2 + f.s3
+    let u = soft_clip((x - k * big_s) / (1.0f32 + k * g4))
+
+    // 4 cascaded TPT one-pole low-pass stages with gentle state saturation.
+    let v0 = (u - f.s0) * big_g
+    let y0 = soft_clip(v0 + f.s0)
+    f.s0 = soft_clip(y0 + v0)
+
+    let v1 = (y0 - f.s1) * big_g
+    let y1 = soft_clip(v1 + f.s1)
+    f.s1 = soft_clip(y1 + v1)
+
+    let v2 = (y1 - f.s2) * big_g
+    let y2 = soft_clip(v2 + f.s2)
+    f.s2 = soft_clip(y2 + v2)
+
+    let v3 = (y2 - f.s3) * big_g
+    let y3 = soft_clip(v3 + f.s3)
+    f.s3 = soft_clip(y3 + v3)
+
+    clamp_finite(y3, -1.0f32, 1.0f32, 0.0f32)
+}
+
+/// Active stage of an ADSR envelope generator.
+@derive(Copy, Eq, Hash, Show)
+pub enum EnvStage {
+    Idle
+    Attack
+    Decay
+    Sustain
+    Release
+}
+
+/// Linear-attack, exponential-feel ADSR envelope generator (zero allocations).
+@derive(Copy, Eq, Show)
+pub struct AdsrEnv {
+    pub attack_s: f32
+    pub decay_s: f32
+    pub sustain: f32
+    pub release_s: f32
+    priv stage: EnvStage
+    priv cur_level: f32
+    priv vel: f32
+}
+
+/// Create a new ADSR envelope generator with parameters in seconds (`sustain` in `[0, 1]`).
+pub fn AdsrEnv.new(attack_s: f32, decay_s: f32, sustain: f32, release_s: f32) -> AdsrEnv {
+    AdsrEnv {
+        attack_s: clamp_finite(attack_s, 0.001f32, 10.0f32, 0.01f32)
+        decay_s: clamp_finite(decay_s, 0.001f32, 10.0f32, 0.2f32)
+        sustain: clamp_finite(sustain, 0.0f32, 1.0f32, 0.6f32)
+        release_s: clamp_finite(release_s, 0.001f32, 10.0f32, 0.3f32)
+        stage: .Idle
+        cur_level: 0.0f32
+        vel: 1.0f32
+    }
+}
+
+/// Trigger envelope attack with note velocity (`0.05..=1.0`).
+pub fn AdsrEnv.note_on(mut env: AdsrEnv, velocity: f32) {
+    env.vel = clamp_finite(velocity, 0.05f32, 1.0f32, 0.8f32)
+    env.stage = .Attack
+}
+
+/// Transition envelope into release phase.
+pub fn AdsrEnv.note_off(mut env: AdsrEnv) {
+    if !(env.stage is .Idle) {
+        env.stage = .Release
+    }
+}
+
+/// Current envelope amplitude in `[0.0, 1.0]`.
+pub fn AdsrEnv.level(env: AdsrEnv) -> f32 { env.cur_level }
+/// Current envelope stage.
+pub fn AdsrEnv.stage(env: AdsrEnv) -> EnvStage { env.stage }
+
+/// Advance ADSR by one sample and return amplitude in `[0.0, 1.0]`.
+pub fn AdsrEnv.next_sample(mut env: AdsrEnv, sample_rate: f32) -> f32 {
+    let sr = clamp_finite(sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    let atk = clamp_finite(env.attack_s, 0.001f32, 10.0f32, 0.01f32)
+    let dec = clamp_finite(env.decay_s, 0.001f32, 10.0f32, 0.2f32)
+    let sus = clamp_finite(env.sustain, 0.0f32, 1.0f32, 0.6f32) * env.vel
+    let rel = clamp_finite(env.release_s, 0.001f32, 10.0f32, 0.3f32)
+
+    match env.stage {
+        .Idle => {
+            env.cur_level = 0.0f32
+        }
+        .Attack => {
+            let step = env.vel / (atk * sr)
+            env.cur_level += step
+            if env.cur_level >= env.vel {
+                env.cur_level = env.vel
+                env.stage = .Decay
+            }
+        }
+        .Decay => {
+            let step = (env.vel - sus) / (dec * sr)
+            if env.cur_level > sus + step {
+                env.cur_level -= step
+            } else {
+                env.cur_level = sus
+                env.stage = .Sustain
+            }
+        }
+        .Sustain => {
+            env.cur_level = sus
+        }
+        .Release => {
+            let step = env.vel / (rel * sr)
+            if env.cur_level > step {
+                env.cur_level -= step
+            } else {
+                env.cur_level = 0.0f32
+                env.stage = .Idle
+            }
+        }
+    }
+    clamp_finite(env.cur_level, 0.0f32, 1.0f32, 0.0f32)
+}
+
+/// Pre-allocated stereo ping-pong feedback delay line (zero heap allocations during processing).
+pub struct StereoDelay {
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv write_idx: u64
+}
+
+/// Allocate a silent 1-second stereo delay buffer (`48,000` samples per channel).
+pub fn StereoDelay.new() -> StereoDelay {
+    let bl: Vec<f32> = Vec.with_capacity<f32>(MAX_DELAY_SAMPLES)
+    let br: Vec<f32> = Vec.with_capacity<f32>(MAX_DELAY_SAMPLES)
+    for _ in 0..MAX_DELAY_SAMPLES {
+        bl.push(0.0f32)
+        br.push(0.0f32)
+    }
+    StereoDelay { buf_l: move bl, buf_r: move br, write_idx: 0 }
+}
+
+/// Silence the stereo delay ring buffers in place.
+pub fn StereoDelay.clear(mut d: StereoDelay) {
+    for x in mut d.buf_l { x = 0.0f32 }
+    for x in mut d.buf_r { x = 0.0f32 }
+    d.write_idx = 0
+}
+
+/// Process one stereo sample through cross-coupled ping-pong feedback delay (zero allocations).
+pub fn StereoDelay.process(
+    mut d: StereoDelay,
+    in_l: f32,
+    in_r: f32,
+    time_l_s: f32,
+    time_r_s: f32,
+    feedback: f32,
+    mix: f32,
+    sample_rate: f32,
+) -> (f32, f32) {
+    let sr = clamp_finite(sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    let fb = clamp_finite(feedback, 0.0f32, 0.88f32, 0.35f32)
+    let m = clamp_finite(mix, 0.0f32, 1.0f32, 0.25f32)
+    let tl = clamp_finite(time_l_s, 0.001f32, 0.95f32, 0.25f32)
+    let tr = clamp_finite(time_r_s, 0.001f32, 0.95f32, 0.33f32)
+
+    let max_d = (MAX_DELAY_SAMPLES - 1).to_f32()
+    let dl = clamp_finite(tl * sr, 1.0f32, max_d, 12000.0f32).to_u64()
+    let dr = clamp_finite(tr * sr, 1.0f32, max_d, 16000.0f32).to_u64()
+
+    let n = MAX_DELAY_SAMPLES
+    let rl_idx = (d.write_idx + n - dl) % n
+    let rr_idx = (d.write_idx + n - dr) % n
+    let wet_l = sanitize_f32(d.buf_l[rl_idx], 0.0f32)
+    let wet_r = sanitize_f32(d.buf_r[rr_idx], 0.0f32)
+
+    let dry_l = soft_clip(in_l)
+    let dry_r = soft_clip(in_r)
+
+    // Cross-coupled ping-pong write with soft-clip stability guard.
+    d.buf_l[d.write_idx] = soft_clip(dry_l + wet_r * fb)
+    d.buf_r[d.write_idx] = soft_clip(dry_r + wet_l * fb)
+    d.write_idx = (d.write_idx + 1) % n
+
+    let out_l = clamp_finite(dry_l * (1.0f32 - m) + wet_l * m, -1.0f32, 1.0f32, 0.0f32)
+    let out_r = clamp_finite(dry_r * (1.0f32 - m) + wet_r * m, -1.0f32, 1.0f32, 0.0f32)
+    (out_l, out_r)
+}

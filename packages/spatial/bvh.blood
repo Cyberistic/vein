@@ -1,0 +1,526 @@
+// Flat SoA dynamic refittable AABB BVH with Morton bulk build, AVL balancing,
+// fattened AABBs for O(1) drag updates, and zero-allocation queries.
+
+priv const NIL: u32 = 0xFFFF_FFFFu32
+priv const DEFAULT_FAT_MARGIN: f32 = 2.0
+
+/// Result of a nearest-item spatial query.
+@derive(Copy, Eq, Show)
+pub struct NearestHit {
+    pub item: u32
+    pub dist_sq: f32
+}
+
+/// Contiguous SoA BVH node (`left == NIL` marks a leaf with `right == item_id`).
+@derive(Copy, std.SoA)
+priv struct BvhNode {
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub left: u32
+    pub right: u32
+    pub parent: u32
+    pub height: u32
+}
+
+/// Dynamic refittable 2D AABB BVH indexing dense `u32` item keys.
+pub struct BvhIndex {
+    priv nodes: BvhNode.SoA
+    priv free_nodes: Vec<u32>
+    priv item_boxes: SpatialBox.SoA
+    priv item_alive: Vec<bool>
+    priv item_leaf: Vec<u32>
+    priv root: u32
+    priv live: u32
+    priv dirty_refits: u32
+    priv fat_margin: f32
+}
+
+priv fn BvhIndex.with_capacity(n: u64) -> BvhIndex {
+    BvhIndex {
+        nodes: BvhNode.SoA.with_capacity(if n > 0u64 { 2u64 * n } else { 0u64 }),
+        free_nodes: [],
+        item_boxes: SpatialBox.SoA.with_capacity(n),
+        item_alive: Vec.with_capacity<bool>(n),
+        item_leaf: Vec.with_capacity<u32>(n),
+        root: NIL,
+        live: n.to_u32(),
+        dirty_refits: 0u32,
+        fat_margin: DEFAULT_FAT_MARGIN,
+    }
+}
+
+/// Create an empty `BvhIndex`.
+pub fn BvhIndex.new() -> BvhIndex {
+    BvhIndex.with_capacity(0u64)
+}
+
+/// Number of currently live items in the index.
+pub fn BvhIndex.live_count(bvh: BvhIndex) -> u32 {
+    bvh.live
+}
+
+/// Bulk-build a Morton-sorted, height-balanced `BvhIndex` from SoA boxes.
+pub fn BvhIndex.build(boxes: SpatialBox.SoA) -> BvhIndex {
+    let n = boxes.len()
+    let bvh = BvhIndex.with_capacity(n)
+    let min_xs: [f32] = boxes.min_x.view_of()
+    let min_ys: [f32] = boxes.min_y.view_of()
+    let max_xs: [f32] = boxes.max_x.view_of()
+    let max_ys: [f32] = boxes.max_y.view_of()
+    for i in 0u64..n {
+        bvh.item_boxes.push(SpatialBox { min_x: min_xs[i], min_y: min_ys[i], max_x: max_xs[i], max_y: max_ys[i] })
+        bvh.item_alive.push(true)
+        bvh.item_leaf.push(NIL)
+    }
+    bvh.rebuild()
+    bvh
+}
+
+/// Bulk-build a Morton-sorted `BvhIndex` from a slice of `SpatialBox`.
+pub fn BvhIndex.build_slice(boxes: [SpatialBox]) -> BvhIndex {
+    let n = boxes.len()
+    let bvh = BvhIndex.with_capacity(n)
+    for i in 0u64..n {
+        bvh.item_boxes.push(boxes[i])
+        bvh.item_alive.push(true)
+        bvh.item_leaf.push(NIL)
+    }
+    bvh.rebuild()
+    bvh
+}
+
+@inline(always)
+priv fn fat_box_for(exact: SpatialBox, margin: f32) -> SpatialBox {
+    let extent = std.f32.max(exact.max_x - exact.min_x, exact.max_y - exact.min_y)
+    exact.expand(std.f32.max(margin, extent * 0.1))
+}
+
+@inline(always)
+priv fn dist_sq_at(
+    min_xs: [f32], min_ys: [f32], max_xs: [f32], max_ys: [f32],
+    i: u64, px: f32, py: f32,
+) -> f32 {
+    SpatialBox { min_x: min_xs[i], min_y: min_ys[i], max_x: max_xs[i], max_y: max_ys[i] }
+        .dist_sq_to_point(px, py)
+}
+
+@inline(always)
+priv fn BvhIndex.node_box(bvh: BvhIndex, idx: u32) -> SpatialBox {
+    let i = idx.to_u64()
+    SpatialBox { min_x: bvh.nodes.min_x[i], min_y: bvh.nodes.min_y[i], max_x: bvh.nodes.max_x[i], max_y: bvh.nodes.max_y[i] }
+}
+
+@inline(always)
+priv fn BvhIndex.item_box(bvh: BvhIndex, item_id: u32) -> SpatialBox {
+    let i = item_id.to_u64()
+    SpatialBox { min_x: bvh.item_boxes.min_x[i], min_y: bvh.item_boxes.min_y[i], max_x: bvh.item_boxes.max_x[i], max_y: bvh.item_boxes.max_y[i] }
+}
+
+@inline(always)
+priv fn BvhIndex.set_node_box(mut bvh: BvhIndex, idx: u32, b: SpatialBox) {
+    let i = idx.to_u64()
+    bvh.nodes.min_x[i] = b.min_x
+    bvh.nodes.min_y[i] = b.min_y
+    bvh.nodes.max_x[i] = b.max_x
+    bvh.nodes.max_y[i] = b.max_y
+}
+
+@inline(always)
+priv fn BvhIndex.replace_child(mut bvh: BvhIndex, parent: u32, old_c: u32, new_c: u32) {
+    if parent == NIL {
+        bvh.root = new_c
+        return
+    }
+    let pi = parent.to_u64()
+    if bvh.nodes.left[pi] == old_c {
+        bvh.nodes.left[pi] = new_c
+    } else {
+        bvh.nodes.right[pi] = new_c
+    }
+}
+
+@inline(always)
+priv fn BvhIndex.sync_internal(mut bvh: BvhIndex, idx: u32) {
+    let i = idx.to_u64()
+    let l = bvh.nodes.left[i]
+    let r = bvh.nodes.right[i]
+    bvh.set_node_box(idx, bvh.node_box(l).union_box(bvh.node_box(r)))
+    let lh = bvh.nodes.height[l.to_u64()]
+    let rh = bvh.nodes.height[r.to_u64()]
+    bvh.nodes.height[i] = (if lh > rh { lh } else { rh }) + 1u32
+}
+
+priv fn BvhIndex.alloc_node(mut bvh: BvhIndex, n: BvhNode) -> u32 {
+    if bvh.free_nodes.try_pop() is .Some(idx) {
+        let i = idx.to_u64()
+        bvh.nodes.min_x[i] = n.min_x
+        bvh.nodes.min_y[i] = n.min_y
+        bvh.nodes.max_x[i] = n.max_x
+        bvh.nodes.max_y[i] = n.max_y
+        bvh.nodes.left[i] = n.left
+        bvh.nodes.right[i] = n.right
+        bvh.nodes.parent[i] = n.parent
+        bvh.nodes.height[i] = n.height
+        idx
+    } else {
+        let idx = bvh.nodes.len().to_u32()
+        bvh.nodes.push(n)
+        idx
+    }
+}
+
+/// Full Morton-sorted balanced rebuild over all currently live items.
+pub fn BvhIndex.rebuild(mut bvh: BvhIndex) {
+    bvh.nodes.clear()
+    bvh.free_nodes.clear()
+    bvh.root = NIL
+    bvh.dirty_refits = 0u32
+
+    let total = bvh.item_alive.len()
+    for i in 0u64..total {
+        bvh.item_leaf[i] = NIL
+    }
+    if bvh.live == 0u32 {
+        return
+    }
+
+    let have_world = false
+    let world = SpatialBox.from_point(0.0, 0.0)
+    for i in 0u64..total {
+        if bvh.item_alive[i] {
+            let b = bvh.item_box(i.to_u32())
+            world = if have_world { world.union_box(b) } else { b }
+            have_world = true
+        }
+    }
+
+    let keys: Vec<u64> = Vec.with_capacity<u64>(bvh.live.to_u64())
+    for i in 0u64..total {
+        if bvh.item_alive[i] {
+            let b = bvh.item_box(i.to_u32())
+            let code = morton_code_in_bounds(b.center_x(), b.center_y(), world)
+            keys.push((code.to_u64() << 32u64) | i)
+        }
+    }
+    sort_u64_inplace(mut keys)
+    bvh.root = bvh.build_range(keys, 0u64, keys.len(), NIL)
+}
+
+priv fn BvhIndex.build_range(mut bvh: BvhIndex, keys: [u64], lo: u64, hi: u64, parent: u32) -> u32 {
+    let count = hi - lo
+    if count == 1u64 {
+        let item_id = (keys[lo] & 0xFFFF_FFFFu64).to_u32()
+        let fat = fat_box_for(bvh.item_box(item_id), bvh.fat_margin)
+        let idx = bvh.nodes.len().to_u32()
+        bvh.nodes.push(BvhNode {
+            min_x: fat.min_x, min_y: fat.min_y, max_x: fat.max_x, max_y: fat.max_y,
+            left: NIL, right: item_id, parent: parent, height: 0u32,
+        })
+        bvh.item_leaf[item_id.to_u64()] = idx
+        return idx
+    }
+    let idx = bvh.nodes.len().to_u32()
+    bvh.nodes.push(BvhNode {
+        min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0,
+        left: NIL, right: NIL, parent: parent, height: 1u32,
+    })
+    let mid = lo + (count >> 1u64)
+    let l = bvh.build_range(keys, lo, mid, idx)
+    let r = bvh.build_range(keys, mid, hi, idx)
+    bvh.nodes.left[idx.to_u64()] = l
+    bvh.nodes.right[idx.to_u64()] = r
+    bvh.sync_internal(idx)
+    idx
+}
+
+/// Box2D-style AVL rotation keeping tree height strictly O(log N) <= 64.
+priv fn BvhIndex.balance(mut bvh: BvhIndex, a: u32) -> u32 {
+    let ai = a.to_u64()
+    if bvh.nodes.left[ai] == NIL || bvh.nodes.height[ai] < 2u32 {
+        return a
+    }
+    let b = bvh.nodes.left[ai]
+    let c = bvh.nodes.right[ai]
+    let bal: i32 = bvh.nodes.height[c.to_u64()].to_i32() - bvh.nodes.height[b.to_u64()].to_i32()
+    if bal > 1i32 || bal < -1i32 {
+        let up = if bal > 1i32 { c } else { b }
+        let ui = up.to_u64()
+        let x = bvh.nodes.left[ui]
+        let y = bvh.nodes.right[ui]
+        let pa = bvh.nodes.parent[ai]
+        bvh.nodes.left[ui] = a
+        bvh.nodes.parent[ui] = pa
+        bvh.nodes.parent[ai] = up
+        bvh.replace_child(pa, a, up)
+        let keep = if bvh.nodes.height[x.to_u64()] > bvh.nodes.height[y.to_u64()] { x } else { y }
+        let move_c = if keep == x { y } else { x }
+        bvh.nodes.right[ui] = keep
+        if bal > 1i32 {
+            bvh.nodes.right[ai] = move_c
+        } else {
+            bvh.nodes.left[ai] = move_c
+        }
+        bvh.nodes.parent[move_c.to_u64()] = a
+        bvh.sync_internal(a)
+        bvh.sync_internal(up)
+        return up
+    }
+    a
+}
+
+priv fn BvhIndex.fix_upwards(mut bvh: BvhIndex, start: u32) {
+    let cur = start
+    while cur != NIL {
+        cur = bvh.balance(cur)
+        if bvh.nodes.left[cur.to_u64()] != NIL {
+            bvh.sync_internal(cur)
+        }
+        cur = bvh.nodes.parent[cur.to_u64()]
+    }
+}
+
+/// Insert a new item box and return its dense `u32` key.
+pub fn BvhIndex.insert(mut bvh: BvhIndex, new_box: SpatialBox) -> u32 {
+    let item_id = bvh.item_boxes.len().to_u32()
+    bvh.item_boxes.push(new_box)
+    bvh.item_alive.push(true)
+    bvh.live += 1u32
+
+    let fat = fat_box_for(new_box, bvh.fat_margin)
+    let leaf = bvh.alloc_node(BvhNode {
+        min_x: fat.min_x, min_y: fat.min_y, max_x: fat.max_x, max_y: fat.max_y,
+        left: NIL, right: item_id, parent: NIL, height: 0u32,
+    })
+    bvh.item_leaf.push(leaf)
+    if bvh.root == NIL {
+        bvh.root = leaf
+        return item_id
+    }
+
+    let sib = bvh.root
+    while bvh.nodes.left[sib.to_u64()] != NIL {
+        let sb = bvh.node_box(sib)
+        let combined = sb.union_box(fat).half_perimeter()
+        let direct = 2.0 * combined
+        let inherit = 2.0 * (combined - sb.half_perimeter())
+        let l = bvh.nodes.left[sib.to_u64()]
+        let r = bvh.nodes.right[sib.to_u64()]
+        let lb = bvh.node_box(l)
+        let rb = bvh.node_box(r)
+        let cl = lb.union_box(fat).half_perimeter() + inherit - (if bvh.nodes.left[l.to_u64()] == NIL { 0.0 } else { lb.half_perimeter() })
+        let cr = rb.union_box(fat).half_perimeter() + inherit - (if bvh.nodes.left[r.to_u64()] == NIL { 0.0 } else { rb.half_perimeter() })
+        if direct < cl && direct < cr {
+            break
+        }
+        sib = if cl < cr { l } else { r }
+    }
+
+    let old_p = bvh.nodes.parent[sib.to_u64()]
+    let ub = bvh.node_box(sib).union_box(fat)
+    let new_p = bvh.alloc_node(BvhNode {
+        min_x: ub.min_x, min_y: ub.min_y, max_x: ub.max_x, max_y: ub.max_y,
+        left: sib, right: leaf, parent: old_p, height: bvh.nodes.height[sib.to_u64()] + 1u32,
+    })
+    bvh.nodes.parent[sib.to_u64()] = new_p
+    bvh.nodes.parent[leaf.to_u64()] = new_p
+    bvh.replace_child(old_p, sib, new_p)
+    bvh.fix_upwards(new_p)
+    item_id
+}
+
+/// Remove an item by dense key. Returns `false` if invalid or already removed.
+pub fn BvhIndex.remove(mut bvh: BvhIndex, item_id: u32) -> bool {
+    let idx = item_id.to_u64()
+    if idx >= bvh.item_alive.len() || !bvh.item_alive[idx] {
+        return false
+    }
+    let leaf = bvh.item_leaf[idx]
+    bvh.item_alive[idx] = false
+    bvh.item_leaf[idx] = NIL
+    bvh.live -= 1u32
+    bvh.free_nodes.push(leaf)
+    if leaf == bvh.root {
+        bvh.root = NIL
+        return true
+    }
+
+    let parent = bvh.nodes.parent[leaf.to_u64()]
+    let pi = parent.to_u64()
+    let grand = bvh.nodes.parent[pi]
+    let sib = if bvh.nodes.left[pi] == leaf { bvh.nodes.right[pi] } else { bvh.nodes.left[pi] }
+    bvh.free_nodes.push(parent)
+    bvh.nodes.parent[sib.to_u64()] = grand
+    bvh.replace_child(grand, parent, sib)
+    if grand != NIL {
+        bvh.fix_upwards(grand)
+    }
+    true
+}
+
+/// Incrementally update an item's bounding box.
+/// O(1) when `new_box` remains inside the leaf's fattened AABB; otherwise refits ancestors.
+pub fn BvhIndex.update_box(mut bvh: BvhIndex, item_id: u32, new_box: SpatialBox) -> bool {
+    let idx = item_id.to_u64()
+    if idx >= bvh.item_alive.len() || !bvh.item_alive[idx] {
+        return false
+    }
+    let old_exact = bvh.item_box(item_id)
+    bvh.item_boxes.min_x[idx] = new_box.min_x
+    bvh.item_boxes.min_y[idx] = new_box.min_y
+    bvh.item_boxes.max_x[idx] = new_box.max_x
+    bvh.item_boxes.max_y[idx] = new_box.max_y
+
+    let leaf = bvh.item_leaf[idx]
+    if bvh.node_box(leaf).contains_box(new_box) {
+        return true
+    }
+
+    let fat = fat_box_for(new_box, bvh.fat_margin)
+    let dx = 2.0 * (new_box.center_x() - old_exact.center_x())
+    let dy = 2.0 * (new_box.center_y() - old_exact.center_y())
+    bvh.set_node_box(leaf, SpatialBox {
+        min_x: if dx < 0.0 { fat.min_x + dx } else { fat.min_x },
+        min_y: if dy < 0.0 { fat.min_y + dy } else { fat.min_y },
+        max_x: if dx > 0.0 { fat.max_x + dx } else { fat.max_x },
+        max_y: if dy > 0.0 { fat.max_y + dy } else { fat.max_y },
+    })
+
+    let cur = bvh.nodes.parent[leaf.to_u64()]
+    while cur != NIL {
+        let before = bvh.node_box(cur)
+        bvh.sync_internal(cur)
+        if before == bvh.node_box(cur) {
+            break
+        }
+        cur = bvh.nodes.parent[cur.to_u64()]
+    }
+
+    bvh.dirty_refits += 1u32
+    let threshold = if bvh.live > 128u32 { bvh.live >> 1u32 } else { 64u32 }
+    if bvh.dirty_refits >= threshold {
+        bvh.rebuild()
+    }
+    true
+}
+
+/// Write all live item keys whose exact AABB overlaps `view_box` into `out`.
+/// Zero heap allocations when `out` has sufficient capacity.
+pub fn BvhIndex.query_rect(bvh: BvhIndex, view_box: SpatialBox, mut out: Vec<u32>) {
+    out.clear()
+    if bvh.root == NIL {
+        return
+    }
+    let min_xs: [f32] = bvh.nodes.min_x.view_of()
+    let min_ys: [f32] = bvh.nodes.min_y.view_of()
+    let max_xs: [f32] = bvh.nodes.max_x.view_of()
+    let max_ys: [f32] = bvh.nodes.max_y.view_of()
+    let lefts: [u32] = bvh.nodes.left.view_of()
+    let rights: [u32] = bvh.nodes.right.view_of()
+    let imin_xs: [f32] = bvh.item_boxes.min_x.view_of()
+    let imin_ys: [f32] = bvh.item_boxes.min_y.view_of()
+    let imax_xs: [f32] = bvh.item_boxes.max_x.view_of()
+    let imax_ys: [f32] = bvh.item_boxes.max_y.view_of()
+
+    let stack: [u32; 128] = [0u32; 128]
+    let sp: u64 = 1u64
+    stack[0] = bvh.root
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let n = stack[sp].to_u64()
+        if min_xs[n] > view_box.max_x || max_xs[n] < view_box.min_x
+            || min_ys[n] > view_box.max_y || max_ys[n] < view_box.min_y
+        {
+            continue
+        }
+        let l = lefts[n]
+        let r = rights[n]
+        if l == NIL {
+            let ii = r.to_u64()
+            if imin_xs[ii] <= view_box.max_x && imax_xs[ii] >= view_box.min_x
+                && imin_ys[ii] <= view_box.max_y && imax_ys[ii] >= view_box.min_y
+            {
+                out.push(r)
+            }
+        } else {
+            stack[sp] = r
+            stack[sp + 1u64] = l
+            sp += 2u64
+        }
+    }
+}
+
+/// Write all live item keys whose exact AABB contains `(px, py)` into `out`.
+/// Zero heap allocations when `out` has sufficient capacity.
+pub fn BvhIndex.query_point(bvh: BvhIndex, px: f32, py: f32, mut out: Vec<u32>) {
+    bvh.query_rect(SpatialBox.from_point(px, py), mut out)
+}
+
+/// Find the live item with minimum squared distance to `(px, py)` within `max_dist`.
+/// Ties break deterministically by lowest `item_id`. Zero heap allocations.
+pub fn BvhIndex.query_nearest(bvh: BvhIndex, px: f32, py: f32, max_dist: f32) -> Option<NearestHit> {
+    if bvh.root == NIL || max_dist < 0.0 || std.f32.is_nan(max_dist) {
+        return .None
+    }
+    let min_xs: [f32] = bvh.nodes.min_x.view_of()
+    let min_ys: [f32] = bvh.nodes.min_y.view_of()
+    let max_xs: [f32] = bvh.nodes.max_x.view_of()
+    let max_ys: [f32] = bvh.nodes.max_y.view_of()
+    let lefts: [u32] = bvh.nodes.left.view_of()
+    let rights: [u32] = bvh.nodes.right.view_of()
+    let imin_xs: [f32] = bvh.item_boxes.min_x.view_of()
+    let imin_ys: [f32] = bvh.item_boxes.min_y.view_of()
+    let imax_xs: [f32] = bvh.item_boxes.max_x.view_of()
+    let imax_ys: [f32] = bvh.item_boxes.max_y.view_of()
+
+    let best_d2: f32 = max_dist * max_dist
+    let best_item: u32 = NIL
+    let root_d2 = dist_sq_at(min_xs, min_ys, max_xs, max_ys, bvh.root.to_u64(), px, py)
+    if root_d2 > best_d2 {
+        return .None
+    }
+
+    let n_stack: [u32; 128] = [0u32; 128]
+    let d_stack: [f32; 128] = [0.0; 128]
+    let sp: u64 = 1u64
+    n_stack[0] = bvh.root
+    d_stack[0] = root_d2
+
+    while sp > 0u64 {
+        sp -= 1u64
+        if d_stack[sp] > best_d2 {
+            continue
+        }
+        let n = n_stack[sp].to_u64()
+        let l = lefts[n]
+        let r = rights[n]
+        if l == NIL {
+            let d2 = dist_sq_at(imin_xs, imin_ys, imax_xs, imax_ys, r.to_u64(), px, py)
+            if d2 < best_d2 || (d2 == best_d2 && (best_item == NIL || r < best_item)) {
+                best_d2 = d2
+                best_item = r
+            }
+        } else {
+            let dl = dist_sq_at(min_xs, min_ys, max_xs, max_ys, l.to_u64(), px, py)
+            let dr = dist_sq_at(min_xs, min_ys, max_xs, max_ys, r.to_u64(), px, py)
+            let first = if dl <= dr { l } else { r }
+            let d_first = if dl <= dr { dl } else { dr }
+            let second = if dl <= dr { r } else { l }
+            let d_second = if dl <= dr { dr } else { dl }
+            if d_second <= best_d2 {
+                n_stack[sp] = second
+                d_stack[sp] = d_second
+                sp += 1u64
+            }
+            if d_first <= best_d2 {
+                n_stack[sp] = first
+                d_stack[sp] = d_first
+                sp += 1u64
+            }
+        }
+    }
+
+    if best_item == NIL { .None } else { .Some(NearestHit { item: best_item, dist_sq: best_d2 }) }
+}

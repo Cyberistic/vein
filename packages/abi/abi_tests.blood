@@ -1,0 +1,474 @@
+namespace vein.abi
+
+// Failure-first and end-to-end C-ABI/WASM boundary tests for vein_abi.
+
+priv fn default_query_hdr(cx: f64, cy: f64, zoom: f64, vw: f32, vh: f32) -> VeinFrameHdr {
+    VeinFrameHdr {
+        abi_version: VEIN_ABI_VERSION,
+        status: VEIN_OK,
+        flags: 0u32,
+        scale_bucket: 0u32,
+        frame_seq: 0u64,
+        graph_epoch: 0u64,
+        cx,
+        cy,
+        zoom,
+        vw,
+        vh,
+        dpr: 1.0f32,
+        time_s: 0.0f32,
+        node_count: 0u32,
+        edge_count: 0u32,
+        bus_count: 0u32,
+        label_count: 0u32,
+        total_logical_nodes: 0u32,
+        hover_key: 0u32,
+        selected_key: 0u32,
+        reserved: 0u32,
+    }
+}
+
+priv fn zero_node_instance() -> NodeInstance {
+    NodeInstance {
+        x: 0.0f32,
+        y: 0.0f32,
+        w: 0.0f32,
+        h: 0.0f32,
+        z_elevation: 0.0f32,
+        tilt_x: 0.0f32,
+        tilt_y: 0.0f32,
+        corner_radius: 0.0f32,
+        fill_rgba: 0u32,
+        border_rgba: 0u32,
+        flags: 0u32,
+        lod_alpha: 0.0f32,
+        node_key: 0u32,
+    }
+}
+
+priv fn glider_shifted_1_1() -> u64 {
+    let b0 = 1u64 << (1u64 * 8u64 + 2u64)
+    let b1 = 1u64 << (2u64 * 8u64 + 3u64)
+    let b2 = 1u64 << (3u64 * 8u64 + 1u64)
+    let b3 = 1u64 << (3u64 * 8u64 + 2u64)
+    let b4 = 1u64 << (3u64 * 8u64 + 3u64)
+    b0 | b1 | b2 | b3 | b4
+}
+
+test "abi handshake version layout sizes and status text" {
+    assert vein_abi_version() == VEIN_ABI_VERSION
+    assert std.mem.size_of<VeinFrameHdr>() == 104u64
+    assert std.mem.align_of<VeinFrameHdr>() == 8u64
+    assert std.mem.size_of<NodeInstance>() == 52u64
+    assert std.mem.size_of<EdgeInstance>() == 52u64
+    assert std.mem.size_of<BusInstance>() == 32u64
+    assert std.mem.size_of<LabelInstance>() == 28u64
+
+    let h1 = vein_layout_hash()
+    let h2 = vein_layout_hash()
+    assert h1 != 0u64
+    assert h1 == h2
+
+    // Query required length with empty slice, then copy into buffer.
+    let empty: Vec<u8> = []
+    let needed = vein_status_text(VEIN_E_CAPACITY, mut empty.items.slice_mut(0u64, 0u64))
+    assert needed > 0u32
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0u64..64u64 { buf.push(0u8) }
+    let full = vein_status_text(VEIN_E_CAPACITY, mut buf.items.slice_mut(0u64, 64u64))
+    assert full == needed
+    let text = std.text.from_utf8_slice(buf.view_of()[0u64..full.to_u64()])?
+    assert text == "capacity"
+}
+
+test "abi rejects null stale wrong-type handles and bad arguments" {
+    let hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    let nodes: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(16u64)
+    for _ in 0u64..16u64 {
+        nodes.push(zero_node_instance())
+    }
+    let probs: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    for _ in 0u64..10u64 { probs.push(0.0f32) }
+    let pixels: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    for _ in 0u64..64u64 { pixels.push(0.0f32) }
+    let heights: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    for _ in 0u64..256u64 { heights.push(0.0f32) }
+
+    // Null & bogus handles fail closed without trapping.
+    assert vein_lod_cut_1m(0u64, mut hdr, 48.0f32, 24.0f32, 16u32, mut nodes.items.slice_mut(0u64, 16u64)) == VEIN_E_HANDLE
+    assert vein_lod_1m_destroy(0u64) == VEIN_E_HANDLE
+    assert vein_life_step(0xDEAD_BEEFu64, 1u32) == VEIN_E_HANDLE
+    assert vein_life_destroy(0u64) == VEIN_E_HANDLE
+    assert vein_life_grid(0u64) == 0u64
+    assert vein_life_gate_count(0u64) == 0u32
+    assert vein_cnn_predict(0u64, pixels.view_of(), mut probs.items.slice_mut(0u64, 10u64)) == VEIN_E_HANDLE
+    assert vein_cnn_destroy(0u64) == VEIN_E_HANDLE
+    assert vein_fluid_step(0u64, 0.016f32, mut heights.items.slice_mut(0u64, 256u64)) == VEIN_E_HANDLE
+    assert vein_fluid_impulse(0u64, 8.0f32, 8.0f32, 2.0f32, 1.0f32) == VEIN_E_HANDLE
+    assert vein_fluid_destroy(0u64) == VEIN_E_HANDLE
+    assert vein_fluid_energy(0u64) < 0.0f32
+
+    // Invalid fluid grid sizes return null handle (0).
+    assert vein_fluid_create(0u32) == 0u64
+    assert vein_fluid_create(7u32) == 0u64
+    assert vein_fluid_create(100u32) == 0u64
+    assert vein_fluid_create(1024u32) == 0u64
+
+    // Cross-type handle confusion must fail closed with VEIN_E_HANDLE.
+    let life_h = vein_life_create(0u32)
+    assert life_h != 0u64
+    assert vein_fluid_step(life_h, 0.016f32, mut heights.items.slice_mut(0u64, 256u64)) == VEIN_E_HANDLE
+    assert vein_cnn_predict(life_h, pixels.view_of(), mut probs.items.slice_mut(0u64, 10u64)) == VEIN_E_HANDLE
+    assert vein_lod_cut_1m(life_h, mut hdr, 48.0f32, 24.0f32, 16u32, mut nodes.items.slice_mut(0u64, 16u64)) == VEIN_E_HANDLE
+    assert vein_fluid_destroy(life_h) == VEIN_E_HANDLE
+
+    // Double destroy fails closed on second call.
+    assert vein_life_destroy(life_h) == VEIN_OK
+    assert vein_life_destroy(life_h) == VEIN_E_HANDLE
+    assert vein_life_step(life_h, 1u32) == VEIN_E_HANDLE
+
+    // CNN bad lengths and NaN inputs fail closed.
+    let cnn_h = vein_cnn_create()
+    assert cnn_h != 0u64
+    assert vein_cnn_predict(cnn_h, pixels.view_of()[0u64..63u64], mut probs.items.slice_mut(0u64, 10u64)) == VEIN_E_ARG
+    assert vein_cnn_predict(cnn_h, pixels.view_of(), mut probs.items.slice_mut(0u64, 5u64)) == VEIN_E_CAPACITY
+    pixels[0] = std.f32.NAN
+    assert vein_cnn_predict(cnn_h, pixels.view_of(), mut probs.items.slice_mut(0u64, 10u64)) == VEIN_E_CNN
+    assert vein_cnn_canonical_digit(10u32, mut pixels.items.slice_mut(0u64, 64u64)) == VEIN_E_RANGE
+    assert vein_cnn_canonical_digit(0u32, mut pixels.items.slice_mut(0u64, 32u64)) == VEIN_E_CAPACITY
+    assert vein_cnn_destroy(cnn_h) == VEIN_OK
+}
+
+test "abi 1m lod cut writes packed node instances into host arena" {
+    let h = vein_lod_1m_create()
+    assert h != 0u64
+    assert vein_lod_1m_cluster_count(h) == 69_905u32
+
+    // Bad ABI version in header is rejected cleanly.
+    let bad_hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    bad_hdr.abi_version = 0x9999u32
+    let small: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(4u64)
+    for _ in 0u64..4u64 { small.push(zero_node_instance()) }
+    assert vein_lod_cut_1m(h, mut bad_hdr, 48.0f32, 24.0f32, 256u32, mut small.items.slice_mut(0u64, 4u64)) == VEIN_E_VERSION
+
+    // Undersized output buffer reports VEIN_E_CAPACITY + TRUNCATED flag and exact needed count.
+    let trunc_hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    let trunc_rc = vein_lod_cut_1m(h, mut trunc_hdr, 48.0f32, 24.0f32, 512u32, mut small.items.slice_mut(0u64, 4u64))
+    assert trunc_rc == VEIN_E_CAPACITY
+    assert (trunc_hdr.flags & FRAME_FLAG_TRUNCATED) != 0u32
+    assert trunc_hdr.node_count > 4u32
+
+    // Properly sized host arena succeeds with bounded items and finite geometry.
+    let cap: u64 = 2048u64
+    let nodes: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(cap)
+    for _ in 0u64..cap { nodes.push(zero_node_instance()) }
+
+    let hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    let rc = vein_lod_cut_1m(h, mut hdr, 48.0f32, 24.0f32, 512u32, mut nodes.items.slice_mut(0u64, cap))
+    assert rc == VEIN_OK
+    assert hdr.status == VEIN_OK
+    assert hdr.total_logical_nodes == 1_048_576u32
+    assert hdr.node_count > 0u32 && hdr.node_count <= 512u32
+    assert hdr.frame_seq == 2u64
+    for i in 0u64..hdr.node_count.to_u64() {
+        let inst = nodes[i]
+        assert std.f32.is_finite(inst.x) && std.f32.is_finite(inst.y)
+        assert inst.w > 0.0f32 && inst.h > 0.0f32
+        assert inst.lod_alpha > 0.0f32 && inst.lod_alpha <= 1.0f32
+    }
+
+    assert vein_lod_1m_destroy(h) == VEIN_OK
+}
+
+test "abi life circuit steps 2433-gate glider (+1,+1) in 4 ticks" {
+    let h = vein_life_create(0u32)
+    assert h != 0u64
+    assert vein_life_gate_count(h) == 2433u32
+    assert vein_life_generation(h) == 0u64
+    assert vein_life_grid(h) == life_pattern_bits(LifePattern.Glider)
+
+    assert vein_life_step(h, 4u32) == VEIN_OK
+    assert vein_life_generation(h) == 4u64
+    assert vein_life_grid(h) == glider_shifted_1_1()
+
+    // Custom load_bits roundtrip.
+    let blinker = life_pattern_bits(LifePattern.Blinker)
+    assert vein_life_load_bits(h, blinker) == VEIN_OK
+    assert vein_life_grid(h) == blinker
+    assert vein_life_step(h, 2u32) == VEIN_OK
+    assert vein_life_grid(h) == blinker
+
+    assert vein_life_destroy(h) == VEIN_OK
+}
+
+test "abi cnn predicts all 10 canonical digits with normalized softmax" {
+    let h = vein_cnn_create()
+    assert h != 0u64
+
+    let pixels: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    for _ in 0u64..64u64 { pixels.push(0.0f32) }
+    let probs: Vec<f32> = Vec.with_capacity<f32>(10u64)
+    for _ in 0u64..10u64 { probs.push(0.0f32) }
+
+    for d in 0u32..10u32 {
+        assert vein_cnn_canonical_digit(d, mut pixels.items.slice_mut(0u64, 64u64)) == VEIN_OK
+        let pred = vein_cnn_predict(h, pixels.view_of(), mut probs.items.slice_mut(0u64, 10u64))
+        assert pred == d.to_i32()
+        let sum: f32 = 0.0f32
+        for k in 0u64..10u64 {
+            assert std.f32.is_finite(probs[k])
+            assert probs[k] >= 0.0f32 && probs[k] <= 1.0f32
+            sum += probs[k]
+        }
+        assert std.f32.abs(sum - 1.0f32) < 0.001f32
+        assert probs[d.to_u64()] > 0.5f32
+    }
+
+    assert vein_cnn_destroy(h) == VEIN_OK
+}
+
+test "abi shader compiles valid wgsl and evaluates finite rgb" {
+    let empty: Vec<u8> = []
+    let needed = vein_shader_compile_wgsl(0u32, 1.8f32, 14.0f32, mut empty.items.slice_mut(0u64, 0u64))
+    assert needed > 100i32
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0u64..4096u64 { buf.push(0u8) }
+    let written = vein_shader_compile_wgsl(0u32, 2.2f32, 18.0f32, mut buf.items.slice_mut(0u64, 4096u64))
+    assert written > 100i32
+    let wgsl = std.text.from_utf8_slice(buf.view_of()[0u64..written.to_u64()])?
+    assert wgsl.contains("fn vein_eval_surface(uv: vec2<f32>, time: f32) -> vec3<f32>")
+    assert wgsl.contains("exp(")
+    assert wgsl.contains("2.2000")
+    assert wgsl.contains("18.0000")
+
+    let rgb: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    assert vein_shader_eval_pixel(2.2f32, 18.0f32, 0.5f32, 0.5f32, 1.0f32, mut rgb.items.slice_mut(0u64, 3u64)) == VEIN_OK
+    assert std.f32.is_finite(rgb[0]) && std.f32.is_finite(rgb[1]) && std.f32.is_finite(rgb[2])
+    assert rgb[0] > rgb[2]
+}
+
+test "abi fluid steps finite heightfield with monotone lyapunov energy decay" {
+    let h = vein_fluid_create(32u32)
+    assert h != 0u64
+
+    let small: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for _ in 0u64..16u64 { small.push(0.0f32) }
+    assert vein_fluid_step(h, 0.016f32, mut small.items.slice_mut(0u64, 16u64)) == VEIN_E_CAPACITY
+
+    assert vein_fluid_impulse(h, 16.0f32, 16.0f32, 4.0f32, 2.5f32) == VEIN_OK
+    let heights: Vec<f32> = Vec.with_capacity<f32>(1024u64)
+    for _ in 0u64..1024u64 { heights.push(0.0f32) }
+
+    let n = vein_fluid_step(h, 0.016f32, mut heights.items.slice_mut(0u64, 1024u64))
+    assert n == 1024i32
+    let e0 = vein_fluid_energy(h)
+    assert std.f32.is_finite(e0) && e0 > 0.0f32
+
+    let max_abs: f32 = 0.0f32
+    for i in 0u64..1024u64 {
+        assert std.f32.is_finite(heights[i])
+        let a = std.f32.abs(heights[i])
+        if a > max_abs { max_abs = a }
+    }
+    assert max_abs > 0.01f32
+
+    // Energy decays monotonically over subsequent viscous steps.
+    let prev_e = e0
+    for _ in 0u64..10u64 {
+        assert vein_fluid_step(h, 0.016f32, mut heights.items.slice_mut(0u64, 1024u64)) == 1024i32
+        let cur_e = vein_fluid_energy(h)
+        assert std.f32.is_finite(cur_e)
+        assert cur_e <= prev_e + 1e-4f32
+        prev_e = cur_e
+    }
+    assert prev_e < e0
+
+    assert vein_fluid_destroy(h) == VEIN_OK
+}
+
+test "abi cmos switch-level gates truth tables and physical fault injection" {
+    // Reject invalid gate kind, logic bit, and fault flag cleanly.
+    assert vein_cmos_eval_gate(99u32, 0u32, 0u32, 0u32) == VEIN_E_RANGE
+    assert vein_cmos_eval_gate(0u32, 9u32, 0u32, 0u32) == VEIN_E_RANGE
+    assert vein_cmos_eval_gate(0u32, 0u32, 0u32, 9u32) == VEIN_E_RANGE
+
+    // NOT (gate 0): 0 -> 1, 1 -> 0, X -> X
+    assert vein_cmos_eval_gate(0u32, 0u32, 0u32, 0u32) == 1i32
+    assert vein_cmos_eval_gate(0u32, 1u32, 0u32, 0u32) == 0i32
+    assert vein_cmos_eval_gate(0u32, 3u32, 0u32, 0u32) == 3i32
+
+    // NAND2 (gate 1): controlling 0 dominates X -> 1; (1,1) -> 0
+    assert vein_cmos_eval_gate(1u32, 0u32, 3u32, 0u32) == 1i32
+    assert vein_cmos_eval_gate(1u32, 1u32, 1u32, 0u32) == 0i32
+
+    // NOR2 (gate 2): controlling 1 dominates X -> 0; (0,0) -> 1
+    assert vein_cmos_eval_gate(2u32, 1u32, 3u32, 0u32) == 0i32
+    assert vein_cmos_eval_gate(2u32, 0u32, 0u32, 0u32) == 1i32
+
+    // XOR2 (gate 3): 0^0=0, 0^1=1, 1^0=1, 1^1=0
+    assert vein_cmos_eval_gate(3u32, 0u32, 0u32, 0u32) == 0i32
+    assert vein_cmos_eval_gate(3u32, 0u32, 1u32, 0u32) == 1i32
+    assert vein_cmos_eval_gate(3u32, 1u32, 0u32, 0u32) == 1i32
+    assert vein_cmos_eval_gate(3u32, 1u32, 1u32, 0u32) == 0i32
+
+    // Physical fault injection:
+    // SHORT_OUT_GND (1) on NOT(0) (gate drives 1 vs short 0) -> real contention X (3).
+    assert vein_cmos_eval_gate(0u32, 0u32, 0u32, 1u32) == 3i32
+    // SHORT_OUT_VDD (2) on NOT(1) (gate drives 0 vs short 1) -> real contention X (3).
+    assert vein_cmos_eval_gate(0u32, 1u32, 0u32, 2u32) == 3i32
+    // CUT_PMOS (3) on NOT(0) (pull-up open, NMOS off) -> floating high-Z (2).
+    assert vein_cmos_eval_gate(0u32, 0u32, 0u32, 3u32) == 2i32
+    // CUT_PMOS (3) on NOT(1) (NMOS still pulls down cleanly) -> 0.
+    assert vein_cmos_eval_gate(0u32, 1u32, 0u32, 3u32) == 0i32
+}
+
+test "abi layered layout resolves crossings and rejects malformed inputs" {
+    let ws: Vec<f32> = [100.0f32, 100.0f32, 100.0f32, 100.0f32]
+    let hs: Vec<f32> = [40.0f32, 40.0f32, 40.0f32, 40.0f32]
+    // Crossed bipartite edges: 0->3, 1->2; crossing minimizer must untangle to 0 crossings.
+    let src: Vec<u32> = [0u32, 1u32]
+    let dst: Vec<u32> = [3u32, 2u32]
+    let ox: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let oy: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    // Undersized output buffer fails with VEIN_E_CAPACITY.
+    assert vein_layout_layered(
+        ws.view_of(),
+        hs.view_of(),
+        src.view_of(),
+        dst.view_of(),
+        24.0f32,
+        48.0f32,
+        8u32,
+        mut ox.items.slice_mut(0u64, 2u64),
+        mut oy.items.slice_mut(0u64, 4u64),
+    ) == VEIN_E_CAPACITY
+
+    // Mismatched widths/heights fails with VEIN_E_ARG.
+    assert vein_layout_layered(
+        ws.view_of()[0u64..3u64],
+        hs.view_of(),
+        src.view_of(),
+        dst.view_of(),
+        24.0f32,
+        48.0f32,
+        8u32,
+        mut ox.items.slice_mut(0u64, 4u64),
+        mut oy.items.slice_mut(0u64, 4u64),
+    ) == VEIN_E_ARG
+
+    let crossings = vein_layout_layered(
+        ws.view_of(),
+        hs.view_of(),
+        src.view_of(),
+        dst.view_of(),
+        24.0f32,
+        48.0f32,
+        8u32,
+        mut ox.items.slice_mut(0u64, 4u64),
+        mut oy.items.slice_mut(0u64, 4u64),
+    )
+    assert crossings == 0i32
+    for i in 0u64..4u64 {
+        assert std.f32.is_finite(ox[i]) && std.f32.is_finite(oy[i])
+    }
+    // Targets placed strictly below sources in top-down Sugiyama layered layout.
+    assert oy[3] > oy[0]
+    assert oy[2] > oy[1]
+}
+
+test "abi strict router avoids obstacles and fails closed on blocked anchors" {
+    // Wall obstacle right between (0, 50) and (200, 50): x in [80, 120], y in [0, 100].
+    let obs: Vec<f32> = [80.0f32, 0.0f32, 120.0f32, 100.0f32]
+    let ox: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    let oy: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    for _ in 0u64..64u64 { ox.push(0.0f32); oy.push(0.0f32) }
+
+    // Malformed obstacle slice length (not multiple of 4) fails cleanly.
+    assert vein_route_strict(
+        0.0f32, 50.0f32, 0u32,
+        200.0f32, 50.0f32, 1u32,
+        16.0f32, 4.0f32,
+        obs.view_of()[0u64..3u64],
+        mut ox.items.slice_mut(0u64, 64u64),
+        mut oy.items.slice_mut(0u64, 64u64),
+    ) == VEIN_E_ARG
+
+    // Start buried strictly inside obstacle -> VEIN_E_ROUTE_BLOCKED_START.
+    assert vein_route_strict(
+        100.0f32, 50.0f32, 0u32,
+        200.0f32, 50.0f32, 1u32,
+        16.0f32, 4.0f32,
+        obs.view_of(),
+        mut ox.items.slice_mut(0u64, 64u64),
+        mut oy.items.slice_mut(0u64, 64u64),
+    ) == VEIN_E_ROUTE_BLOCKED_START
+
+    // Valid route detours cleanly around the obstacle with >= 4 vertices and exact endpoints.
+    let pts = vein_route_strict(
+        0.0f32, 50.0f32, 0u32,
+        200.0f32, 50.0f32, 1u32,
+        16.0f32, 4.0f32,
+        obs.view_of(),
+        mut ox.items.slice_mut(0u64, 64u64),
+        mut oy.items.slice_mut(0u64, 64u64),
+    )
+    assert pts >= 4i32
+    assert ox[0] == 0.0f32 && oy[0] == 50.0f32
+    let last = (pts - 1i32).to_u64()
+    assert ox[last] == 200.0f32 && oy[last] == 50.0f32
+}
+
+test "abi markov computes exact stationary distribution and monte carlo visits" {
+    // 2-state Markov chain: P = [[0.7, 0.3], [0.4, 0.6]] -> pi = [4/7, 3/7] (~0.571429, 0.428571).
+    let mat: Vec<f64> = [0.7, 0.3, 0.4, 0.6]
+    let bad_mat: Vec<f64> = [0.7, 0.9, 0.4, 0.6]
+    let pi: Vec<f64> = [0.0, 0.0]
+    let visits: Vec<u32> = [0u32, 0u32]
+
+    // Non-stochastic row sum fails closed.
+    assert vein_markov_step(
+        2u32,
+        bad_mat.view_of(),
+        0u32,
+        1000u32,
+        42u64,
+        mut pi.items.slice_mut(0u64, 2u64),
+        mut visits.items.slice_mut(0u64, 2u64),
+    ) == VEIN_E_STATE_ERR
+
+    let n = vein_markov_step(
+        2u32,
+        mat.view_of(),
+        0u32,
+        20_000u32,
+        42u64,
+        mut pi.items.slice_mut(0u64, 2u64),
+        mut visits.items.slice_mut(0u64, 2u64),
+    )
+    assert n == 2i32
+    assert (pi[0] - (4.0 / 7.0)).abs() < 1e-6
+    assert (pi[1] - (3.0 / 7.0)).abs() < 1e-6
+    assert visits[0] + visits[1] == 20_000u32
+    let emp0 = visits[0].to_f64() / 20_000.0
+    assert (emp0 - pi[0]).abs() < 0.03
+}
+
+test "abi dsl canonicalizes valid .vn graphs and rejects invalid syntax" {
+    let bad: [u8] = "bogus_keyword foo"
+    let out: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    for _ in 0u64..1024u64 { out.push(0u8) }
+    assert vein_dsl_canonicalize(bad, mut out.items.slice_mut(0u64, 1024u64)) == VEIN_E_DSL
+
+    // Unsorted nodes + wire canonicalize deterministically (node a before node b).
+    let raw: [u8] = "node b: sink @(200, 100)\nnode a: src @(10, 20) [shape=circle] { z=2, a=1 }\nwire a.out -> b.in [net=clk]\n"
+    let len = vein_dsl_canonicalize(raw, mut out.items.slice_mut(0u64, 1024u64))
+    assert len > 40i32
+    let canon = std.text.from_utf8_slice(out.view_of()[0u64..len.to_u64()])?
+    let pos_a = canon.find("node a:")?
+    let pos_b = canon.find("node b:")?
+    assert pos_a < pos_b
+    assert canon.contains("wire a.out -> b.in [net=clk]")
+}

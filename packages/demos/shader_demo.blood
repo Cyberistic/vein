@@ -1,0 +1,402 @@
+// Node-based Blood Shader Graph compiler (valid WGSL emission + pure CPU pixel evaluator).
+
+/// Typed compilation and evaluation errors for `ShaderGraph`.
+@derive(Copy, Eq, Show)
+pub enum ShaderError {
+    CycleDetected
+    NoOutputNode
+    InvalidNode(u32)
+    InvalidInput
+}
+
+/// Shader graph node operation.
+@derive(Copy, Eq, Show)
+pub enum ShaderOp {
+    Uv
+    Time
+    ConstF32(f32)
+    ConstVec3 { r: f32, g: f32, b: f32 }
+    Sin { a: u32 }
+    Noise2d { a: u32, scale: f32 }
+    Add { a: u32, b: u32 }
+    Mul { a: u32, b: u32 }
+    Mix { a: u32, b: u32, t: u32 }
+    Smoothstep { edge0: f32, edge1: f32, x: u32 }
+    Fresnel { power: f32 }
+    BeerLambertBlood { depth: u32, density: f32 }
+    RippleHeight { uv: u32, time: u32, freq: f32 }
+    OutputColor { color: u32 }
+}
+
+/// Directed acyclic node graph compiled to WGSL or evaluated per pixel on CPU.
+pub struct ShaderGraph {
+    priv ops: Vec<ShaderOp>
+}
+
+/// Handle bundle for the default "Arterial Blood Surface" shader preset.
+pub struct BloodPreset {
+    pub graph: ShaderGraph
+    pub depth_node: u32
+    pub blood_node: u32
+    pub output_node: u32
+}
+
+/// Create an empty `ShaderGraph`.
+pub fn ShaderGraph.new() -> ShaderGraph {
+    ShaderGraph { ops: [] }
+}
+
+/// Append a node and return its dense `u32` id.
+pub fn ShaderGraph.add_node(mut g: ShaderGraph, op: ShaderOp) -> u32 {
+    let id = g.ops.len().to_u32()
+    g.ops.push(op)
+    id
+}
+
+/// Update an existing node's operation/parameters in place. Returns `false` if out of bounds.
+pub fn ShaderGraph.set_op(mut g: ShaderGraph, id: u32, op: ShaderOp) -> bool {
+    let i = id.to_u64()
+    if i >= g.ops.len() {
+        return false
+    }
+    g.ops[i] = op
+    true
+}
+
+/// Number of nodes in the shader graph.
+pub fn ShaderGraph.node_count(g: ShaderGraph) -> u32 {
+    g.ops.len().to_u32()
+}
+
+/// Construct the default "Arterial Blood Surface" preset graph.
+pub fn arterial_blood_preset() -> BloodPreset {
+    let g = ShaderGraph.new()
+    let uv = g.add_node(ShaderOp.Uv)
+    let time = g.add_node(ShaderOp.Time)
+    let ripple = g.add_node(ShaderOp.RippleHeight { uv: uv, time: time, freq: 14.0f32 })
+    let noise = g.add_node(ShaderOp.Noise2d { a: uv, scale: 6.0f32 })
+    let depth = g.add_node(ShaderOp.Add { a: ripple, b: noise })
+    let blood = g.add_node(ShaderOp.BeerLambertBlood { depth: depth, density: 1.8f32 })
+    let fres = g.add_node(ShaderOp.Fresnel { power: 3.0f32 })
+    let glint = g.add_node(ShaderOp.ConstVec3 { r: 0.95f32, g: 0.22f32, b: 0.25f32 })
+    let rim_t = g.add_node(ShaderOp.Smoothstep { edge0: 0.15f32, edge1: 0.85f32, x: fres })
+    let shaded = g.add_node(ShaderOp.Mix { a: blood, b: glint, t: rim_t })
+    let out = g.add_node(ShaderOp.OutputColor { color: shaded })
+    BloodPreset { graph: g, depth_node: depth, blood_node: blood, output_node: out }
+}
+
+priv fn push_op_deps(op: ShaderOp, mut deps: Vec<u32>) {
+    match op {
+        ShaderOp.Uv | ShaderOp.Time | ShaderOp.ConstF32(_) | ShaderOp.ConstVec3 { .. } | ShaderOp.Fresnel { .. } => {}
+        ShaderOp.Sin { a } | ShaderOp.Noise2d { a, .. } => deps.push(a)
+        ShaderOp.Smoothstep { x, .. } => deps.push(x)
+        ShaderOp.BeerLambertBlood { depth, .. } => deps.push(depth)
+        ShaderOp.OutputColor { color } => deps.push(color)
+        ShaderOp.Add { a, b } | ShaderOp.Mul { a, b } => {
+            deps.push(a)
+            deps.push(b)
+        }
+        ShaderOp.RippleHeight { uv, time, .. } => {
+            deps.push(uv)
+            deps.push(time)
+        }
+        ShaderOp.Mix { a, b, t } => {
+            deps.push(a)
+            deps.push(b)
+            deps.push(t)
+        }
+    }
+}
+
+priv fn topo_sort_shader(g: ShaderGraph) -> (Vec<u32>, u32) fails { ShaderError } {
+    let n = g.ops.len()
+    let out_id: u32 = 0xFFFF_FFFFu32
+    let in_deg: Vec<u32> = Vec.with_capacity<u32>(n)
+    let adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for _ in 0u64..n {
+        in_deg.push(0u32)
+        adj.push([])
+    }
+
+    let deps: Vec<u32> = Vec.with_capacity<u32>(4u64)
+    for i in 0u64..n {
+        if g.ops[i] is ShaderOp.OutputColor { .. } {
+            out_id = i.to_u32()
+        }
+        deps.clear()
+        push_op_deps(g.ops[i], mut deps)
+        for k in 0u64..deps.len() {
+            let d = deps[k]
+            if d.to_u64() >= n {
+                fail .InvalidNode(d)
+            }
+            adj[d.to_u64()].push(i.to_u32())
+            in_deg[i] += 1u32
+        }
+    }
+    if out_id == 0xFFFF_FFFFu32 {
+        fail .NoOutputNode
+    }
+
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        if in_deg[i] == 0u32 {
+            queue.push(i.to_u32())
+        }
+    }
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        order.push(u)
+        let outs = adj[u.to_u64()].view_of()
+        for k in 0u64..outs.len() {
+            let v = outs[k].to_u64()
+            in_deg[v] -= 1u32
+            if in_deg[v] == 0u32 {
+                queue.push(v.to_u32())
+            }
+        }
+    }
+    if order.len() != n {
+        fail .CycleDetected
+    }
+    (order, out_id)
+}
+
+priv fn push_f32_wgsl(mut b: std.bytes.Bytes, v: f32) {
+    let clamped = if std.f32.is_finite(v) { std.f32.clamp(v, -100000.0f32, 100000.0f32) } else { 0.0f32 }
+    if clamped < 0.0f32 {
+        b.push_str("-")
+    }
+    let scaled = std.f32.round(std.f32.abs(clamped) * 10000.0f32).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    b.push_u64(whole)
+    b.push_str(".")
+    if frac < 1000u64 { b.push_str("0") }
+    if frac < 100u64 { b.push_str("0") }
+    if frac < 10u64 { b.push_str("0") }
+    b.push_u64(frac)
+}
+
+priv fn push_var(mut b: std.bytes.Bytes, id: u32) {
+    b.push_str("n")
+    b.push_u64(id.to_u64())
+}
+
+/// Compile `g` into a valid, standalone WGSL surface evaluation function `vein_eval_surface`.
+/// Rejects cycles, missing outputs, and invalid node references cleanly with `ShaderError`.
+pub fn compile_wgsl(g: ShaderGraph) -> str fails { ShaderError } {
+    let (order, out_id) = topo_sort_shader(g)?
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("fn vein_hash2(p: vec2<f32>) -> f32 {\n")
+    b.push_str("  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);\n")
+    b.push_str("}\n")
+    b.push_str("fn vein_eval_surface(uv: vec2<f32>, time: f32) -> vec3<f32> {\n")
+
+    for k in 0u64..order.len() {
+        let id = order[k]
+        let op = g.ops[id.to_u64()]
+        b.push_str("  let ")
+        push_var(mut b, id)
+        b.push_str(": vec3<f32> = ")
+        match op {
+            ShaderOp.Uv => b.push_str("vec3<f32>(uv.x, uv.y, 0.0)")
+            ShaderOp.Time => b.push_str("vec3<f32>(time, time, time)")
+            ShaderOp.ConstF32(v) => {
+                b.push_str("vec3<f32>(")
+                push_f32_wgsl(mut b, v)
+                b.push_str(")")
+            }
+            ShaderOp.ConstVec3 { r, g: gv, b: bv } => {
+                b.push_str("vec3<f32>(")
+                push_f32_wgsl(mut b, r)
+                b.push_str(", ")
+                push_f32_wgsl(mut b, gv)
+                b.push_str(", ")
+                push_f32_wgsl(mut b, bv)
+                b.push_str(")")
+            }
+            ShaderOp.Sin { a } => {
+                b.push_str("sin(")
+                push_var(mut b, a)
+                b.push_str(")")
+            }
+            ShaderOp.Noise2d { a, scale } => {
+                b.push_str("vec3<f32>(vein_hash2(")
+                push_var(mut b, a)
+                b.push_str(".xy * ")
+                push_f32_wgsl(mut b, scale)
+                b.push_str("))")
+            }
+            ShaderOp.Add { a, b: rhs } => {
+                b.push_str("(")
+                push_var(mut b, a)
+                b.push_str(" + ")
+                push_var(mut b, rhs)
+                b.push_str(")")
+            }
+            ShaderOp.Mul { a, b: rhs } => {
+                b.push_str("(")
+                push_var(mut b, a)
+                b.push_str(" * ")
+                push_var(mut b, rhs)
+                b.push_str(")")
+            }
+            ShaderOp.Mix { a, b: rhs, t } => {
+                b.push_str("mix(")
+                push_var(mut b, a)
+                b.push_str(", ")
+                push_var(mut b, rhs)
+                b.push_str(", clamp(")
+                push_var(mut b, t)
+                b.push_str(".x, 0.0, 1.0))")
+            }
+            ShaderOp.Smoothstep { edge0, edge1, x } => {
+                b.push_str("vec3<f32>(smoothstep(")
+                push_f32_wgsl(mut b, edge0)
+                b.push_str(", ")
+                push_f32_wgsl(mut b, edge1)
+                b.push_str(", ")
+                push_var(mut b, x)
+                b.push_str(".x))")
+            }
+            ShaderOp.Fresnel { power } => {
+                b.push_str("vec3<f32>(pow(clamp(1.0 - length(uv - vec2<f32>(0.5, 0.5)), 0.0, 1.0), ")
+                push_f32_wgsl(mut b, power)
+                b.push_str("))")
+            }
+            ShaderOp.BeerLambertBlood { depth, density } => {
+                b.push_str("exp(-(0.25 + max(")
+                push_var(mut b, depth)
+                b.push_str(".x, 0.0)) * ")
+                push_f32_wgsl(mut b, density)
+                b.push_str(" * vec3<f32>(0.45, 3.2, 4.5))")
+            }
+            ShaderOp.RippleHeight { uv, time, freq } => {
+                b.push_str("vec3<f32>(0.5 + 0.5 * sin(length(")
+                push_var(mut b, uv)
+                b.push_str(".xy - vec2<f32>(0.5, 0.5)) * ")
+                push_f32_wgsl(mut b, freq)
+                b.push_str(" - ")
+                push_var(mut b, time)
+                b.push_str(".x * 3.0))")
+            }
+            ShaderOp.OutputColor { color } => {
+                push_var(mut b, color)
+            }
+        }
+        b.push_str(";\n")
+    }
+
+    b.push_str("  return ")
+    push_var(mut b, out_id)
+    b.push_str(";\n}\n")
+    b.to_str() catch { std.Malformed { .. } => fail .InvalidInput }
+}
+
+priv fn hash2_cpu(x: f32, y: f32) -> f32 {
+    let dot = x * 127.1f32 + y * 311.7f32
+    let s = std.f32.sin(dot) * 43758.5453f32
+    s - std.f32.floor(s)
+}
+
+/// Evaluate the shader graph on CPU for pixel `(u, v)` at time `t`, returning `(r, g, b)`.
+pub fn eval_pixel(g: ShaderGraph, u: f32, v: f32, t: f32) -> (f32, f32, f32) fails { ShaderError } {
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) || !std.f32.is_finite(t) {
+        fail .InvalidInput
+    }
+    let (order, out_id) = topo_sort_shader(g)?
+    let n = g.ops.len()
+    let vr: Vec<f32> = Vec.with_capacity<f32>(n)
+    let vg: Vec<f32> = Vec.with_capacity<f32>(n)
+    let vb: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0u64..n {
+        vr.push(0.0f32)
+        vg.push(0.0f32)
+        vb.push(0.0f32)
+    }
+
+    for k in 0u64..order.len() {
+        let id = order[k].to_u64()
+        match g.ops[id] {
+            ShaderOp.Uv => { vr[id] = u; vg[id] = v; vb[id] = 0.0f32 }
+            ShaderOp.Time => { vr[id] = t; vg[id] = t; vb[id] = t }
+            ShaderOp.ConstF32(c) => { vr[id] = c; vg[id] = c; vb[id] = c }
+            ShaderOp.ConstVec3 { r, g: gv, b: bv } => { vr[id] = r; vg[id] = gv; vb[id] = bv }
+            ShaderOp.Sin { a } => {
+                let ai = a.to_u64()
+                vr[id] = std.f32.sin(vr[ai])
+                vg[id] = std.f32.sin(vg[ai])
+                vb[id] = std.f32.sin(vb[ai])
+            }
+            ShaderOp.Noise2d { a, scale } => {
+                let ai = a.to_u64()
+                let nv = hash2_cpu(vr[ai] * scale, vg[ai] * scale)
+                vr[id] = nv; vg[id] = nv; vb[id] = nv
+            }
+            ShaderOp.Add { a, b } => {
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                vr[id] = vr[ai] + vr[bi]
+                vg[id] = vg[ai] + vg[bi]
+                vb[id] = vb[ai] + vb[bi]
+            }
+            ShaderOp.Mul { a, b } => {
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                vr[id] = vr[ai] * vr[bi]
+                vg[id] = vg[ai] * vg[bi]
+                vb[id] = vb[ai] * vb[bi]
+            }
+            ShaderOp.Mix { a, b, t: ti_id } => {
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let f = std.f32.clamp(vr[ti_id.to_u64()], 0.0f32, 1.0f32)
+                vr[id] = std.f32.lerp(vr[ai], vr[bi], f)
+                vg[id] = std.f32.lerp(vg[ai], vg[bi], f)
+                vb[id] = std.f32.lerp(vb[ai], vb[bi], f)
+            }
+            ShaderOp.Smoothstep { edge0, edge1, x } => {
+                let xv = vr[x.to_u64()]
+                let s = if edge0 < edge1 {
+                    std.f32.smoothstep(edge0, edge1, xv)
+                } else if xv >= edge0 {
+                    1.0f32
+                } else {
+                    0.0f32
+                }
+                vr[id] = s; vg[id] = s; vb[id] = s
+            }
+            ShaderOp.Fresnel { power } => {
+                let du = u - 0.5f32
+                let dv = v - 0.5f32
+                let base = std.f32.clamp(1.0f32 - std.f32.sqrt(du * du + dv * dv), 0.0f32, 1.0f32)
+                let fv = std.f32.pow(base, if power > 0.0f32 { power } else { 1.0f32 })
+                vr[id] = fv; vg[id] = fv; vb[id] = fv
+            }
+            ShaderOp.BeerLambertBlood { depth, density } => {
+                let d = (0.25f32 + std.f32.max(vr[depth.to_u64()], 0.0f32)) * std.f32.max(density, 0.0f32)
+                vr[id] = std.f32.exp(-d * 0.45f32)
+                vg[id] = std.f32.exp(-d * 3.2f32)
+                vb[id] = std.f32.exp(-d * 4.5f32)
+            }
+            ShaderOp.RippleHeight { uv, time, freq } => {
+                let ui = uv.to_u64()
+                let du = vr[ui] - 0.5f32
+                let dv = vg[ui] - 0.5f32
+                let dist = std.f32.sqrt(du * du + dv * dv)
+                let h = 0.5f32 + 0.5f32 * std.f32.sin(dist * freq - vr[time.to_u64()] * 3.0f32)
+                vr[id] = h; vg[id] = h; vb[id] = h
+            }
+            ShaderOp.OutputColor { color } => {
+                let ci = color.to_u64()
+                vr[id] = vr[ci]; vg[id] = vg[ci]; vb[id] = vb[ci]
+            }
+        }
+    }
+    let oi = out_id.to_u64()
+    (vr[oi], vg[oi], vb[oi])
+}

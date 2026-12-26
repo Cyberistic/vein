@@ -1,0 +1,298 @@
+namespace vein.cpu6502
+
+// Failure-first verification suite for gate-level 8-bit 6502 CPU & 64-lane fault lab.
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    read_u32_le(buf, off).to_u64() | (read_u32_le(buf, off + 4).to_u64() << 32u64)
+}
+
+priv fn assert_lane0_matches_oracle(lab: Cpu6502FaultLab, oracle: Oracle6502) -> bool {
+    let snap = lab.lane_snapshot(0u64)
+    if snap.a != oracle.a || snap.x != oracle.x || snap.y != oracle.y {
+        return false
+    }
+    if snap.pc != oracle.pc || snap.flags != oracle.flags_byte() {
+        return false
+    }
+    if snap.status != LANE_STATUS_GOLDEN {
+        return false
+    }
+    for addr in 0u64..16u64 {
+        let .Ok(g) = try lab.read_lane_zp(0u64, addr) else { return false }
+        let .Some(v) = g else { return false }
+        if v != oracle.zp[addr] {
+            return false
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_one_cycle_zero_alloc(mut lab: Cpu6502FaultLab) -> bool {
+    let r = try lab.step_cycle()
+    r.is_ok()
+}
+
+test "all 28 6502 opcodes match behavioral oracle bit-for-bit on lane 0" {
+    // Carefully crafted ROM exercising every single opcode & carry/zero/negative edge case.
+    let rom: [u8; 64] = [
+        OP_LDA_IMM, 0xFEu8,  // 00: A = 0xFE (N=1, Z=0)
+        OP_CLC,              // 02: C = 0
+        OP_ADC_IMM, 0x03u8,  // 03: A = 0x01, C = 1, Z = 0, N = 0
+        OP_STA_ZP, 0x00u8,   // 05: ZP[0] = 0x01
+        OP_ADC_ZP, 0x00u8,   // 07: A = 0x01 + 0x01 + 1 = 0x03, C = 0
+        OP_SEC,              // 09: C = 1
+        OP_SBC_IMM, 0x05u8,  // 0A: A = 0x03 - 0x05 = 0xFE, C = 0, N = 1
+        OP_AND_IMM, 0x0Fu8,  // 0C: A = 0x0E
+        OP_ORA_IMM, 0x80u8,  // 0E: A = 0x8E
+        OP_EOR_IMM, 0xFFu8,  // 10: A = 0x71
+        OP_ASL_A,            // 12: A = 0xE2, C = 0
+        OP_ASL_A,            // 13: A = 0xC4, C = 1
+        OP_LSR_A,            // 14: A = 0x62, C = 0
+        OP_STA_ZP, 0x05u8,   // 15: ZP[5] = 0x62
+        OP_INC_ZP, 0x05u8,   // 17: ZP[5] = 0x63
+        OP_DEC_ZP, 0x05u8,   // 19: ZP[5] = 0x62
+        OP_LDX_IMM, 0xFFu8,  // 1B: X = 0xFF
+        OP_INX,              // 1D: X = 0x00 (Z=1)
+        OP_LDY_IMM, 0x7Fu8,  // 1E: Y = 0x7F
+        OP_INY,              // 20: Y = 0x80 (N=1)
+        OP_TAX,              // 21: X = A (0x62)
+        OP_TXA,              // 22: A = X (0x62)
+        OP_TAY,              // 23: Y = A (0x62)
+        OP_TYA,              // 24: A = Y (0x62)
+        OP_LDA_ZP, 0x05u8,   // 25: A = ZP[5] (0x62)
+        OP_CMP_IMM, 0x62u8,  // 27: Z=1, C=1, N=0
+        OP_BEQ, 0x02u8,      // 29: branch taken -> 0x2B + 2 = 0x2D
+        OP_LDA_IMM, 0x99u8,  // 2B: skipped!
+        OP_CMP_IMM, 0x63u8,  // 2D: 0x62 < 0x63 -> Z=0, C=0, N=1
+        OP_BNE, 0x02u8,      // 2F: branch taken -> 0x31 + 2 = 0x33
+        OP_LDA_IMM, 0x88u8,  // 31: skipped!
+        OP_NOP,              // 33: NOP
+        OP_JMP_ABS, 0x00u8, 0x00u8, // 34: jump back to 0x00
+        OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP,
+    ]
+    let lab = Cpu6502FaultLab.from_rom(rom)?
+    let oracle = Oracle6502.new(rom)
+    assert assert_lane0_matches_oracle(lab, oracle)
+
+    let saw_skipped = false
+    for _ in 0u64..80u64 {
+        lab.step_cycle()?
+        oracle.step()
+        assert assert_lane0_matches_oracle(lab, oracle)
+        if oracle.a == 0x99u8 || oracle.a == 0x88u8 {
+            saw_skipped = true
+        }
+    }
+    assert !saw_skipped
+}
+
+test "all 3 demo ROMs achieve bit-for-bit gate vs oracle parity for 300 cycles" {
+    for prog in 0u8..3u8 {
+        let rom = demo_rom(prog)?
+        let lab = Cpu6502FaultLab.new(prog)?
+        let oracle = Oracle6502.new(rom)
+        assert assert_lane0_matches_oracle(lab, oracle)
+
+        let saw_fib_89 = false
+        let saw_fib_233 = false
+        for _ in 0u64..300u64 {
+            lab.step_cycle()?
+            oracle.step()
+            assert assert_lane0_matches_oracle(lab, oracle)
+            if prog == PROG_FIBONACCI {
+                if oracle.zp[1] == 89u8 { saw_fib_89 = true }
+                if oracle.zp[1] == 233u8 { saw_fib_233 = true }
+            }
+        }
+        if prog == PROG_FIBONACCI {
+            assert saw_fib_89
+            assert saw_fib_233
+        }
+        if prog == PROG_PULSE_MATRIX {
+            // All 8 LED matrix rows should be actively populated by cycle 300.
+            let non_zero_rows: u64 = 0
+            for r in 0u64..8u64 {
+                if oracle.zp[r] != 0u8 { non_zero_rows += 1 }
+            }
+            assert non_zero_rows >= 6
+        }
+    }
+}
+
+test "gate count >= 1000, 64 sites across 5 blocks, and 63-lane fault divergence" {
+    let lab = Cpu6502FaultLab.new(PROG_FIBONACCI)?
+    let oracle = Oracle6502.new(demo_rom(PROG_FIBONACCI)?)
+
+    assert lab.gate_count() >= 1000u32
+    assert lab.site_count() >= 63u32
+
+    // Verify all 5 architectural blocks have fault probe sites.
+    let block_counts: [u32; 5] = [0, 0, 0, 0, 0]
+    for s in 0u64..lab.site_count().to_u64() {
+        let b = lab.site_block(s).to_u64()
+        assert b < 5u64
+        block_counts[b] += 1u32
+    }
+    for b in 0u64..5u64 {
+        assert block_counts[b] >= 8u32
+    }
+
+    // Failure-first rejection checks: lane 0 (Golden), out-of-range lane/site/kind/program.
+    assert (try lab.inject_fault(0u8, 0u16, FAULT_SA0)).err() == .Some(Cpu6502Error.InvalidLane(0u8))
+    assert (try lab.inject_fault(64u8, 0u16, FAULT_SA0)).err() == .Some(Cpu6502Error.InvalidLane(64u8))
+    assert (try lab.inject_fault(1u8, 999u16, FAULT_SA0)).err() == .Some(Cpu6502Error.InvalidSite(999u16))
+    assert (try lab.inject_fault(1u8, 0u16, 9u8)).err() == .Some(Cpu6502Error.InvalidFaultKind(9u8))
+    assert (try lab.reset(99u8)).err() == .Some(Cpu6502Error.InvalidProgram(99u8))
+
+    // Inject 63 distinct faults across Lanes 1..63 and tick 64 cycles.
+    lab.inject_63_preset()?
+    assert lab.active_fault_count() == 63u8
+    for _ in 0u64..64u64 {
+        lab.step_cycle()?
+        oracle.step()
+        // Lane 0 MUST remain 100% Golden and bit-for-bit identical to oracle.
+        assert assert_lane0_matches_oracle(lab, oracle)
+    }
+
+    // Faults must have caused real hardware divergence AND X-propagation across lanes.
+    assert (lab.detected_mask() & 1u64) == 0u64
+    assert (lab.x_corrupted_mask() & 1u64) == 0u64
+    assert lab.detected_count() >= 25u8
+    assert lab.x_corrupted_count() >= 10u8
+
+    // Clear faults + reset must restore 100% clean agreement across all 64 lanes.
+    lab.clear_faults()?
+    lab.reset(PROG_FIBONACCI)?
+    let oracle2 = Oracle6502.new(demo_rom(PROG_FIBONACCI)?)
+    for _ in 0u64..20u64 {
+        lab.step_cycle()?
+        oracle2.step()
+        assert assert_lane0_matches_oracle(lab, oracle2)
+    }
+    assert lab.active_fault_count() == 0u8
+    assert lab.detected_mask() == 0u64
+    assert lab.x_corrupted_mask() == 0u64
+}
+
+test "step_cycle runs 64 parallel fault universes with zero heap allocations" {
+    let lab = Cpu6502FaultLab.new(PROG_PULSE_MATRIX)?
+    lab.inject_63_preset()?
+    for _ in 0u64..32u64 {
+        assert step_one_cycle_zero_alloc(mut lab)
+    }
+    assert lab.cycle() == 32u64
+    assert lab.detected_count() > 0u8
+}
+
+test "WASM ABI exports handle valid lifecycle and reject invalid handles or short buffers" {
+    // Invalid program returns handle 0.
+    assert vein_cpu6502_create(99i32) == 0u64
+    // Invalid handle rejected cleanly without trapping.
+    assert vein_cpu6502_destroy(0u64) == CPU6502_E_HANDLE
+    assert vein_cpu6502_step(0u64, 1i32) == CPU6502_E_HANDLE
+    assert vein_cpu6502_gate_count(0u64) == 0u32
+
+    let h = vein_cpu6502_create(0i32)
+    assert h != 0u64
+    assert vein_cpu6502_gate_count(h) >= 1000u32
+    assert vein_cpu6502_site_count(h) == 64u32
+
+    // Short output buffers must fail cleanly with CPU6502_E_CAPACITY.
+    let tiny: [u8; 8] = [0; 8]
+    assert vein_cpu6502_read_summary(h, mut tiny) == CPU6502_E_CAPACITY
+    assert vein_cpu6502_read_lanes(h, mut tiny) == CPU6502_E_CAPACITY
+    assert vein_cpu6502_read_sites(h, mut tiny) == CPU6502_E_CAPACITY
+    assert vein_cpu6502_read_rom(h, mut tiny) == CPU6502_E_CAPACITY
+
+    // Reject bad step/fault args.
+    assert vein_cpu6502_step(h, -1i32) == CPU6502_E_ARG
+    assert vein_cpu6502_inject_fault(h, 0i32, 0i32, 1i32) == CPU6502_E_ARG
+    assert vein_cpu6502_inject_63_preset(h) == CPU6502_OK
+    assert vein_cpu6502_step(h, 40i32) == CPU6502_OK
+
+    let summary: [u8; 64] = [0; 64]
+    assert vein_cpu6502_read_summary(h, mut summary) == 64i32
+    assert read_u64_le(summary, 0u64) == 40u64
+    assert read_u64_le(summary, 8u64) != 0u64
+    assert read_u32_le(summary, 32u64) >= 1000u32
+    assert read_u32_le(summary, 36u64) == 64u32
+
+    let oracle = Oracle6502.new(demo_rom(PROG_FIBONACCI)?)
+    for _ in 0u64..40u64 { oracle.step() }
+    assert summary[45] == oracle.a
+    assert summary[46] == oracle.x
+    assert summary[47] == oracle.y
+    assert summary[48] == oracle.pc
+    assert summary[49] == oracle.flags_byte()
+
+    let lanes: [u8; 1024] = [0; 1024]
+    assert vein_cpu6502_read_lanes(h, mut lanes) == 1024i32
+    assert lanes[0] == oracle.a
+    assert lanes[3] == oracle.pc
+    assert lanes[5] == LANE_STATUS_GOLDEN
+
+    let sites: [u8; 1280] = [0; 1280]
+    assert vein_cpu6502_read_sites(h, mut sites) == 1280i32
+    assert sites[0] == BLOCK_PC
+
+    let rom_out: [u8; 64] = [0; 64]
+    assert vein_cpu6502_read_rom(h, mut rom_out) == 64i32
+    assert rom_out[0] == OP_LDA_IMM
+
+    assert vein_cpu6502_opcode_len(OP_JMP_ABS.to_i32()) == 3i32
+    assert vein_cpu6502_opcode_len(OP_LDA_IMM.to_i32()) == 2i32
+    assert vein_cpu6502_opcode_len(OP_NOP.to_i32()) == 1i32
+    assert vein_cpu6502_opcode_len(-1i32) == CPU6502_E_ARG
+    assert vein_cpu6502_verify_oracle(0i32, 32i32) == CPU6502_OK
+    assert vein_cpu6502_verify_oracle(9i32, 32i32) == CPU6502_E_ARG
+
+    assert vein_cpu6502_reset(h, 2i32) == CPU6502_OK
+    assert vein_cpu6502_destroy(h) == CPU6502_OK
+    assert vein_cpu6502_destroy(h) == CPU6502_E_HANDLE
+}
+
+test "fuzz random 6502 programs for bit-for-bit gate vs oracle parity" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let opcodes: [u8; 28] = [
+        OP_LDA_IMM, OP_LDX_IMM, OP_LDY_IMM, OP_ADC_IMM, OP_ADC_ZP, OP_SBC_IMM,
+        OP_AND_IMM, OP_ORA_IMM, OP_EOR_IMM, OP_ASL_A, OP_LSR_A, OP_INC_ZP,
+        OP_DEC_ZP, OP_INX, OP_INY, OP_TAX, OP_TXA, OP_TAY, OP_TYA, OP_CMP_IMM,
+        OP_BNE, OP_BEQ, OP_JMP_ABS, OP_STA_ZP, OP_LDA_ZP, OP_CLC, OP_SEC, OP_NOP,
+    ]
+    let rom: [u8; 64] = [OP_NOP; 64]
+    let pos: u64 = 0
+    while pos < 61u64 {
+        let idx = t.pick(28)
+        let op = opcodes[idx]
+        rom[pos] = op
+        let len = opcode_len(op).to_u64()
+        if len >= 2u64 {
+            let arg = t.uint_span(0, 255).to_u8()
+            rom[pos + 1] = arg
+        }
+        if len == 3u64 {
+            rom[pos + 2] = 0u8
+        }
+        pos += len
+    }
+
+    let lab = Cpu6502FaultLab.from_rom(rom)?
+    let oracle = Oracle6502.new(rom)
+    let all_ok = assert_lane0_matches_oracle(lab, oracle)
+    for _ in 0u64..32u64 {
+        lab.step_cycle()?
+        oracle.step()
+        if !assert_lane0_matches_oracle(lab, oracle) {
+            all_ok = false
+        }
+    }
+    assert all_ok
+}

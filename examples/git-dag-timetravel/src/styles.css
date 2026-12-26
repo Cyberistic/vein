@@ -1,0 +1,394 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.manim-stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  font-family: 'STIX Two Text', 'CMU Serif', 'Latin Modern Roman', Georgia, serif;
+}
+
+.palette-blackboard {
+  --chrome-bg: rgba(11, 15, 24, 0.82);
+  --chrome-border: rgba(88, 196, 221, 0.22);
+  --chrome-ink: #eceff4;
+  --chrome-muted: #8e99ad;
+  --chrome-active-bg: rgba(88, 196, 221, 0.18);
+  --chrome-active-ink: #58c4dd;
+  --accent-gold: #f0ac5f;
+  --accent-coral: #fc6255;
+  --accent-green: #52c788;
+  background: #080b11;
+  color: #eceff4;
+}
+
+.palette-paper {
+  --chrome-bg: rgba(255, 253, 249, 0.88);
+  --chrome-border: rgba(24, 28, 36, 0.14);
+  --chrome-ink: #181c24;
+  --chrome-muted: #5d6575;
+  --chrome-active-bg: rgba(27, 123, 153, 0.13);
+  --chrome-active-ink: #1b7b99;
+  --accent-gold: #b86e18;
+  --accent-coral: #c83b32;
+  --accent-green: #2e7d32;
+  background: #faf8f3;
+  color: #181c24;
+}
+
+.manim-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.manim-svg:active {
+  cursor: grabbing;
+}
+
+@keyframes slowOrbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.head-halo-spin {
+  animation: slowOrbit 22s linear infinite;
+}
+
+/* Whisper-quiet top-left editorial serif title */
+.floating-title {
+  position: fixed;
+  top: 22px;
+  left: 28px;
+  pointer-events: none;
+  user-select: none;
+  max-width: 420px;
+}
+
+.floating-title h1 {
+  font-size: 23px;
+  font-weight: 500;
+  font-style: italic;
+  letter-spacing: 0.01em;
+  color: var(--chrome-ink);
+  line-height: 1.2;
+}
+
+.floating-title p {
+  margin-top: 4px;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--chrome-muted);
+  line-height: 1.35;
+}
+
+/* Whisper-quiet top-center live operation formula (below top controls — zero collision) */
+.floating-equation {
+  position: fixed;
+  top: 78px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 18px;
+  border-radius: 999px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  backdrop-filter: blur(12px);
+  pointer-events: none;
+  user-select: none;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.14);
+}
+
+.eq-text {
+  font-size: 14.5px;
+  font-style: italic;
+  color: var(--chrome-ink);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+/* Whisper-quiet top-right controls + Blood WASM badge */
+.floating-top-right {
+  position: fixed;
+  top: 22px;
+  right: 26px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.theme-pill,
+.wasm-status {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+}
+
+.theme-pill {
+  padding: 3px;
+  gap: 2px;
+}
+
+.theme-pill button {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.theme-pill button:hover {
+  color: var(--chrome-ink);
+}
+
+.theme-pill button.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.wasm-status {
+  padding: 6px 12px;
+  gap: 7px;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--chrome-muted);
+}
+
+.status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green);
+}
+
+.wasm-status.error .status-dot {
+  background: var(--accent-coral);
+  box-shadow: 0 0 8px var(--accent-coral);
+}
+
+.wasm-status.loading .status-dot {
+  background: var(--accent-gold);
+}
+
+/* Hovered/selected commit ancestor caption */
+.ancestor-caption {
+  position: fixed;
+  left: 50%;
+  bottom: 132px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 15px;
+  border-radius: 999px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  backdrop-filter: blur(12px);
+  font-size: 13.5px;
+  color: var(--chrome-ink);
+  pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+}
+
+.cap-symbol {
+  font-style: italic;
+  font-weight: 600;
+  color: var(--accent-gold);
+}
+
+.cap-hash {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--chrome-active-ink);
+}
+
+.cap-anc {
+  color: var(--accent-green);
+  font-style: italic;
+}
+
+.cap-sep {
+  color: var(--chrome-muted);
+  opacity: 0.6;
+}
+
+/* Time-travel history scrubber floating above main dock */
+.timeline-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 78px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 12px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.18);
+}
+
+.step-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-ink);
+  font-size: 18px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s ease;
+}
+
+.step-btn:hover:not(:disabled) {
+  background: var(--chrome-active-bg);
+}
+
+.step-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.step-counter {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  color: var(--chrome-active-ink);
+  white-space: nowrap;
+}
+
+.step-slider {
+  width: 136px;
+  accent-color: var(--chrome-active-ink);
+  cursor: pointer;
+}
+
+.step-label {
+  font-size: 13.5px;
+  font-style: italic;
+  color: var(--chrome-muted);
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Single translucent bottom-center floating glass dock */
+.floating-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.22);
+}
+
+.dock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.dock-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--chrome-border);
+  margin: 0 2px;
+}
+
+.dock-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 6px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+}
+
+.dock-btn:hover:not(:disabled) {
+  color: var(--chrome-ink);
+  background: rgba(128, 128, 128, 0.1);
+}
+
+.dock-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.dock-btn.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.dock-btn.mono-branch {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  padding: 5px 10px;
+}
+
+.dock-btn.accent-gold {
+  color: var(--accent-gold);
+}
+
+.dock-btn.accent-gold:hover:not(:disabled) {
+  background: rgba(240, 172, 95, 0.15);
+}
+
+.dock-btn.accent-green {
+  color: var(--accent-green);
+}
+
+.dock-btn.accent-green:hover:not(:disabled) {
+  background: rgba(131, 193, 103, 0.15);
+}
+
+.dock-btn.accent-coral {
+  color: var(--accent-coral);
+}
+
+.dock-btn.accent-coral:hover:not(:disabled) {
+  background: rgba(252, 98, 85, 0.15);
+}

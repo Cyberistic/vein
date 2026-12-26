@@ -1,0 +1,352 @@
+namespace vein.render3d
+
+// Freestanding C / WebAssembly ABI exports (`vein-3d.wasm`) for pure-Blood 3D camera,
+// ray picking, OpenPBR material presets, procedural meshes, and safe scratch handles.
+// Zero unsafe, zero host imports. Raw WASM linear-memory scratch pointers are provided
+// automatically by Blood's built-in `blood_alloc(bytes, align)` / `blood_free(ptr, bytes)`.
+
+pub const VEIN3D_ABI_VERSION: u32 = 0x0001_0000u32
+pub const VEIN3D_OK: i32 = 0i32
+pub const VEIN3D_E_HANDLE: i32 = -1i32
+pub const VEIN3D_E_ARG: i32 = -2i32
+pub const VEIN3D_E_CAPACITY: i32 = -3i32
+
+pub fn main() -> u8 {
+    0u8
+}
+
+priv struct ScratchBuf {
+    priv bytes: Vec<u8>
+}
+
+priv fn write_counts(counts: MeshCounts, mut out_counts: [u32]) -> i32 {
+    if out_counts.len() < 2u64 {
+        return VEIN3D_E_CAPACITY
+    }
+    out_counts[0u64] = counts.vertex_count
+    out_counts[1u64] = counts.index_count
+    VEIN3D_OK
+}
+
+/// Return packed ABI version (`0x0001_0000`).
+@export("vein3d_abi_version")
+pub fn vein3d_abi_version() -> u32 {
+    VEIN3D_ABI_VERSION
+}
+
+/// Allocate a safe generational scratch buffer handle (`0` on failure).
+@export("vein3d_alloc")
+pub fn vein3d_alloc(byte_len: u32) -> u64 {
+    let n = byte_len.to_u64()
+    if n == 0u64 || n > 67_108_864u64 {
+        return 0u64
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        buf.push(0u8)
+    }
+    match std.hot.try_box_new(ScratchBuf { bytes: move buf }) {
+        .Ok(h) => h
+        .Err(_s) => 0u64
+    }
+}
+
+/// Free a generational scratch buffer handle allocated by `vein3d_alloc`.
+@export("vein3d_free")
+pub fn vein3d_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<ScratchBuf>(handle) { VEIN3D_OK } else { VEIN3D_E_HANDLE }
+}
+
+/// Compute floating-origin OrbitCamera3D matrices into `out_mats`:
+/// `[0..16]` = world view, `[16..32]` = proj, `[32..48]` = view_proj;
+/// optional `[48..51]` = world eye `(x, y, z)` when `out_mats.len() >= 51`;
+/// optional `[51..67]` = reversed-Z projection when `out_mats.len() >= 67`.
+@export("vein3d_camera_matrices")
+pub fn vein3d_camera_matrices(
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    mut out_mats: [f32],
+) -> i32 {
+    if out_mats.len() < 48u64 {
+        return VEIN3D_E_CAPACITY
+    }
+    let cam = OrbitCamera3D.new(target_x, target_y, target_z, yaw, pitch, distance, fov_y_rad, aspect, near, far)
+    let view = cam.view_world()
+    let proj = cam.proj()
+    let vp = proj.mul(view)
+    let _ok0 = view.write_into(mut out_mats, 0u64)
+    let _ok1 = proj.write_into(mut out_mats, 16u64)
+    let _ok2 = vp.write_into(mut out_mats, 32u64)
+    if out_mats.len() >= 51u64 {
+        let eye = cam.eye_world_f64()
+        out_mats[48u64] = eye.x.to_f32()
+        out_mats[49u64] = eye.y.to_f32()
+        out_mats[50u64] = eye.z.to_f32()
+    }
+    if out_mats.len() >= 67u64 {
+        let _ok3 = cam.proj_rev_z().write_into(mut out_mats, 51u64)
+    }
+    VEIN3D_OK
+}
+
+/// Compose a column-major TRS model matrix `T(tx,ty,tz) * R(rx,ry,rz) * S(sx,sy,sz)` into `out_mat[0..16]`.
+@export("vein3d_compose_trs")
+pub fn vein3d_compose_trs(
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    mut out_mat: [f32],
+) -> i32 {
+    if out_mat.len() < 16u64 {
+        return VEIN3D_E_CAPACITY
+    }
+    let m = Mat4.identity()
+        .mul(Mat4.translate(tx, ty, tz))
+        .mul(Mat4.rotate_xyz(rx, ry, rz))
+        .mul(Mat4.scale(sx, sy, sz))
+    let _ok = m.write_into(mut out_mat, 0u64)
+    VEIN3D_OK
+}
+
+/// Intersect an orbital camera screen ray at `(ndc_x, ndc_y)` with horizontal plane `y = plane_y`.
+/// Returns `1` on hit (writing `[x, y, z]` into `out_xyz[0..3]`), `0` on miss, negative on error.
+@export("vein3d_ray_plane_y")
+pub fn vein3d_ray_plane_y(
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    ndc_x: f32,
+    ndc_y: f32,
+    plane_y: f32,
+    mut out_xyz: [f32],
+) -> i32 {
+    if out_xyz.len() < 3u64 {
+        return VEIN3D_E_CAPACITY
+    }
+    let cam = OrbitCamera3D.new(target_x, target_y, target_z, yaw, pitch, distance, fov_y_rad, aspect, near, far)
+    let .Some(ray) = cam.screen_ray_world(ndc_x, ndc_y) else { return 0i32 }
+    let .Some(hit) = ray_plane_y(ray, plane_y) else { return 0i32 }
+    out_xyz[0u64] = hit.x
+    out_xyz[1u64] = hit.y
+    out_xyz[2u64] = hit.z
+    1i32
+}
+
+/// Intersect an orbital camera screen ray at `(ndc_x, ndc_y)` with vertical plane `z = plane_z`.
+@export("vein3d_ray_plane_z")
+pub fn vein3d_ray_plane_z(
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    ndc_x: f32,
+    ndc_y: f32,
+    plane_z: f32,
+    mut out_xyz: [f32],
+) -> i32 {
+    if out_xyz.len() < 3u64 {
+        return VEIN3D_E_CAPACITY
+    }
+    let cam = OrbitCamera3D.new(target_x, target_y, target_z, yaw, pitch, distance, fov_y_rad, aspect, near, far)
+    let .Some(ray) = cam.screen_ray_world(ndc_x, ndc_y) else { return 0i32 }
+    let .Some(hit) = ray_plane_z(ray, plane_z) else { return 0i32 }
+    out_xyz[0u64] = hit.x
+    out_xyz[1u64] = hit.y
+    out_xyz[2u64] = hit.z
+    1i32
+}
+
+/// Test a 3D ray against an axis-aligned box `[min_x..max_z]`; returns `1` on hit (writing `t` to `out_t[0]`), `0` on miss.
+@export("vein3d_ray_aabb")
+pub fn vein3d_ray_aabb(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    mut out_t: [f32],
+) -> i32 {
+    if out_t.len() < 1u64 {
+        return VEIN3D_E_CAPACITY
+    }
+    let raw_d = Vec3.new(dx, dy, dz)
+    let len_sq = raw_d.len_sq()
+    if !(len_sq > 1.0e-12f32) || !std.f32.is_finite(len_sq) {
+        return 0i32
+    }
+    let ray = Ray3 { origin: Vec3.new(ox, oy, oz), dir: raw_d.normalize() }
+    let .Some(t) = ray_aabb(ray, Vec3.new(min_x, min_y, min_z), Vec3.new(max_x, max_y, max_z)) else {
+        return 0i32
+    }
+    out_t[0u64] = t
+    1i32
+}
+
+/// Build a centered box `(w, h, d)` into caller-owned vertex/index slices.
+@export("vein3d_mesh_box")
+pub fn vein3d_mesh_box(
+    w: f32,
+    h: f32,
+    d: f32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> i32 {
+    if !(w > 0.0f32) || !(h > 0.0f32) || !(d > 0.0f32) || !std.f32.is_finite(w) || !std.f32.is_finite(h) || !std.f32.is_finite(d) {
+        return VEIN3D_E_ARG
+    }
+    let .Some(c) = write_box_into(w, h, d, mut out_verts, mut out_indices) else {
+        return VEIN3D_E_CAPACITY
+    }
+    write_counts(c, mut out_counts)
+}
+
+/// Build a chamfered beveled 3D slab `(w, h, d, bevel)` into caller-owned vertex/index slices.
+@export("vein3d_mesh_beveled_slab")
+pub fn vein3d_mesh_beveled_slab(
+    w: f32,
+    h: f32,
+    d: f32,
+    bevel: f32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> i32 {
+    if !(w > 0.0f32) || !(h > 0.0f32) || !(d > 0.0f32) || !(bevel >= 0.0f32) || !std.f32.is_finite(w) || !std.f32.is_finite(h) || !std.f32.is_finite(d) || !std.f32.is_finite(bevel) {
+        return VEIN3D_E_ARG
+    }
+    let .Some(c) = write_beveled_slab_into(w, h, d, bevel, mut out_verts, mut out_indices) else {
+        return VEIN3D_E_CAPACITY
+    }
+    write_counts(c, mut out_counts)
+}
+
+/// Build a UV sphere into caller-owned vertex/index slices.
+@export("vein3d_mesh_sphere")
+pub fn vein3d_mesh_sphere(
+    radius: f32,
+    rings: u32,
+    segments: u32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> i32 {
+    if !(radius > 0.0f32) || !std.f32.is_finite(radius) || rings < 3u32 || segments < 3u32 {
+        return VEIN3D_E_ARG
+    }
+    let .Some(c) = write_sphere_into(radius, rings, segments, mut out_verts, mut out_indices) else {
+        return VEIN3D_E_CAPACITY
+    }
+    write_counts(c, mut out_counts)
+}
+
+/// Build a Y-axis cylinder (`capped != 0` adds flat end caps) into caller-owned slices.
+@export("vein3d_mesh_cylinder")
+pub fn vein3d_mesh_cylinder(
+    radius_top: f32,
+    radius_bottom: f32,
+    height: f32,
+    segments: u32,
+    capped: u32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> i32 {
+    if !(radius_top >= 0.0f32) || !(radius_bottom >= 0.0f32) || !((radius_top + radius_bottom) > 0.0f32) || !(height > 0.0f32) || !std.f32.is_finite(radius_top) || !std.f32.is_finite(radius_bottom) || !std.f32.is_finite(height) || segments < 3u32 {
+        return VEIN3D_E_ARG
+    }
+    let .Some(c) = write_cylinder_into(radius_top, radius_bottom, height, segments, capped != 0u32, mut out_verts, mut out_indices) else {
+        return VEIN3D_E_CAPACITY
+    }
+    write_counts(c, mut out_counts)
+}
+
+/// Build a centered XZ-plane torus `(major_r, minor_r)` into caller-owned vertex/index slices.
+@export("vein3d_mesh_torus")
+pub fn vein3d_mesh_torus(
+    major_r: f32,
+    minor_r: f32,
+    radial_segs: u32,
+    tubular_segs: u32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> i32 {
+    if !(major_r > 0.0f32) || !(minor_r > 0.0f32) || !std.f32.is_finite(major_r) || !std.f32.is_finite(minor_r) || radial_segs < 3u32 || tubular_segs < 3u32 {
+        return VEIN3D_E_ARG
+    }
+    let .Some(c) = write_torus_into(major_r, minor_r, radial_segs, tubular_segs, mut out_verts, mut out_indices) else {
+        return VEIN3D_E_CAPACITY
+    }
+    write_counts(c, mut out_counts)
+}
+
+/// Build a variable-radius parallel-transport 3D tube along `points_xyzr` into caller-owned slices.
+@export("vein3d_mesh_tube")
+pub fn vein3d_mesh_tube(
+    points_xyzr: [f32],
+    radial_segments: u32,
+    capped: u32,
+    mut out_verts: [f32],
+    mut out_indices: [u32],
+    mut out_counts: [u32],
+) -> i32 {
+    if (points_xyzr.len() % 4u64) != 0u64 || points_xyzr.len() < 8u64 || radial_segments < 3u32 {
+        return VEIN3D_E_ARG
+    }
+    let .Some(c) = write_tube_into(points_xyzr, radial_segments, capped != 0u32, mut out_verts, mut out_indices) else {
+        return VEIN3D_E_CAPACITY
+    }
+    write_counts(c, mut out_counts)
+}
+
+/// Write calibrated OpenPBR 1.0 preset `preset_id` (`0..=8`) as 16 floats into `out_floats`.
+/// When `out_floats.len() >= 19`, also writes `col_bone()` RGB into `[16..19]`.
+@export("vein3d_material_preset")
+pub fn vein3d_material_preset(preset_id: u32, mut out_floats: [f32]) -> i32 {
+    let .Some(mat) = Material3D.preset(preset_id) else { return VEIN3D_E_ARG }
+    if !mat.write_into(mut out_floats) {
+        return VEIN3D_E_CAPACITY
+    }
+    if out_floats.len() >= 19u64 {
+        let bone = col_bone()
+        out_floats[16u64] = bone.x
+        out_floats[17u64] = bone.y
+        out_floats[18u64] = bone.z
+    }
+    MATERIAL_FLOATS.to_i32()
+}

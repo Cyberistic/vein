@@ -1,0 +1,204 @@
+namespace vein.mcp
+
+// Pure fail-closed JSON-RPC 2.0 MCP 2026-07-28 dispatcher (`initialize`, `tools/list`, `tools/call`).
+// Zero traps on malformed, truncated, or hostile JSON inputs.
+
+/// JSON-RPC 2.0 request ID representation (`null`, integer, or string).
+@derive(Eq, Show)
+pub enum RpcId {
+    Null
+    Int(i64)
+    Str(str)
+}
+
+priv fn write_rpc_id(mut w: std.json.Writer, id: RpcId) {
+    match id {
+        .Null => w.field_null("id"),
+        .Int(n) => w.field_i64("id", n),
+        .Str(s) => w.field_str("id", s),
+    }
+}
+
+priv fn rpc_error_json(id: RpcId, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_rpc_id(mut w, id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_rpc_id(root: std.json.Cursor) -> Option<RpcId> fails { std.json.Bad } {
+    let .Some(id_cur) = root.get_field("id")? else {
+        return .Some(.Null)
+    }
+    match id_cur.kind()? {
+        .Null => .Some(.Null),
+        .Number => {
+            let n: Option<i64> = try { .Some(id_cur.as_i64()?) } catch { std.json.Bad { .. } => .None }
+            match n {
+                .Some(v) => .Some(.Int(v)),
+                .None => .None,
+            }
+        },
+        .Str => .Some(.Str(id_cur.as_str()?)),
+        .Bool | .Array | .Object => .None,
+    }
+}
+
+priv fn handle_initialize(id: RpcId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_rpc_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("protocolVersion", "2026-07-28")
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "vein-mcp")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.field_bool("listChanged", false)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_tools_list(id: RpcId) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_rpc_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.key("tools")
+    write_tools_list_json(mut w)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn wrap_tool_outcome(id: RpcId, outcome: ToolOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_rpc_id(mut w, id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("resultType", "tool_result")
+    w.field_bool("isError", outcome.is_error)
+    let _ok = try {
+        w.field_raw("structuredContent", outcome.payload_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            w.field_str("structuredContent", outcome.payload_json)
+            false
+        }
+    }
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", outcome.payload_json)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn dispatch_parsed(mut ws: McpWorkspace, root: std.json.Cursor) -> str fails { std.json.Bad } {
+    if root.kind()? != .Object {
+        return rpc_error_json(.Null, -32600i64, "Invalid Request: top-level JSON must be an object")
+    }
+
+    let .Some(id) = parse_rpc_id(root)? else {
+        return rpc_error_json(.Null, -32600i64, "Invalid Request: id must be string, integer, or null")
+    }
+
+    let .Some(ver) = root.opt_str("jsonrpc")? else {
+        return rpc_error_json(id, -32600i64, "Invalid Request: missing jsonrpc version")
+    }
+    if ver != "2.0" {
+        return rpc_error_json(id, -32600i64, "Invalid Request: jsonrpc must be '2.0'")
+    }
+
+    let .Some(method) = root.opt_str("method")? else {
+        return rpc_error_json(id, -32600i64, "Invalid Request: missing method string")
+    }
+
+    if method == "initialize" {
+        return handle_initialize(id)
+    }
+    if method == "tools/list" {
+        return handle_tools_list(id)
+    }
+    if method == "tools/call" {
+        return try {
+            let .Some(params) = root.get_field("params")? else {
+                return rpc_error_json(id, -32602i64, "Invalid params: tools/call requires params object")
+            }
+            if params.kind()? != .Object {
+                return rpc_error_json(id, -32602i64, "Invalid params: params must be an object")
+            }
+            let .Some(tool_name) = params.opt_str("name")? else {
+                return rpc_error_json(id, -32602i64, "Invalid params: missing tool name")
+            }
+            let .Some(tool) = ToolName.from_str(tool_name) else {
+                return rpc_error_json(id, -32602i64, "Invalid params: unknown tool '${tool_name}'")
+            }
+
+            let outcome = match params.get_field("arguments")? {
+                .Some(arg_cur) => dispatch_tool(mut ws, tool, arg_cur)?,
+                .None => {
+                    let empty_bytes = std.bytes.of_str("{}")
+                    let empty_cur = std.json.Cursor.new(empty_bytes.view_of())
+                    dispatch_tool(mut ws, tool, empty_cur)?
+                },
+            }
+            wrap_tool_outcome(id, outcome)
+        } catch {
+            std.json.Bad { .. } => rpc_error_json(id, -32602i64, "Invalid params: JSON type mismatch"),
+        }
+    }
+
+    rpc_error_json(id, -32601i64, "Method not found: '${method}'")
+}
+
+/// Handle one raw JSON-RPC 2.0 MCP request against `ws` and return a valid JSON-RPC 2.0 response string.
+/// Strictly fail-closed: NEVER traps on malformed JSON, wrong types, or hostile inputs.
+pub fn handle_jsonrpc(mut ws: McpWorkspace, raw_json: str) -> str {
+    let bytes = std.bytes.of_str(raw_json)
+    // Full RFC 8259 upfront syntax validation so trailing garbage or broken payloads fail with -32700.
+    let syntax_ok = try {
+        let check_cur = std.json.Cursor.new(bytes.view_of())
+        let _k = check_cur.kind()?
+        check_cur.skip_value()?
+        check_cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !syntax_ok {
+        return rpc_error_json(.Null, -32700i64, "Parse error: malformed JSON")
+    }
+
+    let root = std.json.Cursor.new(bytes.view_of())
+    try {
+        dispatch_parsed(mut ws, root)?
+    } catch {
+        std.json.Bad { .. } => rpc_error_json(.Null, -32602i64, "Invalid params: JSON type mismatch"),
+    }
+}

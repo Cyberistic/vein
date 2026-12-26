@@ -1,0 +1,197 @@
+namespace vein.cnn
+
+// Failure-first and property fuzz tests for vein_cnn:
+// 1. Layer primitive rejection cases (shape mismatch, NaN/Inf, empty softmax).
+// 2. DigitCnn accuracy on ALL 10 canonical digits 0..9 + noisy 1-pixel perturbations.
+// 3. Per-layer graph & synapse inspection (layer_count, activation_at, top_synapses).
+// 4. @budget(max_heap_allocs: 0) steady-state forward_into proof.
+// 5. std.Tape property fuzz test verifying softmax invariants, argmax consistency, and zero traps.
+
+test "layer primitives reject invalid shapes and non-finite inputs cleanly" {
+    let bad_in: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let w9: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let b1: [f32; 1] = [0.0f32]
+    let out1: [f32; 1] = [0.0f32]
+
+    // 2x2 input too small for 3x3 valid conv.
+    let small_shape = Conv2dShape { in_c: 1, out_c: 1, in_h: 2, in_w: 2 }
+    assert (try conv2d_3x3_relu(bad_in, w9, b1, small_shape, mut out1)).err() == .Some(.InvalidShape)
+
+    // Odd pool dimensions rejected.
+    let odd_pool = Pool2dShape { channels: 1, in_h: 3, in_w: 3 }
+    assert (try maxpool_2x2(w9, odd_pool, mut out1)).err() == .Some(.InvalidShape)
+
+    // Dense shape mismatch rejected.
+    let ds = DenseShape { in_dim: 4, out_dim: 1 }
+    assert (try dense_linear(bad_in, w9, b1, ds, mut out1)).err() == .Some(.InvalidShape)
+
+    // Empty and non-finite softmax rejected.
+    let empty: Vec<f32> = []
+    let empty_out: Vec<f32> = []
+    assert (try softmax(empty, mut empty_out)).err() == .Some(.InvalidShape)
+
+    let nan_logits: [f32; 3] = [1.0f32, std.f32.NAN, 0.5f32]
+    let probs3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert (try softmax(nan_logits, mut probs3)).err() == .Some(.NonFiniteInput { index: 1 })
+
+    let inf_logits: [f32; 3] = [1.0f32, 0.0f32, std.f32.INFINITY]
+    assert (try softmax(inf_logits, mut probs3)).err() == .Some(.NonFiniteInput { index: 2 })
+}
+
+test "conv2d_3x3_relu, maxpool_2x2, and softmax match exact hand-computed results" {
+    // 1x4x4 input with center-pixel identity kernel (bias -1.0) -> 1x2x2 output -> 1x1x1 pool.
+    let inp: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 3.0f32, 0.5f32, 0.0f32,
+        0.0f32, 5.0f32, 2.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let k: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let bias: [f32; 1] = [-1.0f32]
+    let conv_out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    conv2d_3x3_relu(inp, k, bias, Conv2dShape { in_c: 1, out_c: 1, in_h: 4, in_w: 4 }, mut conv_out)?
+    // ReLU([3-1, 0.5-1, 5-1, 2-1]) = [2.0, 0.0, 4.0, 1.0]
+    assert conv_out[0] == 2.0f32
+    assert conv_out[1] == 0.0f32
+    assert conv_out[2] == 4.0f32
+    assert conv_out[3] == 1.0f32
+
+    let pool_out: [f32; 1] = [0.0f32]
+    maxpool_2x2(conv_out, Pool2dShape { channels: 1, in_h: 2, in_w: 2 }, mut pool_out)?
+    assert pool_out[0] == 4.0f32
+
+    // Large logits must stay finite via max-subtraction.
+    let big: [f32; 3] = [1000.0f32, 1002.0f32, 1000.0f32]
+    let p: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let best = softmax(big, mut p)?
+    assert best == 1u8
+    let sum = p[0] + p[1] + p[2]
+    assert std.f32.abs(sum - 1.0f32) < 1e-4f32
+    assert p[1] > p[0] && p[1] > p[2]
+}
+
+test "DigitCnn rejects wrong input lengths, NaN/Inf inputs, and invalid digit/layer queries" {
+    let model = DigitCnn.new()
+    let scratch = CnnScratch.new()
+
+    let short_in: [f32; 10] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert (try model.forward_into(short_in, mut scratch)).err() == .Some(.InvalidInputLen { expected: 64, actual: 10 })
+
+    let bad_nan = canonical_digit(0u8)?
+    bad_nan[17] = std.f32.NAN
+    assert (try model.forward_into(bad_nan, mut scratch)).err() == .Some(.NonFiniteInput { index: 17 })
+
+    let bad_inf = canonical_digit(1u8)?
+    bad_inf[63] = std.f32.NEG_INFINITY
+    assert (try model.forward_into(bad_inf, mut scratch)).err() == .Some(.NonFiniteInput { index: 63 })
+
+    assert (try canonical_digit(10u8)).err() == .Some(.InvalidDigit(10u8))
+    assert (try model.layer_info(9u8)).err() == .Some(.InvalidLayer(9u8))
+    assert (try model.activation_at(scratch, 9u8, 0)).err() == .Some(.InvalidLayer(9u8))
+    assert (try model.activation_at(scratch, 4u8, 99)).err() == .Some(.InvalidShape)
+}
+
+test "DigitCnn accurately classifies all 10 canonical digits 0..9 and 1-pixel perturbations" {
+    let model = DigitCnn.new()
+    let scratch = CnnScratch.new()
+
+    for d in 0..10u8 {
+        let img = canonical_digit(d)?
+        let pred = model.forward_into(img, mut scratch)?
+        assert pred == d
+        // Confident probability on the true class.
+        let p_true = model.activation_at(scratch, 4u8, d.to_u32())?
+        assert p_true > 0.7f32
+
+        // Perturb 8 spread-out pixels (flipping 0<->1) and verify robust classification!
+        for p in 0..8u64 {
+            let idx = p * 8 + (d.to_u64() % 8)
+            let noisy = img.clone()
+            noisy[idx] = if noisy[idx] > 0.5f32 { 0.0f32 } else { 1.0f32 }
+            let noisy_pred = model.forward_into(noisy, mut scratch)?
+            assert noisy_pred == d
+        }
+    }
+}
+
+test "DigitCnn exposes per-layer metadata, activations, neuron positions, and ranked top_synapses" {
+    let model = DigitCnn.new()
+    let scratch = CnnScratch.new()
+    let img = canonical_digit(8u8)?
+    let pred = model.forward_into(img, mut scratch)?
+    assert pred == 8u8
+    assert model.layer_count() == 5u8
+
+    let l0 = model.layer_info(0u8)?
+    let l1 = model.layer_info(1u8)?
+    let l2 = model.layer_info(2u8)?
+    let l3 = model.layer_info(3u8)?
+    let l4 = model.layer_info(4u8)?
+    assert l0.size == 64 && l1.size == 216 && l2.size == 54 && l3.size == 16 && l4.size == 10
+
+    // Neuron position helper returns finite coordinates.
+    let pos = model.neuron_pos(1u8, 100)?
+    assert std.f32.is_finite(pos.x) && std.f32.is_finite(pos.y)
+
+    // Top synapses feeding dense layers are non-empty and sorted descending by |signal|.
+    let syn_h = model.top_synapses(scratch, 3u8, 12)?
+    let syn_o = model.top_synapses(scratch, 4u8, 12)?
+    assert syn_h.len() == 12
+    assert syn_o.len() == 12
+    for i in 1..syn_o.len() {
+        assert std.f32.abs(syn_o[i - 1].signal) >= std.f32.abs(syn_o[i].signal)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_forward(model: DigitCnn, input: [f32], mut scratch: CnnScratch) -> u8 fails { CnnError } {
+    model.forward_into(input, mut scratch)?
+}
+
+test "DigitCnn forward_into performs zero heap allocations in steady state" {
+    let model = DigitCnn.new()
+    let scratch = CnnScratch.new()
+    let img3 = canonical_digit(3u8)?
+    let img7 = canonical_digit(7u8)?
+
+    let p3 = zero_alloc_forward(model, img3, mut scratch)?
+    let p7 = zero_alloc_forward(model, img7, mut scratch)?
+    assert p3 == 3u8
+    assert p7 == 7u8
+}
+
+test "fuzz DigitCnn forward_into maintains softmax invariants and argmax consistency on random inputs" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let model = DigitCnn.with_epochs(4u32)
+    let scratch = CnnScratch.new()
+
+    let img: Vec<f32> = Vec.with_capacity<f32>(64)
+    for _ in 0..64u64 {
+        // Draw values in [-1.0, 2.0] to stress beyond [0, 1] too.
+        let v = (t.uint_span(0, 300).to_f64() / 100.0 - 1.0).to_f32()
+        img.push(v)
+    }
+
+    let pred = model.forward_into(img, mut scratch)?
+    assert pred < 10u8
+
+    let sum: f32 = 0.0f32
+    let best_p: f32 = -1.0f32
+    let best_i: u8 = 0u8
+    for i in 0..10u8 {
+        let p = model.activation_at(scratch, 4u8, i.to_u32())?
+        assert std.f32.is_finite(p)
+        assert p >= 0.0f32 && p <= 1.0f32
+        sum += p
+        if p > best_p {
+            best_p = p
+            best_i = i
+        }
+    }
+    assert std.f32.abs(sum - 1.0f32) <= 1e-4f32
+    assert pred == best_i
+}

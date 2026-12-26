@@ -1,0 +1,67 @@
+namespace vein.verify
+
+// Exhaustive formal model-checking test suite for Vein core invariants.
+
+test "Model 1: HandleTable algebra proved exhaustively across all traces + mutant caught" {
+    // 4^5 = 1,024 depth-5 action traces (1,364 states total) on 2-slot max_gen=3 HandleTable.
+    let res = verify_handle_table_exhaustive(2u32, 3u32, 5u32)
+    assert res.is_proved()
+    if res is .Proved { states_explored, transitions } {
+        assert states_explored == 1364u64
+        assert transitions == 1364u64
+    } else {
+        assert false
+    }
+    // Anti-vacuous mutation check: planted alias bug MUST be caught.
+    assert verify_handle_table_mutant_caught()
+}
+
+test "Model 2: GraphStore CSR epoch linearizability and atomicity proved exhaustively" {
+    // 5 + 25 + 125 + 625 = 780 traces exhaustively checked over 3-node GraphStore.
+    let res = verify_graph_csr_linearizability(4u32)
+    assert res.is_proved()
+    if res is .Proved { states_explored, .. } {
+        assert states_explored == 780u64
+    } else {
+        assert false
+    }
+}
+
+test "Model 3: Kleppmann MoveTree proved across ALL 24 (4!) and ALL 120 (5!) delivery permutations" {
+    let r4 = verify_move_tree_all_permutations(4u32)
+    assert r4.is_proved()
+    if r4 is .Proved { states_explored, .. } {
+        assert states_explored == 24u64
+    } else {
+        assert false
+    }
+
+    let r5 = verify_move_tree_all_permutations(5u32)
+    assert r5.is_proved()
+    if r5 is .Proved { states_explored, .. } {
+        assert states_explored == 120u64
+    } else {
+        assert false
+    }
+}
+
+test "Model 4: CircuitSim 4-state monotonicity and ReactiveGraph glitch-freedom proved exhaustively" {
+    let res = verify_exec_monotonicity_and_glitch_freedom()
+    assert res.is_proved()
+    if res is .Proved { states_explored, transitions } {
+        assert states_explored >= 120u64
+        assert transitions >= 500u64
+    } else {
+        assert false
+    }
+}
+
+test "Model 5: SpatialPageForest QBox16 recall and Manhattan routing endpoints proved exhaustively" {
+    let res = verify_spatial_and_routing_exhaustive()
+    assert res.is_proved()
+    if res is .Proved { states_explored, .. } {
+        assert states_explored == 20u64
+    } else {
+        assert false
+    }
+}

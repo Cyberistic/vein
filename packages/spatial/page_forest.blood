@@ -1,0 +1,437 @@
+// Compact 8-byte quantized AABB (`QBox16`) + 32-bit Hilbert-ordered `SpatialPageForest`
+// with f64 page origins, O(1) dirty-page tracking, localized rebuild, zero false negatives,
+// and zero-allocation `query_rect_f64` for 10M-100M scale spatial indexing.
+
+/// Default number of quantized boxes stored per contiguous spatial page.
+pub const DEFAULT_PAGE_SIZE: u32 = 256u32
+
+/// Exact double-precision 2D bounding box used as authoritative input to `SpatialPageForest`.
+@derive(Copy, Eq, Show)
+pub struct Box64 {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// Construct a normalized `Box64` (ensuring `min <= max`).
+pub fn Box64.new(x0: f64, y0: f64, x1: f64, y1: f64) -> Box64 {
+    Box64 {
+        min_x: std.f64.min(x0, x1),
+        min_y: std.f64.min(y0, y1),
+        max_x: std.f64.max(x0, x1),
+        max_y: std.f64.max(y0, y1),
+    }
+}
+
+/// True if two `Box64` rectangles overlap (inclusive of shared boundaries).
+pub fn Box64.overlaps(a: Box64, b: Box64) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// Compact 8-byte quantized AABB (`u16` per edge relative to an `f64` page origin and span).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct QBox16 {
+    pub min_x: u16
+    pub min_y: u16
+    pub max_x: u16
+    pub max_y: u16
+}
+
+/// True if two quantized `QBox16` rectangles overlap (inclusive of shared boundaries).
+@inline(always)
+pub fn QBox16.overlaps(a: QBox16, b: QBox16) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// Encode 16-bit `(x, y)` grid coordinates to a 32-bit 2D Hilbert curve index.
+@overflow(wrap)
+pub fn hilbert2d_u16(x: u16, y: u16) -> u32 {
+    let d: u32 = 0u32
+    let px: u32 = x.to_u32()
+    let py: u32 = y.to_u32()
+    let s: u32 = 32768u32
+    while s > 0u32 {
+        let rx: u32 = if (px & s) != 0u32 { 1u32 } else { 0u32 }
+        let ry: u32 = if (py & s) != 0u32 { 1u32 } else { 0u32 }
+        d = d + s * s * ((3u32 * rx) ^ ry)
+        if ry == 0u32 {
+            if rx == 1u32 {
+                px = 65535u32 - px
+                py = 65535u32 - py
+            }
+            let tmp = px
+            px = py
+            py = tmp
+        }
+        s = s >> 1u32
+    }
+    d
+}
+
+/// Decode a 32-bit 2D Hilbert curve index back to its 16-bit `(x, y)` coordinates.
+@overflow(wrap)
+pub fn hilbert_decode_u16(d: u32) -> (u16, u16) {
+    let t = d
+    let x: u32 = 0u32
+    let y: u32 = 0u32
+    let s: u32 = 1u32
+    while s < 65536u32 {
+        let rx = 1u32 & (t >> 1u32)
+        let ry = 1u32 & (t ^ rx)
+        if ry == 0u32 {
+            if rx == 1u32 {
+                x = (s - 1u32) - x
+                y = (s - 1u32) - y
+            }
+            let tmp = x
+            x = y
+            y = tmp
+        }
+        x = x + s * rx
+        y = y + s * ry
+        t = t >> 2u32
+        s = s << 1u32
+    }
+    (x.to_u16(), y.to_u16())
+}
+
+priv fn quant_min_u16(val: f64, origin: f64, span: f64) -> u16 {
+    if span <= 0.0 || val <= origin { return 0u16 }
+    let t = ((val - origin) / span) * 65535.0
+    if t >= 65535.0 { return 65535u16 }
+    let q = std.f64.floor(t).to_u16()
+    if q > 0u16 && origin + (q.to_f64() / 65535.0) * span > val { q - 1u16 } else { q }
+}
+
+priv fn quant_max_u16(val: f64, origin: f64, span: f64) -> u16 {
+    if span <= 0.0 || val <= origin { return 0u16 }
+    let t = ((val - origin) / span) * 65535.0
+    if t >= 65535.0 { return 65535u16 }
+    let q = std.f64.ceil(t).to_u16()
+    if q < 65535u16 && origin + (q.to_f64() / 65535.0) * span < val { q + 1u16 } else { q }
+}
+
+priv fn dequant_min_f64(q: u16, origin: f64, span: f64) -> f64 {
+    origin + (q.to_f64() / 65535.0) * span
+}
+
+priv fn dequant_max_f64(q: u16, origin: f64, span: f64) -> f64 {
+    origin + (q.to_f64() / 65535.0) * span
+}
+
+priv fn quantize_box(b: Box64, ox: f64, oy: f64, sx: f64, sy: f64) -> QBox16 {
+    QBox16 {
+        min_x: quant_min_u16(b.min_x, ox, sx),
+        min_y: quant_min_u16(b.min_y, oy, sy),
+        max_x: quant_max_u16(b.max_x, ox, sx),
+        max_y: quant_max_u16(b.max_y, oy, sy),
+    }
+}
+
+priv struct SpatialPage {
+    priv origin_x: f64
+    priv origin_y: f64
+    priv max_x: f64
+    priv max_y: f64
+    priv span_x: f64
+    priv span_y: f64
+    priv qboxes: Vec<QBox16>
+    priv item_ids: Vec<u32>
+    priv dirty: bool
+}
+
+/// Mega-scale spatial page forest packing 8-byte `QBox16` slabs under `f64` page origins.
+pub struct SpatialPageForest {
+    priv pages: Vec<SpatialPage>
+    priv item_page: Vec<u32>
+    priv item_slot: Vec<u32>
+    priv page_size: u32
+    priv dirty_pages: u32
+}
+
+priv fn safe_span(lo: f64, hi: f64) -> f64 {
+    let s = hi - lo
+    if s > 1e-12 { s } else { 1.0 }
+}
+
+/// Create an empty `SpatialPageForest`.
+pub fn SpatialPageForest.new(page_size: u32) -> SpatialPageForest {
+    let ps = if page_size == 0u32 { DEFAULT_PAGE_SIZE } else { page_size }
+    SpatialPageForest {
+        pages: [],
+        item_page: [],
+        item_slot: [],
+        page_size: ps,
+        dirty_pages: 0u32,
+    }
+}
+
+/// Bulk-build a 32-bit Hilbert-ordered `SpatialPageForest` from authoritative `f64` boxes.
+pub fn SpatialPageForest.build(boxes: [Box64], page_size: u32) -> SpatialPageForest {
+    let ps = if page_size == 0u32 { DEFAULT_PAGE_SIZE } else { page_size }
+    let n = boxes.len()
+    if n == 0u64 {
+        return SpatialPageForest.new(ps)
+    }
+
+    // Compute world bounds for global Hilbert key assignment.
+    let w_min_x = boxes[0].min_x
+    let w_min_y = boxes[0].min_y
+    let w_max_x = boxes[0].max_x
+    let w_max_y = boxes[0].max_y
+    for i in 1u64..n {
+        let b = boxes[i]
+        if b.min_x < w_min_x { w_min_x = b.min_x }
+        if b.min_y < w_min_y { w_min_y = b.min_y }
+        if b.max_x > w_max_x { w_max_x = b.max_x }
+        if b.max_y > w_max_y { w_max_y = b.max_y }
+    }
+    let w_sx = safe_span(w_min_x, w_max_x)
+    let w_sy = safe_span(w_min_y, w_max_y)
+
+    // Sort item indices by 32-bit Hilbert code of each box center.
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let b = boxes[i]
+        let cx = b.min_x + (b.max_x - b.min_x) * 0.5
+        let cy = b.min_y + (b.max_y - b.min_y) * 0.5
+        let gx = quant_min_u16(cx, w_min_x, w_sx)
+        let gy = quant_min_u16(cy, w_min_y, w_sy)
+        let h = hilbert2d_u16(gx, gy)
+        keys.push((h.to_u64() << 32u64) | i)
+    }
+    sort_u64_inplace(mut keys)
+
+    let ps64 = ps.to_u64()
+    let num_pages = (n + ps64 - 1u64) / ps64
+    let pages: Vec<SpatialPage> = Vec.with_capacity<SpatialPage>(num_pages)
+    let item_page: Vec<u32> = Vec.with_capacity<u32>(n)
+    let item_slot: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _i in 0u64..n {
+        item_page.push(0u32)
+        item_slot.push(0u32)
+    }
+
+    for p in 0u64..num_pages {
+        let lo = p * ps64
+        let hi = if lo + ps64 < n { lo + ps64 } else { n }
+        let count = hi - lo
+
+        let first_id = (keys[lo] & 0xFFFF_FFFFu64).to_u32()
+        let fb = boxes[first_id.to_u64()]
+        let ox = fb.min_x
+        let oy = fb.min_y
+        let mx = fb.max_x
+        let my = fb.max_y
+        for k in (lo + 1u64)..hi {
+            let id = (keys[k] & 0xFFFF_FFFFu64)
+            let b = boxes[id]
+            if b.min_x < ox { ox = b.min_x }
+            if b.min_y < oy { oy = b.min_y }
+            if b.max_x > mx { mx = b.max_x }
+            if b.max_y > my { my = b.max_y }
+        }
+        let sx = safe_span(ox, mx)
+        let sy = safe_span(oy, my)
+
+        let qboxes: Vec<QBox16> = Vec.with_capacity<QBox16>(count)
+        let item_ids: Vec<u32> = Vec.with_capacity<u32>(count)
+        for k in lo..hi {
+            let id = (keys[k] & 0xFFFF_FFFFu64).to_u32()
+            let slot = (k - lo).to_u32()
+            qboxes.push(quantize_box(boxes[id.to_u64()], ox, oy, sx, sy))
+            item_ids.push(id)
+            item_page[id.to_u64()] = p.to_u32()
+            item_slot[id.to_u64()] = slot
+        }
+
+        pages.push(SpatialPage {
+            origin_x: ox,
+            origin_y: oy,
+            max_x: mx,
+            max_y: my,
+            span_x: sx,
+            span_y: sy,
+            qboxes,
+            item_ids,
+            dirty: false,
+        })
+    }
+
+    SpatialPageForest {
+        pages,
+        item_page,
+        item_slot,
+        page_size: ps,
+        dirty_pages: 0u32,
+    }
+}
+
+/// Number of spatial pages in the forest.
+pub fn SpatialPageForest.page_count(f: SpatialPageForest) -> u32 { f.pages.len().to_u32() }
+/// Number of indexed items in the forest.
+pub fn SpatialPageForest.item_count(f: SpatialPageForest) -> u32 { f.item_page.len().to_u32() }
+/// Number of pages currently marked dirty awaiting localized rebuild.
+pub fn SpatialPageForest.dirty_page_count(f: SpatialPageForest) -> u32 { f.dirty_pages }
+/// Configured maximum items per page.
+pub fn SpatialPageForest.page_size(f: SpatialPageForest) -> u32 { f.page_size }
+/// Logical live storage footprint in bytes (8 B `QBox16` + 4 B id + 8 B reverse map + 49 B/page header).
+pub fn SpatialPageForest.approx_bytes(f: SpatialPageForest) -> u64 {
+    f.item_page.len() * 20u64 + f.pages.len() * 49u64
+}
+
+/// Mark the page containing `item_id` dirty in O(1). Returns `false` if `item_id` is out of bounds.
+pub fn SpatialPageForest.mark_item_dirty(mut f: SpatialPageForest, item_id: u32) -> bool {
+    let i = item_id.to_u64()
+    if i >= f.item_page.len() { return false }
+    let p = f.item_page[i].to_u64()
+    if !f.pages[p].dirty {
+        f.pages[p].dirty = true
+        f.dirty_pages += 1u32
+    }
+    true
+}
+
+/// Update one item's quantized box conservatively (O(1) inside page bounds, localized page requant if expanded).
+pub fn SpatialPageForest.update_item_f64(mut f: SpatialPageForest, item_id: u32, new_box: Box64) -> bool {
+    let i = item_id.to_u64()
+    if i >= f.item_page.len() { return false }
+    let p = f.item_page[i].to_u64()
+    let slot = f.item_slot[i].to_u64()
+
+    let ox = f.pages[p].origin_x
+    let oy = f.pages[p].origin_y
+    let mx = f.pages[p].max_x
+    let my = f.pages[p].max_y
+    let inside = new_box.min_x >= ox && new_box.max_x <= mx && new_box.min_y >= oy && new_box.max_y <= my
+
+    if inside {
+        f.pages[p].qboxes[slot] = quantize_box(new_box, ox, oy, f.pages[p].span_x, f.pages[p].span_y)
+    } else {
+        // Conservatively widen ONLY this page so zero false negatives hold even before dirty rebuild.
+        let new_ox = std.f64.min(ox, new_box.min_x)
+        let new_oy = std.f64.min(oy, new_box.min_y)
+        let new_mx = std.f64.max(mx, new_box.max_x)
+        let new_my = std.f64.max(my, new_box.max_y)
+        let new_sx = safe_span(new_ox, new_mx)
+        let new_sy = safe_span(new_oy, new_my)
+        let old_sx = f.pages[p].span_x
+        let old_sy = f.pages[p].span_y
+        let plen = f.pages[p].qboxes.len()
+        for k in 0u64..plen {
+            if k == slot {
+                f.pages[p].qboxes[k] = quantize_box(new_box, new_ox, new_oy, new_sx, new_sy)
+            } else {
+                let old_q = f.pages[p].qboxes[k]
+                let approx = Box64 {
+                    min_x: dequant_min_f64(old_q.min_x, ox, old_sx),
+                    min_y: dequant_min_f64(old_q.min_y, oy, old_sy),
+                    max_x: dequant_max_f64(old_q.max_x, ox, old_sx),
+                    max_y: dequant_max_f64(old_q.max_y, oy, old_sy),
+                }
+                f.pages[p].qboxes[k] = quantize_box(approx, new_ox, new_oy, new_sx, new_sy)
+            }
+        }
+        f.pages[p].origin_x = new_ox
+        f.pages[p].origin_y = new_oy
+        f.pages[p].max_x = new_mx
+        f.pages[p].max_y = new_my
+        f.pages[p].span_x = new_sx
+        f.pages[p].span_y = new_sy
+    }
+
+    if !f.pages[p].dirty {
+        f.pages[p].dirty = true
+        f.dirty_pages += 1u32
+    }
+    true
+}
+
+/// Re-tighten ONLY dirty pages from authoritative `exact_boxes` in O(dirty_pages * page_size).
+/// Returns the number of pages rebuilt.
+pub fn SpatialPageForest.rebuild_dirty_pages(mut f: SpatialPageForest, exact_boxes: [Box64]) -> u32 {
+    if f.dirty_pages == 0u32 { return 0u32 }
+    let rebuilt: u32 = 0u32
+    let p_count = f.pages.len()
+    for p in 0u64..p_count {
+        if !f.pages[p].dirty { continue }
+        let plen = f.pages[p].item_ids.len()
+        if plen > 0u64 {
+            let first = exact_boxes[f.pages[p].item_ids[0].to_u64()]
+            let ox = first.min_x
+            let oy = first.min_y
+            let mx = first.max_x
+            let my = first.max_y
+            for k in 1u64..plen {
+                let b = exact_boxes[f.pages[p].item_ids[k].to_u64()]
+                if b.min_x < ox { ox = b.min_x }
+                if b.min_y < oy { oy = b.min_y }
+                if b.max_x > mx { mx = b.max_x }
+                if b.max_y > my { my = b.max_y }
+            }
+            let sx = safe_span(ox, mx)
+            let sy = safe_span(oy, my)
+            for k in 0u64..plen {
+                let b = exact_boxes[f.pages[p].item_ids[k].to_u64()]
+                f.pages[p].qboxes[k] = quantize_box(b, ox, oy, sx, sy)
+            }
+            f.pages[p].origin_x = ox
+            f.pages[p].origin_y = oy
+            f.pages[p].max_x = mx
+            f.pages[p].max_y = my
+            f.pages[p].span_x = sx
+            f.pages[p].span_y = sy
+        }
+        f.pages[p].dirty = false
+        rebuilt += 1u32
+    }
+    f.dirty_pages = 0u32
+    rebuilt
+}
+
+/// Conservative zero-allocation `f64` frustum query into caller-owned `out` (ZERO false negatives).
+pub fn SpatialPageForest.query_rect_f64(
+    f: SpatialPageForest,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    if !std.f64.is_finite(min_x)
+        || !std.f64.is_finite(min_y)
+        || !std.f64.is_finite(max_x)
+        || !std.f64.is_finite(max_y)
+        || min_x > max_x
+        || min_y > max_y
+    {
+        return
+    }
+    let p_count = f.pages.len()
+    for p in 0u64..p_count {
+        let ox = f.pages[p].origin_x
+        let oy = f.pages[p].origin_y
+        if f.pages[p].max_x < min_x || ox > max_x || f.pages[p].max_y < min_y || oy > max_y {
+            continue
+        }
+        let sx = f.pages[p].span_x
+        let sy = f.pages[p].span_y
+        let q_query = QBox16 {
+            min_x: quant_min_u16(min_x, ox, sx),
+            min_y: quant_min_u16(min_y, oy, sy),
+            max_x: quant_max_u16(max_x, ox, sx),
+            max_y: quant_max_u16(max_y, oy, sy),
+        }
+        let qbs: [QBox16] = f.pages[p].qboxes.view_of()
+        let ids: [u32] = f.pages[p].item_ids.view_of()
+        let plen = qbs.len()
+        for k in 0u64..plen {
+            if QBox16.overlaps(qbs[k], q_query) {
+                out.push(ids[k])
+            }
+        }
+    }
+}

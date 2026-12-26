@@ -1,0 +1,35 @@
+{
+  "name": "@vein/gl3d",
+  "version": "0.1.0",
+  "description": "Zero-dependency shared WebGL2 3D PBR, Studio Softbox IBL, instancing, VRML 2.0, and selective ACES bloom micro-engine for Vein",
+  "type": "module",
+  "sideEffects": false,
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.8.3",
+      "onFail": "ignore"
+    }
+  }
+}

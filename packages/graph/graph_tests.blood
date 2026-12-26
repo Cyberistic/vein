@@ -1,0 +1,584 @@
+namespace vein.graph
+
+// Failure-first and property fuzz tests for vein_graph.
+
+// --- Zero-allocation budget test wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hot_store_reads(
+    store: GraphStore,
+    node: NodeId,
+    port: PortId,
+    net: NetId,
+    inst: NodeId,
+) -> (Aabb64, u64, u64, u64, u64) fails { GraphError } {
+    let rec = store.node_record(node)?
+    let b = store.node_bounds(node)?
+    let n_ports = store.node_ports(node)?.len()
+    let p_pins = store.port_pins(port)?.len()
+    let net_p = store.net_pins(net)?.len()
+    let eff = store.get_effective_val(inst, 1u32, 0u32)?
+    assert rec.alive
+    (b, n_ports + p_pins, net_p, eff, store.epoch())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_csr_scan(csr: CsrSnapshot) -> u64 {
+    let sum: u64 = 0
+    let n = csr.node_count()
+    for u in 0u32..n {
+        let nbrs = csr.neighbors(u)
+        assert nbrs.len() == csr.degree(u).to_u64()
+        for v in nbrs {
+            sum += v.to_u64() + 1u64
+        }
+    }
+    sum + csr.epoch() + csr.offsets_view().len() + csr.targets_view().len()
+}
+
+// --- Live-incidence oracle for differential CSR parity ---
+
+priv fn dir_can_drive(d: vein.schema.PortDir) -> bool {
+    d is .Out | .InOut | .BiDir
+}
+
+priv fn dir_can_receive(d: vein.schema.PortDir) -> bool {
+    d is .In | .InOut | .BiDir
+}
+
+priv fn oracle_neighbors(store: GraphStore, live_nets: [NetId], node_idx: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for net_id in live_nets {
+        let .Ok(pins) = try store.net_pins(net_id) else { continue }
+        let n = pins.len()
+        for i in 0u64..n {
+            let .Ok(p_src) = try store.pin_record(pins[i]) else { continue }
+            let .Ok(port_src) = try store.port_record(p_src.port) else { continue }
+            if port_src.owner.index != node_idx || !dir_can_drive(port_src.dir) { continue }
+            for j in 0u64..n {
+                if i == j { continue }
+                let .Ok(p_dst) = try store.pin_record(pins[j]) else { continue }
+                let .Ok(port_dst) = try store.port_record(p_dst.port) else { continue }
+                if dir_can_receive(port_dst.dir) {
+                    out.push(port_dst.owner.index)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+// --- 1. Stale Handle Rejection & Cascading Removal ---
+
+test "stale forged handles fail typed GraphError without trapping" {
+    let store = GraphStore.new()
+    let bad_node = node_id(0u32, 0u32)
+    let bad_port = port_id(5u32, 1u32)
+    let bad_net = net_id(3u32, 1u32)
+    let bad_pin = pin_id(2u32, 1u32)
+    let bad_cell = cell_id(1u32, 1u32)
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s0 = vein.schema.PortSpecId.new(0u32)
+
+    assert (try store.node_record(bad_node)) is .Err(.StaleNode(_))
+    assert (try store.node_bounds(bad_node)) is .Err(.StaleNode(_))
+    assert (try store.node_ports(bad_node)) is .Err(.StaleNode(_))
+    assert (try store.set_node_bounds(bad_node, Aabb64.new(0.0, 0.0, 1.0, 1.0))) is .Err(.StaleNode(_))
+    assert (try store.remove_node(bad_node)) is .Err(.StaleNode(_))
+    assert (try store.add_port(bad_node, s0, .Out)) is .Err(.StaleNode(_))
+    assert (try store.port_record(bad_port)) is .Err(.StalePort(_))
+    assert (try store.port_pins(bad_port)) is .Err(.StalePort(_))
+    assert (try store.remove_port(bad_port)) is .Err(.StalePort(_))
+    assert (try store.net_pins(bad_net)) is .Err(.StaleNet(_))
+    assert (try store.remove_net(bad_net)) is .Err(.StaleNet(_))
+    assert (try store.pin_record(bad_pin)) is .Err(.StalePin(_))
+    assert (try store.disconnect_pin(bad_pin)) is .Err(.StalePin(_))
+    assert (try store.connect_pin(bad_port, bad_net)) is .Err(.StalePort(_))
+    assert (try store.instantiate_cell(bad_cell, Vec2d.zero(), .None, k0, 0u32)) is .Err(.StaleCell(_))
+}
+
+test "remove node cascades ports and pins and rejects double remove" {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s_out = vein.schema.PortSpecId.new(0u32)
+    let s_in = vein.schema.PortSpecId.new(1u32)
+
+    let a = store.add_node(Aabb64.new(0.0, 0.0, 10.0, 10.0), .None, k0, 0u32)?
+    let b = store.add_node(Aabb64.new(20.0, 0.0, 30.0, 10.0), .Some(a), k0, 0u32)?
+    let pa = store.add_port(a, s_out, .Out)?
+    let pb = store.add_port(b, s_in, .In)?
+    let net = store.add_net(0u32)?
+    let pin_a = store.connect_pin(pa, net)?
+    let pin_b = store.connect_pin(pb, net)?
+
+    // Duplicate (port, net) attachment must fail cleanly.
+    assert (try store.connect_pin(pa, net)) is .Err(.AlreadyConnected)
+    assert store.net_pins(net)?.len() == 2
+
+    // Self-port connect_ports(p, p) must fail atomically without leaking nets, pins, or epoch.
+    let nets_pre = store.net_count()
+    let pins_pre = store.pin_count()
+    let epoch_pre = store.epoch()
+    assert (try store.connect_ports(pa, pa)) is .Err(.AlreadyConnected)
+    assert store.net_count() == nets_pre
+    assert store.pin_count() == pins_pre
+    assert store.epoch() == epoch_pre
+
+    // Remove node a -> pa and pin_a become stale, b is detached from stale parent, net retains only pin_b.
+    store.remove_node(a)?
+    assert (try store.remove_node(a)) is .Err(.StaleNode(_))
+    assert (try store.port_record(pa)) is .Err(.StalePort(_))
+    assert (try store.pin_record(pin_a)) is .Err(.StalePin(_))
+    assert store.node_record(b)?.parent == .None
+    assert store.net_pins(net)?.len() == 1
+    assert store.net_pins(net)?[0] == pin_b
+    assert store.port_pins(pb)?.len() == 1
+
+    // Reuse slot 0 with a new node; old handle `a` must stay stale.
+    let c = store.add_node(Aabb64.new(5.0, 5.0, 6.0, 6.0), .None, k0, 0u32)?
+    assert c.index == a.index && c.gen > a.gen
+    assert (try store.node_record(a)) is .Err(.StaleNode(_))
+    assert store.node_record(c)?.alive
+
+    // Disconnecting pin_b and removing net cleanly leaves zero pins.
+    store.disconnect_pin(pin_b)?
+    assert store.net_pins(net)?.len() == 0
+    assert store.port_pins(pb)?.len() == 0
+    store.remove_net(net)?
+    assert (try store.net_pins(net)) is .Err(.StaleNet(_))
+}
+
+test "node hierarchy rejects self-parent and ancestor cycles" {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let a = store.add_node(Aabb64.new(0.0, 0.0, 10.0, 10.0), .None, k0, 0u32)?
+    let b = store.add_node(Aabb64.new(1.0, 1.0, 5.0, 5.0), .Some(a), k0, 0u32)?
+    let c = store.add_node(Aabb64.new(2.0, 2.0, 4.0, 4.0), .Some(b), k0, 0u32)?
+
+    assert (try store.set_node_parent(a, .Some(a))) is .Err(.HierarchyCycle)
+    assert (try store.set_node_parent(a, .Some(c))) is .Err(.HierarchyCycle)
+    assert store.node_record(a)?.parent == .None
+}
+
+// --- 2. Schema-Validated Connections ---
+
+test "schema validated connect rejects invalid edges atomically and allows valid coercions" {
+    let circ = vein.schema.digital_circuit_schema()
+    let store = GraphStore.new()
+    let gate_kind = circ.find_node_kind("gate.and") ?? vein.schema.NodeKindId.new(0u32)
+    let bus_kind = circ.find_node_kind("bus.reg8") ?? vein.schema.NodeKindId.new(0u32)
+    assert circ.find_node_kind("gate.and") is .Some(_)
+    assert circ.find_node_kind("bus.reg8") is .Some(_)
+
+    // gate.and ports: [a(In 1b), b(In 1b), y(Out 1b)]; bus.reg8 ports: [clk(In 1b), d(In 8b), q(Out 8b)].
+    let gate_in = match circ.node_kind(gate_kind) { .Some(s) => s.ports[0], .None => vein.schema.PortSpecId.new(0u32) }
+    let gate_out = match circ.node_kind(gate_kind) { .Some(s) => s.ports[2], .None => vein.schema.PortSpecId.new(0u32) }
+    let bus_in = match circ.node_kind(bus_kind) { .Some(s) => s.ports[1], .None => vein.schema.PortSpecId.new(0u32) }
+
+    let g1 = store.add_node(Aabb64.new(0.0, 0.0, 10.0, 10.0), .None, gate_kind, 0u32)?
+    let g2 = store.add_node(Aabb64.new(20.0, 0.0, 30.0, 10.0), .None, gate_kind, 0u32)?
+    let g3 = store.add_node(Aabb64.new(40.0, 0.0, 50.0, 10.0), .None, gate_kind, 0u32)?
+    let reg = store.add_node(Aabb64.new(60.0, 0.0, 80.0, 10.0), .None, bus_kind, 0u32)?
+
+    let g1_out = store.add_port(g1, gate_out, .Out)?
+    let g2_in = store.add_port(g2, gate_in, .In)?
+    let g2_out = store.add_port(g2, gate_out, .Out)?
+    let g3_out = store.add_port(g3, gate_out, .Out)?
+    let reg_d = store.add_port(reg, bus_in, .In)?
+
+    let nets_before = store.net_count()
+    let epoch_before = store.epoch()
+
+    // Direction mismatch (In -> Out) rejected with zero mutation.
+    assert (try store.connect_ports_validated(circ, g2_in, g1_out)) is .Err(.SchemaRejected(.DirectionMismatch { .. }))
+    // Bit-width mismatch (1-bit -> 8-bit) rejected with zero mutation.
+    assert (try store.connect_ports_validated(circ, g1_out, reg_d)) is .Err(.SchemaRejected(.BitWidthMismatch { .. }))
+    assert store.net_count() == nets_before
+    assert store.epoch() == epoch_before
+
+    // Valid 1-bit Out -> In succeeds.
+    let res = store.connect_ports_validated(circ, g1_out, g2_in)?
+    assert res.1 == .Allowed
+    assert store.net_count() == nets_before + 1
+
+    // Second driver into single-fan-in port g2_in (max_links == 1) rejected.
+    assert (try store.connect_ports_validated(circ, g3_out, g2_in)) is .Err(.SchemaRejected(.TargetFanInExceeded { .. }))
+    // Same-direction Out -> Out rejected.
+    assert (try store.connect_ports_validated(circ, g1_out, g2_out)) is .Err(.SchemaRejected(.DirectionMismatch { .. }))
+
+    // Implicit coercion in shader_graph_schema (ScalarF64 -> VecF32(1)) succeeds with .Coerced(_).
+    let shader = vein.schema.shader_graph_schema()
+    let scalar_k = shader.find_node_kind("uniform_float") ?? vein.schema.NodeKindId.new(0u32)
+    let sin_k = shader.find_node_kind("math_sin") ?? vein.schema.NodeKindId.new(0u32)
+    assert shader.find_node_kind("uniform_float") is .Some(_)
+    assert shader.find_node_kind("math_sin") is .Some(_)
+    let scalar_out_spec = match shader.node_kind(scalar_k) { .Some(s) => s.ports[0], .None => vein.schema.PortSpecId.new(0u32) }
+    let sin_in_spec = match shader.node_kind(sin_k) { .Some(s) => s.ports[0], .None => vein.schema.PortSpecId.new(0u32) }
+    let sn = store.add_node(Aabb64.new(0.0, 0.0, 5.0, 5.0), .None, scalar_k, 0u32)?
+    let fn_node = store.add_node(Aabb64.new(10.0, 0.0, 15.0, 5.0), .None, sin_k, 0u32)?
+    let sp = store.add_port(sn, scalar_out_spec, .Out)?
+    let fp = store.add_port(fn_node, sin_in_spec, .In)?
+    let coerced = store.connect_ports_validated(shader, sp, fp)?
+    assert coerced.1 is .Coerced(_)
+}
+
+// --- 3. VLSI CellDef Prototype DAG & Sparse CoW Flyweight Overrides ---
+
+test "cell definition DAG rejects self and indirect cycles" {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let cell_a = store.create_cell("cell_a", Aabb64.new(0.0, 0.0, 10.0, 10.0))?
+    let cell_b = store.create_cell("cell_b", Aabb64.new(0.0, 0.0, 20.0, 20.0))?
+    let cell_c = store.create_cell("cell_c", Aabb64.new(0.0, 0.0, 30.0, 30.0))?
+
+    // Direct self-cycle rejected.
+    assert (try store.add_proto_node(cell_a, ProtoNode {
+        local_id: 1u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 1.0, 1.0),
+        default_val: 0u64, child_cell: .Some(cell_a),
+    })) is .Err(.CellCycle)
+
+    // Valid DAG edges: C -> B -> A.
+    store.add_proto_node(cell_b, ProtoNode {
+        local_id: 1u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 10.0, 10.0),
+        default_val: 0u64, child_cell: .Some(cell_a),
+    })?
+    store.add_proto_node(cell_c, ProtoNode {
+        local_id: 1u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 20.0, 20.0),
+        default_val: 0u64, child_cell: .Some(cell_b),
+    })?
+
+    // Closing 3-hop cycle A -> C rejected cleanly.
+    assert (try store.add_proto_node(cell_a, ProtoNode {
+        local_id: 2u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 5.0, 5.0),
+        default_val: 0u64, child_cell: .Some(cell_c),
+    })) is .Err(.CellCycle)
+}
+
+test "flyweight cell instances share prototype with isolated sparse CoW overrides across 1024 instances" {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s0 = vein.schema.PortSpecId.new(0u32)
+
+    let nand = store.create_cell("nand2", Aabb64.new(0.0, 0.0, 4.0, 2.0))?
+    store.add_proto_node(nand, ProtoNode {
+        local_id: 1u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 1.0, 1.0),
+        default_val: 100u64, child_cell: .None,
+    })?
+    store.add_proto_node(nand, ProtoNode {
+        local_id: 2u32, kind: k0, bounds: Aabb64.new(2.0, 0.0, 4.0, 2.0),
+        default_val: 200u64, child_cell: .None,
+    })?
+    store.add_proto_port(nand, ProtoPort { local_id: 10u32, owner_local_node: 1u32, spec: s0, dir: .Out })?
+    store.add_proto_port(nand, ProtoPort { local_id: 11u32, owner_local_node: 2u32, spec: s0, dir: .In })?
+    store.add_proto_net(nand, ProtoNet { local_id: 20u32, pin_ports: [10u32, 11u32] })?
+    assert store.cell_proto_nodes(nand)?.len() == 2
+    assert store.cell_proto_ports(nand)?.len() == 2
+    assert store.cell_proto_nets(nand)?.len() == 1
+    assert store.cell_bounds(nand)? == Aabb64.new(0.0, 0.0, 4.0, 2.0)
+    assert store.cell_rev(nand)? >= 6u32
+    assert (try store.add_proto_port(nand, ProtoPort { local_id: 12u32, owner_local_node: 99u32, spec: s0, dir: .In })) is .Err(.UnknownProtoNode(99u32))
+    assert (try store.add_proto_net(nand, ProtoNet { local_id: 21u32, pin_ports: [999u32] })) is .Err(.UnknownProtoPort(999u32))
+
+    // Plain node is NOT a cell instance -> override rejected.
+    let plain = store.add_node(Aabb64.new(0.0, 0.0, 1.0, 1.0), .None, k0, 0u32)?
+    assert (try store.set_instance_override(plain, 1u32, 0u32, 7u64)) is .Err(.NotACellInstance)
+
+    // Instantiate 1,024 flyweight NAND gates without duplicating internal topology.
+    let instances: Vec<NodeId> = Vec.with_capacity<NodeId>(1024)
+    for i in 0u64..1024u64 {
+        let origin = Vec2d.new(i.to_f64() * 5.0, 0.0)
+        let inst = store.instantiate_cell(nand, origin, .None, k0, 0u32)?
+        instances.push(inst)
+    }
+    assert store.node_count() == 1025
+    assert store.cell_count() == 1
+    assert store.override_count() == 0
+
+    // Unknown local prototype node rejected.
+    assert (try store.set_instance_override(instances[0], 999u32, 0u32, 1u64)) is .Err(.UnknownProtoNode(999u32))
+
+    // Override two specific instances; sibling instances stay completely untouched.
+    store.set_instance_override(instances[42], 2u32, 0u32, 9999u64)?
+    store.set_instance_override(instances[777], 2u32, 0u32, 5555u64)?
+    assert store.override_count() == 2
+
+    for i in 0u64..1024u64 {
+        let inst = instances[i]
+        assert store.get_effective_val(inst, 1u32, 0u32)? == 100u64
+        let v2 = store.get_effective_val(inst, 2u32, 0u32)?
+        if i == 42u64 {
+            assert v2 == 9999u64
+        } else if i == 777u64 {
+            assert v2 == 5555u64
+        } else {
+            assert v2 == 200u64
+        }
+        // Distinct prop_id on overridden instance still falls back to prototype default.
+        assert store.get_effective_val(inst, 2u32, 1u32)? == 200u64
+    }
+
+    // Clear override reverts to default; removing instance reclaims its overrides.
+    assert store.clear_instance_override(instances[42], 2u32, 0u32)?
+    assert store.get_effective_val(instances[42], 2u32, 0u32)? == 200u64
+    assert store.override_count() == 1
+    store.remove_node(instances[777])?
+    assert store.override_count() == 0
+    assert (try store.get_effective_val(instances[777], 2u32, 0u32)) is .Err(.StaleNode(_))
+}
+
+// --- 4. Immutable Epoch-Pinned CSR Bake & Differential Fuzz Parity ---
+
+test "csr bake handles empty graph bus fanout bidir nets and epoch pinning" {
+    let store = GraphStore.new()
+    let empty_csr = bake_csr(store)
+    assert empty_csr.epoch() == store.epoch()
+    assert empty_csr.node_count() == 0u32
+    assert empty_csr.edge_count() == 0u64
+    assert empty_csr.neighbors(0u32).len() == 0
+    assert empty_csr.neighbors(999u32).len() == 0
+
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s0 = vein.schema.PortSpecId.new(0u32)
+    let a = store.add_node(Aabb64.new(0.0, 0.0, 1.0, 1.0), .None, k0, 0u32)?
+    let b = store.add_node(Aabb64.new(2.0, 0.0, 3.0, 1.0), .None, k0, 0u32)?
+    let c = store.add_node(Aabb64.new(4.0, 0.0, 5.0, 1.0), .None, k0, 0u32)?
+    let d = store.add_node(Aabb64.new(6.0, 0.0, 7.0, 1.0), .None, k0, 0u32)?
+
+    // 4-pin bus net: a(Out) -> b(In), c(In), d(In)
+    let pa = store.add_port(a, s0, .Out)?
+    let pb = store.add_port(b, s0, .In)?
+    let pc = store.add_port(c, s0, .In)?
+    let pd = store.add_port(d, s0, .In)?
+    let bus = store.add_net(0u32)?
+    let _p1 = store.connect_pin(pa, bus)?
+    let _p2 = store.connect_pin(pb, bus)?
+    let _p3 = store.connect_pin(pc, bus)?
+    let _p4 = store.connect_pin(pd, bus)?
+
+    // BiDir net between b and c.
+    let pb2 = store.add_port(b, s0, .BiDir)?
+    let pc2 = store.add_port(c, s0, .BiDir)?
+    let _bi = store.connect_ports(pb2, pc2)?
+
+    let snap1 = bake_csr(store)
+    assert snap1.epoch() == store.epoch()
+    assert snap1.edge_count() == 5u64
+    assert snap1.neighbors(a.index) == [b.index, c.index, d.index]
+    assert snap1.neighbors(b.index) == [c.index]
+    assert snap1.neighbors(c.index) == [b.index]
+    assert snap1.neighbors(d.index).len() == 0
+
+    // Mutate live store: remove c -> snap1 must remain untouched at its pinned epoch!
+    store.remove_node(c)?
+    let snap2 = bake_csr(store)
+    assert snap2.epoch() > snap1.epoch()
+    assert snap1.neighbors(a.index) == [b.index, c.index, d.index]
+    assert snap2.neighbors(a.index) == [b.index, d.index]
+    assert snap2.neighbors(b.index).len() == 0
+    assert snap2.neighbors(c.index).len() == 0
+}
+
+test "csr bake matches live incidence oracle under random mutation storms" (seed: u64, mut random: std.Tape) {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s0 = vein.schema.PortSpecId.new(0u32)
+    let live_nodes: Vec<NodeId> = []
+    let live_ports: Vec<PortId> = []
+    let live_nets: Vec<NetId> = []
+    let live_pins: Vec<PinId> = []
+
+    let steps = random.uint_span(25, 90)
+    for step in 0u64..steps {
+        let op = random.pick(7)
+        if op == 0 || live_nodes.len() < 2 {
+            let n = store.add_node(Aabb64.new(0.0, 0.0, 1.0, 1.0), .None, k0, 0u32)?
+            live_nodes.push(n)
+        } else if op == 1 {
+            let owner = live_nodes[random.pick(live_nodes.len())]
+            let d = match random.pick(4) {
+                0 => vein.schema.PortDir.Out,
+                1 => vein.schema.PortDir.In,
+                2 => vein.schema.PortDir.InOut,
+                _ => vein.schema.PortDir.BiDir,
+            }
+            let p = store.add_port(owner, s0, d)?
+            live_ports.push(p)
+        } else if op == 2 {
+            let net = store.add_net(0u32)?
+            live_nets.push(net)
+        } else if op == 3 && !live_ports.is_empty() && !live_nets.is_empty() {
+            let p = live_ports[random.pick(live_ports.len())]
+            let net = live_nets[random.pick(live_nets.len())]
+            let res = try store.connect_pin(p, net)
+            if res is .Ok(pin) {
+                live_pins.push(pin)
+            }
+        } else if op == 4 && !live_pins.is_empty() {
+            let pos = random.pick(live_pins.len())
+            let pin = live_pins[pos]
+            let last = live_pins.pop()?
+            if pos < live_pins.len() { live_pins[pos] = last }
+            let _res = try store.disconnect_pin(pin)
+        } else if op == 5 && !live_nets.is_empty() {
+            let pos = random.pick(live_nets.len())
+            let net = live_nets[pos]
+            let last = live_nets.pop()?
+            if pos < live_nets.len() { live_nets[pos] = last }
+            store.remove_net(net)?
+        } else if op == 6 && live_nodes.len() > 2 {
+            let pos = random.pick(live_nodes.len())
+            let n = live_nodes[pos]
+            let last = live_nodes.pop()?
+            if pos < live_nodes.len() { live_nodes[pos] = last }
+            store.remove_node(n)?
+            // Filter stale ports from our tracking vec.
+            let kept_ports: Vec<PortId> = []
+            for p in live_ports {
+                if (try store.port_record(p)) is .Ok(_) { kept_ports.push(p) }
+            }
+            live_ports = kept_ports
+        }
+
+        // Periodically verify 100% CSR parity during the mutation storm.
+        if step % 15 == 0 {
+            let csr = bake_csr(store)
+            assert csr.epoch() == store.epoch()
+            assert csr.live_node_count() == store.node_count()
+            let total_edges: u64 = 0
+            let slots = store.node_slot_count()
+            for u in 0u32..slots {
+                let want = oracle_neighbors(store, live_nets.view_of(), u)
+                let got = csr.neighbors(u)
+                assert got.len() == want.len()
+                for k in 0u64..want.len() {
+                    assert got[k] == want[k]
+                }
+                total_edges += want.len()
+            }
+            assert csr.edge_count() == total_edges
+        }
+    }
+
+    // Unconditional final CSR parity check.
+    let final_csr = bake_csr(store)
+    assert final_csr.epoch() == store.epoch()
+    assert final_csr.live_node_count() == store.node_count()
+    let final_edges: u64 = 0
+    let final_slots = store.node_slot_count()
+    for u in 0u32..final_slots {
+        let want = oracle_neighbors(store, live_nets.view_of(), u)
+        let got = final_csr.neighbors(u)
+        assert got.len() == want.len()
+        for k in 0u64..want.len() {
+            assert got[k] == want[k]
+        }
+        final_edges += want.len()
+    }
+    assert final_csr.edge_count() == final_edges
+}
+
+// --- 5. Zero-Heap-Allocation Hot-Path Proofs ---
+
+test "hot graph lookups and CSR traversal incur zero heap allocations" {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s0 = vein.schema.PortSpecId.new(0u32)
+    let cell = store.create_cell("buf", Aabb64.new(0.0, 0.0, 2.0, 2.0))?
+    store.add_proto_node(cell, ProtoNode {
+        local_id: 1u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 2.0, 2.0),
+        default_val: 42u64, child_cell: .None,
+    })?
+
+    let a = store.instantiate_cell(cell, Vec2d.new(10.0, 20.0), .None, k0, 0u32)?
+    let b = store.instantiate_cell(cell, Vec2d.new(30.0, 20.0), .None, k0, 0u32)?
+    store.set_instance_override(a, 1u32, 0u32, 77u64)?
+    let pa = store.add_port(a, s0, .Out)?
+    let pb = store.add_port(b, s0, .In)?
+    let net = store.connect_ports(pa, pb)?
+    let csr = bake_csr(store)
+
+    let r = budget_hot_store_reads(store, a, pa, net, a)?
+    assert r.0 == Aabb64.new(10.0, 20.0, 12.0, 22.0)
+    assert r.1 == 2u64
+    assert r.2 == 2u64
+    assert r.3 == 77u64
+
+    let scan = budget_csr_scan(csr)
+    assert scan > 0u64
+    assert store.nodes_x_view().len() == store.node_slot_count().to_u64()
+    assert store.nodes_y_view().len() == store.node_slot_count().to_u64()
+    assert store.nodes_w_view().len() == store.node_slot_count().to_u64()
+    assert store.nodes_h_view().len() == store.node_slot_count().to_u64()
+    assert store.port_count() == 2u64
+    assert store.pin_count() == 2u64
+    assert store.node_children(a)?.len() == 0
+}
+
+test "flyweight CoW override isolation and reclamation under fuzzing" (seed: u64, mut random: std.Tape) {
+    let store = GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let cell = store.create_cell("gate", Aabb64.new(0.0, 0.0, 2.0, 2.0))?
+    store.add_proto_node(cell, ProtoNode {
+        local_id: 0u32, kind: k0, bounds: Aabb64.new(0.0, 0.0, 1.0, 1.0),
+        default_val: 10u64, child_cell: .None,
+    })?
+    store.add_proto_node(cell, ProtoNode {
+        local_id: 1u32, kind: k0, bounds: Aabb64.new(1.0, 0.0, 2.0, 2.0),
+        default_val: 20u64, child_cell: .None,
+    })?
+
+    let insts: Vec<NodeId> = []
+    let shadow: Map<OverrideKey, u64> = Map.new<OverrideKey, u64>()
+    for i in 0u64..8u64 {
+        let inst = store.instantiate_cell(cell, Vec2d.new(i.to_f64() * 4.0, 0.0), .None, k0, 0u32)?
+        insts.push(inst)
+    }
+
+    let ops = random.uint_span(20, 60)
+    for _step in 0u64..ops {
+        let act = random.pick(4)
+        if act == 0 && !insts.is_empty() {
+            let inst = insts[random.pick(insts.len())]
+            let lid = random.pick(2).to_u32()
+            let prop = random.pick(3).to_u32()
+            let val = random.uint_span(100, 999)
+            store.set_instance_override(inst, lid, prop, val)?
+            shadow.insert(OverrideKey { instance: inst, local_node_id: lid, prop_id: prop }, val)
+        } else if act == 1 && !insts.is_empty() {
+            let inst = insts[random.pick(insts.len())]
+            let lid = random.pick(2).to_u32()
+            let prop = random.pick(3).to_u32()
+            let key = OverrideKey { instance: inst, local_node_id: lid, prop_id: prop }
+            let removed = store.clear_instance_override(inst, lid, prop)?
+            assert removed == (shadow.remove(key) is .Some(_))
+        } else if act == 2 && insts.len() > 2 {
+            let pos = random.pick(insts.len())
+            let inst = insts[pos]
+            let last = insts.pop()?
+            if pos < insts.len() { insts[pos] = last }
+            store.remove_node(inst)?
+            for lid in 0u32..2u32 {
+                for prop in 0u32..3u32 {
+                    let _r = shadow.remove(OverrideKey { instance: inst, local_node_id: lid, prop_id: prop })
+                }
+            }
+            assert (try store.get_effective_val(inst, 0u32, 0u32)) is .Err(.StaleNode(_))
+        } else {
+            let inst = store.instantiate_cell(cell, Vec2d.zero(), .None, k0, 0u32)?
+            insts.push(inst)
+        }
+    }
+
+    assert store.override_count() == shadow.len()
+    for inst in insts {
+        for lid in 0u32..2u32 {
+            let def_v = if lid == 0u32 { 10u64 } else { 20u64 }
+            for prop in 0u32..3u32 {
+                let key = OverrideKey { instance: inst, local_node_id: lid, prop_id: prop }
+                let want = shadow.lookup(key) ?? def_v
+                assert store.get_effective_val(inst, lid, prop)? == want
+            }
+        }
+    }
+}

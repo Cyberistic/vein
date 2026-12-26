@@ -1,0 +1,41 @@
+// Tier 3 smooth cubic Bezier wire routing and hierarchical macro portal bundling.
+
+/// Compute a smooth cubic Bezier route honoring `src` and `dst` outward port normals.
+/// Zero heap allocations.
+pub fn route_bezier(src: RouteAnchor, dst: RouteAnchor, curvature: f32) -> BezierRoute {
+    let p0 = Vec2f.new(src.x, src.y)
+    let p3 = Vec2f.new(dst.x, dst.y)
+    let dx = dst.x - src.x
+    let dy = dst.y - src.y
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    let c = if curvature > 0.0f32 { curvature } else { 0.0f32 }
+    let handle = dist * 0.5f32 * c
+    let p1 = Vec2f.new(src.x + src.side.dx() * handle, src.y + src.side.dy() * handle)
+    let p2 = Vec2f.new(dst.x + dst.side.dx() * handle, dst.y + dst.side.dy() * handle)
+    BezierRoute { p0, p1, p2, p3 }
+}
+
+/// Bundle a macro edge smoothly through `portal_pt` using Holten-style bundling strength `beta` in `[0, 1]`.
+/// `beta == 0` yields a straight chord; `beta == 1` pulls both interior control points onto `portal_pt`.
+/// Zero heap allocations.
+pub fn bundle_through_portal(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    portal_pt: Vec2f,
+    beta: f32,
+) -> BezierRoute {
+    let p0 = Vec2f.new(src.x, src.y)
+    let p3 = Vec2f.new(dst.x, dst.y)
+    let b = if std.f32.is_nan(beta) {
+        0.0f32
+    } else {
+        std.f32.clamp(beta, 0.0f32, 1.0f32)
+    }
+    let lin1_x = std.f32.lerp(p0.x, p3.x, 1.0f32 / 3.0f32)
+    let lin1_y = std.f32.lerp(p0.y, p3.y, 1.0f32 / 3.0f32)
+    let lin2_x = std.f32.lerp(p0.x, p3.x, 2.0f32 / 3.0f32)
+    let lin2_y = std.f32.lerp(p0.y, p3.y, 2.0f32 / 3.0f32)
+    let p1 = Vec2f.new(std.f32.lerp(lin1_x, portal_pt.x, b), std.f32.lerp(lin1_y, portal_pt.y, b))
+    let p2 = Vec2f.new(std.f32.lerp(lin2_x, portal_pt.x, b), std.f32.lerp(lin2_y, portal_pt.y, b))
+    BezierRoute { p0, p1, p2, p3 }
+}

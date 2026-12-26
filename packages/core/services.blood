@@ -1,0 +1,50 @@
+// Deterministic core service traits and pure test layers for Vein.
+
+priv const XORSHIFT_FALLBACK_SEED: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// Deterministic monotonic clock service for Vein engine subsystems.
+pub shareable service VeinClock {
+    /// Current monotonic timestamp in nanoseconds.
+    fn now_ns() -> u64
+}
+
+/// Deterministic pseudorandom number generator service for Vein subsystems.
+pub shareable service VeinRng {
+    /// Next pseudorandom 64-bit unsigned integer.
+    fn next_u64() -> u64
+}
+
+/// Advance a non-zero XorShift64 state by one step (guards seed 0 via golden-ratio fallback).
+@overflow(wrap)
+pub fn xorshift64_step(state: u64) -> u64 {
+    let x = if state == 0u64 { XORSHIFT_FALLBACK_SEED } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// Pure stateless test layer for `VeinClock` returning a fixed nanosecond timestamp.
+pub layer FixedClock(fixed_ns: u64): VeinClock {
+    fn now_ns() -> u64 {
+        fixed_ns
+    }
+}
+
+priv fn xorshift_init(seed: u64) -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(if seed == 0u64 { XORSHIFT_FALLBACK_SEED } else { seed })
+}
+
+/// Pure deterministic lock-free test layer for `VeinRng` backed by XorShift64.
+pub layer XorShiftRng(seed: u64): VeinRng {
+    let state: std.sync.Atomic<u64> = xorshift_init(seed)
+    fn next_u64() -> u64 {
+        loop () {
+            let cur = state.load(.Acquire)
+            let next = xorshift64_step(cur)
+            let res = state.compare_exchange(cur, next, .AcqRel, .Acquire)
+            if res.1 { break next }
+            continue()
+        }
+    }
+}

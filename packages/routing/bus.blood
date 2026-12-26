@@ -1,0 +1,56 @@
+// Tier 2 bus channel spacing & jump-over facade delegating directly to SOTA MLCM +
+// bounded 1D active-set VPSC (`vpsc_mlcm.blood`) and O((H+V) log(H+V) + K) sweep-line crossings.
+
+/// Separate overlapping interior parallel orthogonal segments by at least `bus_gap`
+/// using MLCM fork-lexicographic ordering + bounded 1D active-set VPSC.
+/// Port-attached endpoint segments stay anchored; all routes remain strictly orthogonal.
+/// Returns the number of segments shifted.
+pub fn nudge_parallel_segments(mut buf: PolylineBuffer, routes: [PolylineRoute], bus_gap: f32) -> u32 {
+    let empty_obs: Vec<SpatialBox> = []
+    let empty_bvh = BvhIndex.new()
+    order_and_nudge_buses(mut buf, routes, bus_gap, 0.0f32, empty_obs.view_of(), empty_bvh)
+}
+
+/// Obstacle-safe bus spacing: orders overlapping parallel corridors via MLCM and separates them
+/// via bounded 1D active-set VPSC inside obstacle-free corridor bounds from `bvh`.
+/// Never pushes a wire into any obstacle AABB and guarantees 0 wire-on-wire overlaps.
+pub fn nudge_parallel_segments_avoid(
+    mut buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    bus_gap: f32,
+    obstacle_pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+) -> u32 {
+    order_and_nudge_buses(mut buf, routes, bus_gap, obstacle_pad, obstacles, bvh)
+}
+
+/// Detect exact interior orthogonal horizontal x vertical wire crossings (ignoring shared endpoints)
+/// in O((H + V) log(H + V) + K) time via Bentley-Ottmann sweep-line and emit `JumpArc` markers.
+pub fn detect_jump_overs(
+    buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    jump_radius: f32,
+    mut out_jumps: Vec<JumpArc>,
+) {
+    out_jumps.clear()
+    let net_ids: Vec<u32> = Vec.with_capacity<u32>(routes.len())
+    for i in 0u64..routes.len() {
+        net_ids.push(i.to_u32())
+    }
+    let crossings: Vec<WireCrossing> = []
+    // Pass radius = 0 to disable merging so legacy callers receive 1 JumpArc per exact crossing.
+    detect_crossings_sweep(buf, routes, net_ids.view_of(), CrossingKind.ArcBridge, 0.0f32, mut crossings)
+    let rad = if jump_radius > 0.0f32 { jump_radius } else { 0.0f32 }
+    for i in 0u64..crossings.len() {
+        let c = crossings[i]
+        if c.kind != CrossingKind.JunctionDot {
+            out_jumps.push(JumpArc {
+                x: c.x,
+                y: c.y,
+                radius: rad,
+                horizontal: c.horizontal_over,
+            })
+        }
+    }
+}

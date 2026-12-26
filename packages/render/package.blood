@@ -1,0 +1,8 @@
+Package {
+    name: "vein_render"
+    caps: []
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_lod" }
+    ]
+}

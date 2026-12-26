@@ -1,0 +1,654 @@
+namespace vein.state
+
+// SCXML-compatible hierarchical statechart engine with LCA exit/enter semantics,
+// parallel orthogonal regions, guarded transitions, and typed validation errors.
+
+/// Sentinel state index indicating no parent (root level) or unset initial child.
+pub const STATE_NONE: u32 = 0xFFFF_FFFF
+
+/// Typed errors raised by statechart and Markov chain validation or execution.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    /// Referenced state ID is out of bounds.
+    InvalidState { id: u32 }
+    /// State parent hierarchy contains a cycle or self-parent.
+    CyclicHierarchy { state: u32 }
+    /// Compound or parallel state has an invalid or missing initial child.
+    InvalidInitialChild { parent: u32, child: u32 }
+    /// State kind cannot hold children (Atomic/Final) or Parallel state has no regions.
+    InvalidParentKind { state: u32 }
+    /// Transition source or target state is out of bounds.
+    DanglingTarget { state: u32 }
+    /// Statechart has zero states.
+    EmptyChart
+    /// Markov chain dimension is zero or does not match `n * n` entries.
+    InvalidMatrixDim { states: u32 }
+    /// Markov transition probability is negative, NaN, or infinite.
+    InvalidProb { row: u32, col: u32 }
+    /// Outgoing Markov row probabilities do not sum to `1.0 ± 1e-4`.
+    ProbSumInvalid { row: u32 }
+    /// Stationary power iteration failed to converge within `max_iters`.
+    NotConverged { iters: u32 }
+    /// Caller-supplied buffer is smaller than the Markov chain's state count.
+    BufferTooSmall { need: u32, got: u32 }
+}
+
+/// SCXML node classification in a hierarchical statechart.
+@derive(Copy, Eq, Show)
+pub enum StateKind {
+    /// Leaf state with no child states.
+    Atomic
+    /// Exclusive OR-state where exactly one child is active at a time.
+    Compound
+    /// Orthogonal AND-state where all child regions are active simultaneously.
+    Parallel
+    /// Terminal leaf state.
+    Final
+}
+
+/// Built-in deterministic guard comparison operator against `context_val`.
+@derive(Copy, Eq, Show)
+pub enum GuardOp {
+    /// Unconditionally enabled.
+    Always
+    /// Enabled when `context_val >= threshold`.
+    Gte
+    /// Enabled when `context_val > threshold`.
+    Gt
+    /// Enabled when `context_val <= threshold`.
+    Lte
+    /// Enabled when `context_val < threshold`.
+    Lt
+    /// Enabled when `context_val == threshold`.
+    Eq
+    /// Enabled when `context_val != threshold`.
+    Neq
+}
+
+/// Lifecycle action recorded during statechart execution.
+@derive(Copy, Eq, Show)
+pub enum ActionKind {
+    /// State exited (recorded inner-to-outer).
+    Exit
+    /// Transition fired between exit and enter phases.
+    Transition
+    /// State entered (recorded outer-to-inner).
+    Enter
+}
+
+/// Single lifecycle event captured in `StateActionLog`.
+@derive(Copy, Eq, Show)
+pub struct StateAction {
+    pub kind: ActionKind
+    pub state: u32
+    pub event_id: u32
+    pub transition_idx: u32
+}
+
+/// Deterministic ordered log of entry, exit, and transition lifecycle hooks.
+pub struct StateActionLog {
+    pub actions: Vec<StateAction>
+}
+
+/// Create an empty action log.
+pub fn StateActionLog.new() -> StateActionLog {
+    StateActionLog { actions: [] }
+}
+
+/// Remove all recorded actions while retaining buffer capacity.
+pub fn StateActionLog.clear(mut log: StateActionLog) {
+    log.actions.clear()
+}
+
+/// Number of recorded lifecycle actions.
+pub fn StateActionLog.len(log: StateActionLog) -> u64 {
+    log.actions.len()
+}
+
+/// Borrow recorded lifecycle actions as a contiguous slice.
+pub fn StateActionLog.view(log: StateActionLog) -> [StateAction] {
+    log.actions.view_of()
+}
+
+/// Immutable state declaration in a `Statechart`.
+@derive(Copy, Eq, Show)
+pub struct StateNode {
+    pub kind: StateKind
+    pub parent: u32
+    pub initial: u32
+    pub entry_hook: u32
+    pub exit_hook: u32
+}
+
+/// Guarded transition specification between two states.
+@derive(Copy, Eq, Show)
+pub struct TransitionSpec {
+    pub source: u32
+    pub event_id: u32
+    pub guard_fn_id: u32
+    pub guard_op: GuardOp
+    pub threshold: i64
+    pub target: u32
+    pub priority: i32
+    pub internal: bool
+}
+
+/// Construct an external guarded transition with default `guard_fn_id = 0` and `internal = false`.
+pub fn TransitionSpec.new(
+    source: u32,
+    event_id: u32,
+    guard_op: GuardOp,
+    threshold: i64,
+    target: u32,
+    priority: i32,
+) -> TransitionSpec {
+    TransitionSpec {
+        source,
+        event_id,
+        guard_fn_id: 0u32,
+        guard_op,
+        threshold,
+        target,
+        priority,
+        internal: false,
+    }
+}
+
+/// Validated SCXML-compatible hierarchical statechart definition.
+pub struct Statechart {
+    priv states: Vec<StateNode>
+    priv transitions: Vec<TransitionSpec>
+    priv initial_root: u32
+}
+
+/// Create an empty `Statechart` builder.
+pub fn Statechart.new() -> Statechart {
+    Statechart { states: [], transitions: [], initial_root: STATE_NONE }
+}
+
+/// Append a state node and return its dense `u32` ID.
+pub fn Statechart.add_state(
+    mut sc: Statechart,
+    kind: StateKind,
+    parent: u32,
+    initial: u32,
+) -> u32 {
+    let id = sc.states.len().to_u32()
+    sc.states.push(StateNode { kind, parent, initial, entry_hook: id, exit_hook: id })
+    if sc.initial_root == STATE_NONE && parent == STATE_NONE {
+        sc.initial_root = id
+    }
+    id
+}
+
+/// Update the initial child state of an existing compound state.
+pub fn Statechart.set_initial(mut sc: Statechart, parent: u32, child: u32) fails { StateError } {
+    if parent.to_u64() >= sc.states.len() { fail .InvalidState { id: parent } }
+    if child != STATE_NONE && child.to_u64() >= sc.states.len() { fail .InvalidState { id: child } }
+    let node = sc.states[parent.to_u64()]
+    sc.states[parent.to_u64()] = StateNode {
+        kind: node.kind,
+        parent: node.parent,
+        initial: child,
+        entry_hook: node.entry_hook,
+        exit_hook: node.exit_hook,
+    }
+}
+
+/// Set the top-level initial root state (defaults to the first root state added).
+pub fn Statechart.set_initial_root(mut sc: Statechart, root: u32) fails { StateError } {
+    if root.to_u64() >= sc.states.len() { fail .InvalidState { id: root } }
+    sc.initial_root = root
+}
+
+/// Append a guarded transition and return its dense `u32` index.
+pub fn Statechart.add_transition(mut sc: Statechart, spec: TransitionSpec) -> u32 {
+    let idx = sc.transitions.len().to_u32()
+    sc.transitions.push(spec)
+    idx
+}
+
+/// Number of declared states.
+pub fn Statechart.state_count(sc: Statechart) -> u32 {
+    sc.states.len().to_u32()
+}
+
+/// Number of declared transitions.
+pub fn Statechart.transition_count(sc: Statechart) -> u32 {
+    sc.transitions.len().to_u32()
+}
+
+/// Validate hierarchy acyclicity, compound/parallel invariants, and transition endpoints.
+pub fn Statechart.validate(sc: Statechart) fails { StateError } {
+    let n = sc.states.len()
+    if n == 0u64 { fail .EmptyChart }
+    let n_u32 = n.to_u32()
+
+    let child_counts: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n { child_counts.push(0u32) }
+
+    // 1. Validate parent pointers & acyclicity.
+    for i in 0u64..n {
+        let p = sc.states[i].parent
+        if p != STATE_NONE {
+            if p >= n_u32 { fail .InvalidState { id: p } }
+            let pk = sc.states[p.to_u64()].kind
+            if pk == .Atomic || pk == .Final { fail .InvalidParentKind { state: p } }
+            child_counts[p.to_u64()] += 1u32
+        }
+        // Walk parent chain up to n steps to detect any cycle or self-parent.
+        let cur = p
+        let steps: u64 = 0u64
+        while cur != STATE_NONE {
+            if cur == i.to_u32() || steps >= n {
+                fail .CyclicHierarchy { state: i.to_u32() }
+            }
+            if cur >= n_u32 { fail .InvalidState { id: cur } }
+            cur = sc.states[cur.to_u64()].parent
+            steps += 1u64
+        }
+    }
+
+    // 2. Validate initial_root and container kinds.
+    if sc.initial_root == STATE_NONE || sc.initial_root >= n_u32 {
+        fail .InvalidState { id: sc.initial_root }
+    }
+    if sc.states[sc.initial_root.to_u64()].parent != STATE_NONE {
+        fail .InvalidState { id: sc.initial_root }
+    }
+
+    for i in 0u64..n {
+        let s = sc.states[i]
+        let id = i.to_u32()
+        match s.kind {
+            .Compound => {
+                if child_counts[i] == 0u32 {
+                    fail .InvalidInitialChild { parent: id, child: STATE_NONE }
+                }
+                if s.initial != STATE_NONE {
+                    if s.initial >= n_u32 || sc.states[s.initial.to_u64()].parent != id {
+                        fail .InvalidInitialChild { parent: id, child: s.initial }
+                    }
+                }
+            }
+            .Parallel => {
+                if child_counts[i] == 0u32 { fail .InvalidParentKind { state: id } }
+                if s.initial != STATE_NONE {
+                    fail .InvalidInitialChild { parent: id, child: s.initial }
+                }
+            }
+            .Atomic | .Final => {
+                if s.initial != STATE_NONE {
+                    fail .InvalidInitialChild { parent: id, child: s.initial }
+                }
+            }
+        }
+    }
+
+    // 3. Validate transition endpoints.
+    for i in 0u64..sc.transitions.len() {
+        let tr = sc.transitions[i]
+        if tr.source >= n_u32 { fail .DanglingTarget { state: tr.source } }
+        if tr.target >= n_u32 { fail .DanglingTarget { state: tr.target } }
+    }
+}
+
+priv fn eval_guard(spec: TransitionSpec, ctx: i64) -> bool {
+    let op_ok = match spec.guard_op {
+        .Always => true
+        .Gte => ctx >= spec.threshold
+        .Gt => ctx > spec.threshold
+        .Lte => ctx <= spec.threshold
+        .Lt => ctx < spec.threshold
+        .Eq => ctx == spec.threshold
+        .Neq => ctx != spec.threshold
+    }
+    if !op_ok { return false }
+    match spec.guard_fn_id {
+        0u32 => true
+        1u32 => (ctx % 2i64) == 0i64
+        2u32 => (ctx % 2i64) != 0i64
+        3u32 => ctx != 0i64
+        _ => false
+    }
+}
+
+/// Live deterministic statechart interpreter with active state configuration and action log.
+pub struct StateMachine {
+    priv states: Vec<StateNode>
+    priv transitions: Vec<TransitionSpec>
+    priv children: Vec<Vec<u32>>
+    priv depths: Vec<u32>
+    priv active: Vec<bool>
+    priv log: StateActionLog
+}
+
+priv fn build_children_and_depths(states: [StateNode]) -> (Vec<Vec<u32>>, Vec<u32>) {
+    let n = states.len()
+    let children: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let depths: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        children.push([])
+        depths.push(0u32)
+    }
+    for i in 0u64..n {
+        let p = states[i].parent
+        if p != STATE_NONE {
+            children[p.to_u64()].push(i.to_u32())
+        }
+        let d: u32 = 0u32
+        let cur = p
+        while cur != STATE_NONE {
+            d += 1u32
+            cur = states[cur.to_u64()].parent
+        }
+        depths[i] = d
+    }
+    (children, depths)
+}
+
+priv fn default_child(m: StateMachine, state: u32) -> u32 {
+    let init = m.states[state.to_u64()].initial
+    if init != STATE_NONE { return init }
+    m.children[state.to_u64()][0]
+}
+
+priv fn is_ancestor_or_eq(m: StateMachine, anc: u32, node: u32) -> bool {
+    if anc == STATE_NONE { return true }
+    let cur = node
+    while cur != STATE_NONE {
+        if cur == anc { return true }
+        cur = m.states[cur.to_u64()].parent
+    }
+    false
+}
+
+/// Compute SCXML Lowest Common Compound Ancestor (LCCA) for a transition.
+priv fn compute_domain(m: StateMachine, tr: TransitionSpec) -> u32 {
+    let src = tr.source
+    let dst = tr.target
+    if src == dst {
+        if tr.internal { return src }
+        let d = m.states[src.to_u64()].parent
+        while d != STATE_NONE && m.states[d.to_u64()].kind == .Parallel {
+            d = m.states[d.to_u64()].parent
+        }
+        return d
+    }
+    // Internal transition to a proper descendant keeps source active.
+    if tr.internal && is_ancestor_or_eq(m, src, dst) {
+        return src
+    }
+    // Walk up strict ancestors of src and dst to find their lowest common compound ancestor.
+    let u = m.states[src.to_u64()].parent
+    let v = m.states[dst.to_u64()].parent
+    if u == STATE_NONE || v == STATE_NONE { return STATE_NONE }
+    while m.depths[u.to_u64()] > m.depths[v.to_u64()] {
+        u = m.states[u.to_u64()].parent
+        if u == STATE_NONE { return STATE_NONE }
+    }
+    while m.depths[v.to_u64()] > m.depths[u.to_u64()] {
+        v = m.states[v.to_u64()].parent
+        if v == STATE_NONE { return STATE_NONE }
+    }
+    while u != v {
+        u = m.states[u.to_u64()].parent
+        v = m.states[v.to_u64()].parent
+        if u == STATE_NONE || v == STATE_NONE { return STATE_NONE }
+    }
+    // Ensure LCCA is not a Parallel state (crossing regions exits the Parallel ancestor).
+    while u != STATE_NONE && m.states[u.to_u64()].kind == .Parallel {
+        u = m.states[u.to_u64()].parent
+    }
+    u
+}
+
+/// Exit an active state and all its active descendants in strict inner-to-outer order.
+priv fn exit_subtree(mut m: StateMachine, state: u32, event_id: u32, t_idx: u32) {
+    if !m.active[state.to_u64()] { return }
+    let child_cnt = m.children[state.to_u64()].len()
+    let k = child_cnt
+    while k > 0u64 {
+        k -= 1u64
+        let c = m.children[state.to_u64()][k]
+        if m.active[c.to_u64()] {
+            exit_subtree(mut m, c, event_id, t_idx)
+        }
+    }
+    m.active[state.to_u64()] = false
+    m.log.actions.push(StateAction {
+        kind: .Exit,
+        state,
+        event_id,
+        transition_idx: t_idx,
+    })
+}
+
+/// Enter a state and descend into its default compound/parallel children outer-to-inner.
+priv fn enter_default_subtree(mut m: StateMachine, state: u32, event_id: u32, t_idx: u32) {
+    if !m.active[state.to_u64()] {
+        m.active[state.to_u64()] = true
+        m.log.actions.push(StateAction {
+            kind: .Enter,
+            state,
+            event_id,
+            transition_idx: t_idx,
+        })
+    }
+    match m.states[state.to_u64()].kind {
+        .Compound => {
+            let init = default_child(m, state)
+            enter_default_subtree(mut m, init, event_id, t_idx)
+        }
+        .Parallel => {
+            let child_cnt = m.children[state.to_u64()].len()
+            for k in 0u64..child_cnt {
+                let c = m.children[state.to_u64()][k]
+                enter_default_subtree(mut m, c, event_id, t_idx)
+            }
+        }
+        .Atomic | .Final => {}
+    }
+}
+
+/// Enter all states from `domain` (exclusive) down to `target`, including sibling parallel regions.
+priv fn enter_to_target(mut m: StateMachine, domain: u32, target: u32, event_id: u32, t_idx: u32) {
+    // Collect path from target up to domain (exclusive), then traverse top-down.
+    let path: Vec<u32> = []
+    let cur = target
+    while cur != STATE_NONE && cur != domain {
+        path.push(cur)
+        cur = m.states[cur.to_u64()].parent
+    }
+    let idx = path.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let s = path[idx]
+        if !m.active[s.to_u64()] {
+            m.active[s.to_u64()] = true
+            m.log.actions.push(StateAction {
+                kind: .Enter,
+                state: s,
+                event_id,
+                transition_idx: t_idx,
+            })
+        }
+        // If `s` is a Parallel ancestor of `target`, enter all other sibling regions by default.
+        if idx > 0u64 && m.states[s.to_u64()].kind == .Parallel {
+            let next_on_path = path[idx - 1u64]
+            let child_cnt = m.children[s.to_u64()].len()
+            for k in 0u64..child_cnt {
+                let c = m.children[s.to_u64()][k]
+                if c != next_on_path && !m.active[c.to_u64()] {
+                    enter_default_subtree(mut m, c, event_id, t_idx)
+                }
+            }
+        }
+    }
+    // Descend into `target`'s own default children if it is Compound or Parallel.
+    match m.states[target.to_u64()].kind {
+        .Compound => {
+            let init = default_child(m, target)
+            if !m.active[init.to_u64()] {
+                enter_default_subtree(mut m, init, event_id, t_idx)
+            }
+        }
+        .Parallel => {
+            let child_cnt = m.children[target.to_u64()].len()
+            for k in 0u64..child_cnt {
+                let c = m.children[target.to_u64()][k]
+                if !m.active[c.to_u64()] {
+                    enter_default_subtree(mut m, c, event_id, t_idx)
+                }
+            }
+        }
+        .Atomic | .Final => {}
+    }
+}
+
+/// Validate a `Statechart`, instantiate a `StateMachine`, and enter its initial configuration.
+pub fn StateMachine.start(sc: Statechart) -> StateMachine fails { StateError } {
+    sc.validate()?
+    let n = sc.states.len()
+    let (children, depths) = build_children_and_depths(sc.states.view_of())
+    let active: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0u64..n { active.push(false) }
+
+    let m = StateMachine {
+        states: sc.states.clone(),
+        transitions: sc.transitions.clone(),
+        children,
+        depths,
+        active,
+        log: StateActionLog.new(),
+    }
+    enter_default_subtree(mut m, sc.initial_root, 0u32, STATE_NONE)
+    m
+}
+
+/// Return true if `state` is currently active in the machine configuration.
+pub fn StateMachine.is_active(m: StateMachine, state: u32) -> bool {
+    state.to_u64() < m.active.len() && m.active[state.to_u64()]
+}
+
+/// Collect all currently active state IDs in ascending ID order.
+pub fn StateMachine.active_states(m: StateMachine) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..m.active.len() {
+        if m.active[i] { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Return true if any currently active state has kind `Final`.
+pub fn StateMachine.has_active_final(m: StateMachine) -> bool {
+    for i in 0u64..m.active.len() {
+        if m.active[i] && m.states[i].kind == .Final { return true }
+    }
+    false
+}
+
+/// View the accumulated lifecycle action log.
+pub fn StateMachine.log_view(m: StateMachine) -> [StateAction] {
+    m.log.actions.view_of()
+}
+
+/// Clear accumulated lifecycle actions.
+pub fn StateMachine.clear_log(mut m: StateMachine) {
+    m.log.clear()
+}
+
+/// Return true if candidate `a` has strictly higher precedence than `b`.
+priv fn tr_beats(m: StateMachine, a_idx: u32, b_idx: u32) -> bool {
+    let a = m.transitions[a_idx.to_u64()]
+    let b = m.transitions[b_idx.to_u64()]
+    if a.priority != b.priority { return a.priority > b.priority }
+    let da = m.depths[a.source.to_u64()]
+    let db = m.depths[b.source.to_u64()]
+    if da != db { return da > db }
+    a_idx < b_idx
+}
+
+/// Process `event_id` with `context_val`, executing non-conflicting enabled transitions via LCA exit-then-enter.
+pub fn send_event(mut m: StateMachine, event_id: u32, context_val: i64) -> bool {
+    // 1. Gather all enabled transitions for active source states.
+    let candidates: Vec<u32> = []
+    for i in 0u64..m.transitions.len() {
+        let tr = m.transitions[i]
+        if tr.event_id == event_id && m.active[tr.source.to_u64()] && eval_guard(tr, context_val) {
+            candidates.push(i.to_u32())
+        }
+    }
+    if candidates.is_empty() { return false }
+
+    // 2. Sort candidates by (priority desc, source depth desc, doc index asc).
+    for i in 1u64..candidates.len() {
+        let key = candidates[i]
+        let j = i
+        while j > 0u64 && tr_beats(m, key, candidates[j - 1u64]) {
+            candidates[j] = candidates[j - 1u64]
+            j -= 1u64
+        }
+        candidates[j] = key
+    }
+
+    // 3. Greedily pick non-conflicting transitions (enables simultaneous orthogonal parallel transitions).
+    let chosen: Vec<u32> = []
+    let chosen_domains: Vec<u32> = []
+    for i in 0u64..candidates.len() {
+        let idx = candidates[i]
+        let dom = compute_domain(m, m.transitions[idx.to_u64()])
+        let conflicts = for j in 0u64..chosen_domains.len() {
+            let od = chosen_domains[j]
+            if is_ancestor_or_eq(m, dom, od) || is_ancestor_or_eq(m, od, dom) {
+                break true
+            }
+        } else { false }
+        if !conflicts {
+            chosen.push(idx)
+            chosen_domains.push(dom)
+        }
+    }
+
+    // 4. Execute each selected transition: Exit (inner->outer), Transition, Enter (outer->inner).
+    for i in 0u64..chosen.len() {
+        let t_idx = chosen[i]
+        let tr = m.transitions[t_idx.to_u64()]
+        let dom = chosen_domains[i]
+
+        // Exit all active subtrees strictly beneath `dom` (or top-level roots if `dom == STATE_NONE`).
+        if dom == STATE_NONE {
+            let k = m.states.len()
+            while k > 0u64 {
+                k -= 1u64
+                if m.states[k].parent == STATE_NONE && m.active[k] {
+                    exit_subtree(mut m, k.to_u32(), event_id, t_idx)
+                }
+            }
+        } else if !(tr.internal && tr.source == tr.target) {
+            let child_cnt = m.children[dom.to_u64()].len()
+            let k = child_cnt
+            while k > 0u64 {
+                k -= 1u64
+                let c = m.children[dom.to_u64()][k]
+                if m.active[c.to_u64()] {
+                    exit_subtree(mut m, c, event_id, t_idx)
+                }
+            }
+        }
+
+        // Record transition action between exit and enter phases.
+        m.log.actions.push(StateAction {
+            kind: .Transition,
+            state: tr.target,
+            event_id,
+            transition_idx: t_idx,
+        })
+
+        // Enter path from `dom` down to `tr.target` and its default descendants.
+        if !(tr.internal && tr.source == tr.target) {
+            enter_to_target(mut m, dom, tr.target, event_id, t_idx)
+        }
+    }
+    true
+}

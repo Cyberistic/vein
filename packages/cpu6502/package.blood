@@ -1,0 +1,12 @@
+Package {
+    name: "vein_cpu6502"
+    entry: "vein.cpu6502.main"
+    caps: []
+    ffi: Ffi {
+        symbols: ["vein_cpu6502_*"]
+    }
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_exec" }
+    ]
+}

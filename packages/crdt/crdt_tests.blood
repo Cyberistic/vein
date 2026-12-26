@@ -1,0 +1,700 @@
+// Failure-first and property fuzz tests for vein_crdt:
+// HLC, LWW registers, Kleppmann cycle-free Move-Tree CRDT, and FracKey.
+
+// --- HLC tests ---
+
+test "hlc tick is strictly monotonic even when wall clock goes backward" {
+    let c = Hlc.zero(7)
+    let t1 = c.tick(1000)
+    assert t1 == Hlc.new(1000, 0, 7)
+
+    let t2 = c.tick(1000)
+    assert compare_hlc(t2, t1) == .Greater
+    assert t2 == Hlc.new(1000, 1, 7)
+
+    // Backward wall clock must not regress wall_ms or logical.
+    let t3 = c.tick(500)
+    assert compare_hlc(t3, t2) == .Greater
+    assert t3 == Hlc.new(1000, 2, 7)
+
+    // Forward wall clock advances wall_ms and resets logical.
+    let t4 = c.tick(2000)
+    assert compare_hlc(t4, t3) == .Greater
+    assert t4 == Hlc.new(2000, 0, 7)
+}
+
+test "hlc logical overflow rolls into wall_ms without wrapping or trapping" {
+    let c = Hlc.new(100, std.u32.MAX, 1)
+    let t = c.tick(100)
+    assert t == Hlc.new(101, 0, 1)
+    assert compare_hlc(t, Hlc.new(100, std.u32.MAX, 1)) == .Greater
+
+    let c2 = Hlc.new(100, 5, 1)
+    let remote = Hlc.new(100, std.u32.MAX, 2)
+    let merged = c2.receive(remote, 50)
+    assert merged == Hlc.new(101, 0, 1)
+    assert compare_hlc(merged, remote) == .Greater
+}
+
+test "hlc receive strictly dominates both local and remote regardless of replica id" {
+    // Replica 1 < Replica 99, equal wall_ms and logical: receive must still strictly beat remote.
+    let local = Hlc.new(500, 4, 1)
+    let remote = Hlc.new(500, 4, 99)
+    let before = local
+    let after = local.receive(remote, 400)
+    assert after.replica == 1
+    assert compare_hlc(after, before) == .Greater
+    assert compare_hlc(after, remote) == .Greater
+}
+
+test "hlc total order and monotonicity property" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let a = Hlc.new(random.uint_span(0, 10000), random.uint_span(0, 20).to_u32(), random.uint_span(0, 8).to_u32())
+    let b = Hlc.new(random.uint_span(0, 10000), random.uint_span(0, 20).to_u32(), random.uint_span(0, 8).to_u32())
+    let c = Hlc.new(random.uint_span(0, 10000), random.uint_span(0, 20).to_u32(), random.uint_span(0, 8).to_u32())
+
+    // Reflexivity.
+    assert compare_hlc(a, a) == .Equal
+
+    // Antisymmetry and equality correspondence.
+    let ab = compare_hlc(a, b)
+    let ba = compare_hlc(b, a)
+    match ab {
+        .Less => assert ba == .Greater && a != b
+        .Greater => assert ba == .Less && a != b
+        .Equal => assert ba == .Equal && a == b
+    }
+
+    // Transitivity.
+    let bc = compare_hlc(b, c)
+    let ac = compare_hlc(a, c)
+    if ab == .Less && bc == .Less {
+        assert ac == .Less
+    }
+    if ab == .Greater && bc == .Greater {
+        assert ac == .Greater
+    }
+
+    // Monotonicity of tick and receive across random wall clocks.
+    let clk = a
+    for _ in 0..8 {
+        let prev = clk
+        let now = random.uint_span(0, 20000)
+        if random.bool() {
+            let next = clk.tick(now)
+            assert next == clk
+            assert next.replica == prev.replica
+            assert next.wall_ms >= now
+            assert compare_hlc(next, prev) == .Greater
+        } else {
+            let rem = Hlc.new(random.uint_span(0, 20000), random.uint_span(0, 100).to_u32(), random.uint_span(0, 8).to_u32())
+            let next = clk.receive(rem, now)
+            assert next == clk
+            assert next.replica == prev.replica
+            assert next.wall_ms >= now
+            assert compare_hlc(next, prev) == .Greater
+            assert compare_hlc(next, rem) == .Greater
+        }
+    }
+}
+
+// --- LWW Register tests ---
+
+test "lww tombstone prevents resurrection of older and equal-timestamp writes" {
+    let old_write = LwwReg.set(Hlc.new(100, 0, 1), 42u64)
+    let tomb = LwwReg.tombstone<u64>(Hlc.new(105, 0, 2))
+
+    // Regardless of merge order, older write cannot resurrect tombstone.
+    let m1 = LwwReg.merge(tomb, old_write)
+    let m2 = LwwReg.merge(old_write, tomb)
+    assert m1 == tomb
+    assert m2 == tomb
+    assert m1.is_deleted()
+    assert m1.get_cloned() is .None
+
+    // Equal timestamp: tombstone beats live write deterministically.
+    let same_ts = Hlc.new(105, 0, 2)
+    let live_same = LwwReg.set(same_ts, 99u64)
+    let tomb_same = LwwReg.tombstone<u64>(same_ts)
+    assert LwwReg.merge(live_same, tomb_same) == tomb_same
+    assert LwwReg.merge(tomb_same, live_same) == tomb_same
+
+    // Strictly newer causal write supersedes tombstone.
+    let newer = LwwReg.set(Hlc.new(110, 0, 1), 77u64)
+    assert LwwReg.merge(tomb, newer) == newer
+    assert LwwReg.merge(newer, tomb) == newer
+    assert newer.get_cloned() == .Some(77u64)
+
+    // Non-Copy payload (`str`) works with LwwReg as well.
+    let s1 = LwwReg.set(Hlc.new(10, 0, 1), "alpha")
+    let s2 = LwwReg.set(Hlc.new(12, 0, 2), "beta")
+    let sm = LwwReg.merge(s1, s2)
+    assert sm.get_cloned() == .Some("beta")
+    let s_del = LwwReg.tombstone<str>(Hlc.new(15, 0, 1))
+    assert LwwReg.merge(sm, s_del).is_deleted()
+    assert LwwReg.merge(s_del, sm).get_view() is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hlc_and_lww() -> bool {
+    let c = Hlc.zero(1)
+    let t1 = c.tick(100)
+    let t2 = c.receive(Hlc.new(100, 3, 2), 90)
+    let r = LwwReg.set(t1, 10u64)
+    let changed = r.write(t2, 20u64)
+    changed && compare_hlc(t2, t1) == .Greater && r.get_cloned() == .Some(20u64)
+}
+
+test "hot path hlc and scalar lww perform zero heap allocations" {
+    assert zero_alloc_hlc_and_lww()
+}
+
+priv fn draw_lww_u64(mut random: std.Tape) -> LwwReg<u64> {
+    let ts = Hlc.new(
+        random.uint_span(0, 5),
+        random.uint_span(0, 3).to_u32(),
+        random.uint_span(0, 2).to_u32(),
+    )
+    if random.bool() {
+        LwwReg.tombstone<u64>(ts)
+    } else {
+        LwwReg.set(ts, random.uint_span(0, 10))
+    }
+}
+
+test "lww semilattice laws (associativity, commutativity, idempotence)" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    // Small domain deliberately provokes timestamp ties, tombstone ties, and value ties.
+    let a = draw_lww_u64(mut random)
+    let b = draw_lww_u64(mut random)
+    let c = draw_lww_u64(mut random)
+
+    // Idempotence.
+    assert LwwReg.merge(a, a) == a
+    assert LwwReg.merge(b, b) == b
+
+    // Commutativity.
+    assert LwwReg.merge(a, b) == LwwReg.merge(b, a)
+    assert LwwReg.merge(b, c) == LwwReg.merge(c, b)
+
+    // Associativity.
+    let left = LwwReg.merge(LwwReg.merge(a, b), c)
+    let right = LwwReg.merge(a, LwwReg.merge(b, c))
+    assert left == right
+
+    // Mutating merge_in matches pure merge.
+    let copy_a = a
+    let changed = copy_a.merge_in(b)
+    assert copy_a == LwwReg.merge(a, b)
+    assert changed == (copy_a != a)
+}
+
+// --- Kleppmann Cycle-Free Move-Tree CRDT tests ---
+
+test "move tree concurrent 2-node cycle race converges acyclic in both orders" {
+    let init_x = MoveOp.new(Hlc.new(1, 0, 1), 1, ROOT, 10)
+    let init_y = MoveOp.new(Hlc.new(2, 0, 1), 2, ROOT, 20)
+    // Replica A moves 1 under 2 at t=10; Replica B moves 2 under 1 at t=20.
+    let move_1_under_2 = MoveOp.new(Hlc.new(10, 0, 1), 1, 2, 11)
+    let move_2_under_1 = MoveOp.new(Hlc.new(20, 0, 2), 2, 1, 21)
+
+    let a = MoveTree.new()
+    assert a.apply_op(init_x)
+    assert a.apply_op(init_y)
+    assert a.apply_op(move_1_under_2)
+    assert a.apply_op(move_2_under_1)
+    assert !a.has_cycle()
+
+    let b = MoveTree.new()
+    assert b.apply_op(init_y)
+    assert b.apply_op(init_x)
+    assert b.apply_op(move_2_under_1)
+    assert !b.has_cycle()
+    assert b.apply_op(move_1_under_2)
+    assert !b.has_cycle()
+
+    // Earlier move (1 under 2) wins; later cycle-forming move (2 under 1) is ignored.
+    assert a.eq_structure(b)
+    assert a.parent_of(1) == .Some(2u32)
+    assert a.parent_of(2) == .Some(ROOT)
+    assert a.is_ancestor(ROOT, 1)
+    assert a.is_ancestor(2, 1)
+    assert !a.is_ancestor(1, 2)
+    assert !a.is_ancestor(1, 1)
+}
+
+test "move tree late op revives previously unsafe move from log" {
+    // t=10: 1 -> 2 (safe)
+    // t=30: 2 -> 1 (unsafe at arrival when t=20 hasn't arrived yet; MUST stay in log)
+    // t=20 (arrives late): 1 -> 0 (detaches 1 from 2 before t=30, making t=30 safe!)
+    let op10 = MoveOp.new(Hlc.new(10, 0, 1), 1, 2, 1)
+    let op20 = MoveOp.new(Hlc.new(20, 0, 2), 1, ROOT, 2)
+    let op30 = MoveOp.new(Hlc.new(30, 0, 3), 2, 1, 3)
+
+    // In-order replica.
+    let ordered = MoveTree.new()
+    assert ordered.apply_op(op10)
+    assert ordered.apply_op(op20)
+    assert ordered.apply_op(op30)
+    assert !ordered.has_cycle()
+    assert ordered.parent_of(1) == .Some(ROOT)
+    assert ordered.parent_of(2) == .Some(1u32)
+
+    // Out-of-order replica receiving op30 before op20.
+    let late = MoveTree.new()
+    assert late.apply_op(op10)
+    assert late.apply_op(op30)
+    assert !late.has_cycle()
+    assert late.parent_of(1) == .Some(2u32)
+    assert late.parent_of(2) is .None
+
+    assert late.apply_op(op20)
+    assert !late.has_cycle()
+    assert late.eq_structure(ordered)
+    assert late.parent_of(2) == .Some(1u32)
+    assert late.meta_of(2) == .Some(3u64)
+}
+
+test "move tree 3-node concurrent cycle race converges across all 6 delivery orders" {
+    // 1->0, 2->0, 3->0 initially; then concurrent 1->2 (t=10), 2->3 (t=20), 3->1 (t=30).
+    let base: Vec<MoveOp> = [
+        MoveOp.new(Hlc.new(1, 0, 1), 1, ROOT, 1),
+        MoveOp.new(Hlc.new(2, 0, 1), 2, ROOT, 2),
+        MoveOp.new(Hlc.new(3, 0, 1), 3, ROOT, 3),
+    ]
+    let m1 = MoveOp.new(Hlc.new(10, 0, 1), 1, 2, 10)
+    let m2 = MoveOp.new(Hlc.new(20, 0, 2), 2, 3, 20)
+    let m3 = MoveOp.new(Hlc.new(30, 0, 3), 3, 1, 30)
+    let perms: Vec<Vec<MoveOp>> = [
+        [m1, m2, m3],
+        [m1, m3, m2],
+        [m2, m1, m3],
+        [m2, m3, m1],
+        [m3, m1, m2],
+        [m3, m2, m1],
+    ]
+    let expected = MoveTree.new()
+    for b in base {
+        let _ = expected.apply_op(b)
+    }
+    let _ = expected.apply_op(m1)
+    let _ = expected.apply_op(m2)
+    let _ = expected.apply_op(m3)
+    assert !expected.has_cycle()
+    assert expected.parent_of(1) == .Some(2u32)
+    assert expected.parent_of(2) == .Some(3u32)
+    assert expected.parent_of(3) == .Some(ROOT)
+
+    for perm in perms {
+        let t = MoveTree.new()
+        for b in base {
+            let _ = t.apply_op(b)
+        }
+        for op in perm {
+            let _ = t.apply_op(op)
+            assert !t.has_cycle()
+        }
+        assert t.eq_structure(expected)
+    }
+}
+
+test "move tree rejects self-move and root-move and ignores duplicates" {
+    let t = MoveTree.new()
+    assert t.apply_op(MoveOp.new(Hlc.new(1, 0, 1), 1, ROOT, 5))
+    assert t.apply_op(MoveOp.new(Hlc.new(2, 0, 1), 1, 1, 9))
+    assert t.apply_op(MoveOp.new(Hlc.new(3, 0, 1), ROOT, 1, 9))
+    assert !t.has_cycle()
+    assert t.parent_of(ROOT) is .None
+    assert t.parent_of(1) == .Some(ROOT)
+    assert t.meta_of(1) == .Some(5u64)
+
+    // Duplicate op is a no-op and returns false.
+    let before_len = t.log_len()
+    assert !t.apply_op(MoveOp.new(Hlc.new(1, 0, 1), 1, ROOT, 5))
+    assert t.log_len() == before_len
+}
+
+priv fn shuffle_ops(ops: Vec<MoveOp>, mut random: std.Tape) -> Vec<MoveOp> {
+    let out: Vec<MoveOp> = []
+    for op in ops {
+        out.push(op)
+    }
+    let n = out.len()
+    if n > 1 {
+        let i = n - 1
+        while i > 0 {
+            let j = random.uint_span(0, i)
+            out.swap(i, j)
+            i -= 1
+        }
+    }
+    out
+}
+
+test "move tree SEC and strict acyclicity under random concurrent move storms" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let num_nodes = random.uint_span(3, 10)
+    let num_ops = random.uint_span(10, 40)
+
+    // Generate concurrent move ops across 4 simulated replicas with independent clocks.
+    let clocks: Vec<Hlc> = [
+        Hlc.zero(1),
+        Hlc.zero(2),
+        Hlc.zero(3),
+        Hlc.zero(4),
+    ]
+    let ops: Vec<MoveOp> = []
+    for k in 0..num_ops {
+        let rep = random.uint_span(0, 3)
+        let now = random.uint_span(0, 50)
+        let clk = clocks[rep]
+        let ts = clk.tick(now)
+        clocks.set(rep, clk)?
+        // Include child=0 occasionally to exercise root-move rejection, and self-moves.
+        let child = random.uint_span(0, num_nodes).to_u32()
+        let new_parent = random.uint_span(0, num_nodes).to_u32()
+        ops.push(MoveOp.new(ts, child, new_parent, k))
+    }
+
+    // Build 3 replicas receiving shuffled permutations plus duplicate deliveries.
+    let r1 = MoveTree.new()
+    let r2 = MoveTree.new()
+    let r3 = MoveTree.new()
+
+    let p1 = shuffle_ops(ops, mut random)
+    let p2 = shuffle_ops(ops, mut random)
+    let p3 = shuffle_ops(ops, mut random)
+
+    for op in p1 {
+        let _ = r1.apply_op(op)
+        assert !r1.has_cycle()
+        assert r1.parent_of(ROOT) is .None
+    }
+    for op in p2 {
+        let _ = r2.apply_op(op)
+        // Inject duplicate delivery randomly.
+        if random.bool() {
+            assert !r2.apply_op(op)
+        }
+        assert !r2.has_cycle()
+        assert r2.parent_of(ROOT) is .None
+    }
+    for op in p3 {
+        let _ = r3.apply_op(op)
+        assert !r3.has_cycle()
+        assert r3.parent_of(ROOT) is .None
+    }
+
+    // Re-deliver an arbitrary prefix of ops to r3 to verify late duplicate idempotence.
+    for i in 0..p1.len() {
+        if i % 3 == 0 {
+            assert !r3.apply_op(p1[i])
+        }
+    }
+
+    // Strong Eventual Consistency: all replicas converge identically.
+    assert r1.eq_structure(r2)
+    assert r2.eq_structure(r3)
+    assert r1.log_len() == r2.log_len()
+    assert r2.log_len() == r3.log_len()
+
+    // Verify canonical sorted-replay oracle matches all replicas.
+    let sorted: Vec<MoveOp> = []
+    for op in ops {
+        sorted.push(op)
+    }
+    sorted.sort_by { a, b => compare_move_op(a, b) }
+    let oracle = MoveTree.new()
+    for op in sorted {
+        let _ = oracle.apply_op(op)
+        assert !oracle.has_cycle()
+    }
+    assert oracle.eq_structure(r1)
+}
+
+// --- Fractional Indexing (FracKey) tests ---
+
+test "frac key validates canonical bytes and rejects invalid order" {
+    let empty_err = try {
+        let _ = FracKey.from_bytes([])?
+        false
+    } catch {
+        FracError.Empty => true
+        FracError.TrailingZero => false
+        FracError.InvalidOrder => false
+    }
+    assert empty_err
+
+    let zero_err = try {
+        let _ = FracKey.from_bytes([128u8, 0u8])?
+        false
+    } catch {
+        FracError.Empty => false
+        FracError.TrailingZero => true
+        FracError.InvalidOrder => false
+    }
+    assert zero_err
+
+    let a = FracKey.first()
+    assert a.as_bytes().len() == 1 && a.as_bytes()[0] == 128u8
+    let b = FracKey.after(a)
+    let order_err = try {
+        let _ = FracKey.try_between(b, a)?
+        false
+    } catch {
+        FracError.Empty => false
+        FracError.TrailingZero => false
+        FracError.InvalidOrder => true
+    }
+    assert order_err
+
+    let eq_err = try {
+        let _ = FracKey.try_between(a, a)?
+        false
+    } catch {
+        FracError.Empty => false
+        FracError.TrailingZero => false
+        FracError.InvalidOrder => true
+    }
+    assert eq_err
+}
+
+test "frac key handles tight byte boundaries and prefix pairs" {
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = [
+        ([128u8], [129u8]),
+        ([128u8, 255u8, 255u8], [129u8]),
+        ([128u8], [128u8, 1u8]),
+        ([128u8], [128u8, 0u8, 1u8]),
+        ([0u8, 1u8], [0u8, 2u8]),
+        ([254u8], [255u8]),
+        ([200u8], [250u8]),
+    ]
+    for p in pairs {
+        let lo = FracKey.from_bytes(p.0.clone())?
+        let hi = FracKey.from_bytes(p.1.clone())?
+        let mid = FracKey.between(lo, hi)
+        assert mid.is_valid()
+        assert compare_frac(lo, mid) == .Less
+        assert compare_frac(mid, hi) == .Less
+    }
+}
+
+test "frac key 1024 adversarial always-left, always-right, and alternating insertions" {
+    let steps: u64 = 1024
+
+    // 1. Always left (prepending before current minimum).
+    let cur_left = FracKey.first()
+    for _ in 0..steps {
+        let prev = FracKey.before(cur_left)
+        assert prev.is_valid()
+        assert compare_frac(prev, cur_left) == .Less
+        cur_left = prev
+    }
+
+    // 2. Always right (appending after current maximum).
+    let cur_right = FracKey.first()
+    for _ in 0..steps {
+        let next = FracKey.after(cur_right)
+        assert next.is_valid()
+        assert compare_frac(cur_right, next) == .Less
+        cur_right = next
+    }
+
+    // 3. Always left inside a fixed gap (narrowing hi toward lo).
+    let lo_fixed = FracKey.first()
+    let hi_narrow = FracKey.after(lo_fixed)
+    for _ in 0..steps {
+        let mid = FracKey.between(lo_fixed, hi_narrow)
+        assert mid.is_valid()
+        assert compare_frac(lo_fixed, mid) == .Less
+        assert compare_frac(mid, hi_narrow) == .Less
+        hi_narrow = mid
+    }
+
+    // 4. Always right inside a fixed gap (narrowing lo toward hi).
+    let lo_narrow = FracKey.first()
+    let hi_fixed = FracKey.after(lo_narrow)
+    for _ in 0..steps {
+        let mid = FracKey.between(lo_narrow, hi_fixed)
+        assert mid.is_valid()
+        assert compare_frac(lo_narrow, mid) == .Less
+        assert compare_frac(mid, hi_fixed) == .Less
+        lo_narrow = mid
+    }
+
+    // 5. Alternating left/right narrowing.
+    let lo_alt = FracKey.first()
+    let hi_alt = FracKey.after(lo_alt)
+    for i in 0..steps {
+        let mid = FracKey.between(lo_alt, hi_alt)
+        assert mid.is_valid()
+        assert compare_frac(lo_alt, mid) == .Less
+        assert compare_frac(mid, hi_alt) == .Less
+        if i % 2 == 0 {
+            lo_alt = mid
+        } else {
+            hi_alt = mid
+        }
+    }
+}
+
+test "frac key arbitrary ordered list insertion property" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let keys: Vec<FracKey> = []
+    let n = random.uint_span(10, 60)
+    for _ in 0..n {
+        let len = keys.len()
+        let idx = random.uint_span(0, len)
+        let lo: Option<FracKey> = if idx == 0 { .None } else { .Some(keys[idx - 1].clone()) }
+        let hi: Option<FracKey> = if idx == len { .None } else { .Some(keys[idx].clone()) }
+        let k = FracKey.between_opt(lo, hi)
+        assert k.is_valid()
+        keys.insert(idx, move k)?
+    }
+
+    // Entire sequence must remain strictly increasing.
+    for i in 1..keys.len() {
+        assert compare_frac(keys[i - 1], keys[i]) == .Less
+    }
+}
+
+// --- Plan 013 CRDT Hardening Tests (EntityId, VersionVector, OrSet, MoveTree TRASH) ---
+
+test "EntityId allocators are collision-free across 1000 concurrent editors and pack losslessly" {
+    let seen = Set.new<u64>()
+    for r in 1u32..=1000u32 {
+        let alloc = EntityAllocator.new(r)
+        assert alloc.replica() == r
+        for s in 1u32..=3u32 {
+            let id = alloc.next_id()
+            assert id.replica == r && id.seq == s
+            let packed = id.pack_u64()
+            assert EntityId.unpack_u64(packed) == id
+            assert seen.insert(packed)
+        }
+    }
+    assert seen.len() == 3000
+    let legacy = EntityId.from_legacy_u32(42u32)
+    assert legacy.replica == 0u32 && legacy.seq == 42u32
+    assert EntityId.unpack_u64(legacy.pack_u64()) == legacy
+}
+
+test "VersionVector collapses contiguous prefixes, coalesces out-of-order dots, and bounds memory" {
+    let vv = VersionVector.new()
+    // Deliver 500 contiguous ops for replica 1 -> zero pending OOO, single frontier entry!
+    for s in 1u64..=500u64 {
+        assert vv.observe(Dot.new(1u32, s))
+        assert !vv.observe(Dot.new(1u32, s))
+    }
+    assert vv.get(1u32) == 500u64
+    assert vv.replica_count() == 1
+    assert vv.pending_ooo_count() == 0
+
+    // Deliver out-of-order ops 503, 502, then gap-filler 501 -> collapses cleanly to 503!
+    assert vv.observe(Dot.new(1u32, 503u64))
+    assert vv.observe(Dot.new(1u32, 502u64))
+    assert !vv.observe(Dot.new(1u32, 502u64))
+    assert vv.get(1u32) == 500u64
+    assert vv.pending_ooo_count() == 2
+    assert vv.contains(Dot.new(1u32, 503u64))
+    assert !vv.contains(Dot.new(1u32, 501u64))
+
+    assert vv.observe(Dot.new(1u32, 501u64))
+    assert vv.get(1u32) == 503u64
+    assert vv.pending_ooo_count() == 0
+
+    // Hostile gap flood (> MAX_OOO_PER_REPLICA) stays strictly bounded!
+    for k in 0u64..400u64 {
+        let _ = vv.observe(Dot.new(2u32, 1000u64 + k * 2u64))
+    }
+    assert vv.pending_ooo_count() <= MAX_OOO_PER_REPLICA
+}
+
+test "OrLinkSet satisfies true add-wins convergence under concurrent connect/disconnect and out-of-order delivery" {
+    let base_dot = Dot.new(1u32, 1u64)
+    let key = pack_pair(3u32, 7u32)
+    assert unpack_pair(key) == (3u32, 7u32)
+    let a = OrLinkSet.new()
+    let b = OrLinkSet.new()
+    assert a.add(key, base_dot)
+    assert b.add(key, base_dot)
+
+    // Replica A observes base_dot and removes key; Replica B concurrently re-adds key with a fresh dot!
+    let obs = a.observed_dots(key)
+    assert a.remove_dots(key, obs)
+    assert !a.contains(key)
+
+    let fresh_dot = Dot.new(2u32, 2u64)
+    assert b.add(key, fresh_dot)
+
+    // Merging in either order MUST preserve key (add-wins!).
+    let m1 = OrLinkSet.merge(a, b)
+    let m2 = OrLinkSet.merge(b, a)
+    assert OrLinkSet.eq_state(m1, m2)
+    assert m1.contains(key)
+    assert m1.observed_dots(key) == [fresh_dot]
+
+    // Out-of-order: remove_dot arrives BEFORE add(dot) -> add MUST be suppressed!
+    let ooo = OrLinkSet.new()
+    assert ooo.remove_dot(9u64, Dot.new(5u32, 10u64))
+    assert !ooo.add(9u64, Dot.new(5u32, 10u64))
+    assert !ooo.contains(9u64)
+}
+
+test "OrLinkSet semilattice laws (associativity, commutativity, idempotence) fuzz" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sets: Vec<OrLinkSet> = [OrLinkSet.new(), OrLinkSet.new(), OrLinkSet.new()]
+    for s_idx in 0u64..3u64 {
+        let ops = t.uint_span(2, 12)
+        for _ in 0..ops {
+            let elem = t.uint_span(1, 4)
+            let dot = Dot.new(t.uint_span(1, 3).to_u32(), t.uint_span(1, 5))
+            if t.bool() {
+                let _ = sets[s_idx].add(elem, dot)
+            } else {
+                let _ = sets[s_idx].remove_dot(elem, dot)
+            }
+        }
+    }
+    let a = sets[0].clone_set()
+    let b = sets[1].clone_set()
+    let c = sets[2].clone_set()
+
+    assert OrLinkSet.eq_state(OrLinkSet.merge(a, a), a)
+    assert OrLinkSet.eq_state(OrLinkSet.merge(a, b), OrLinkSet.merge(b, a))
+    assert OrLinkSet.eq_state(OrLinkSet.merge(OrLinkSet.merge(a, b), c), OrLinkSet.merge(a, OrLinkSet.merge(b, c)))
+}
+
+test "MoveTree delete-as-move to TRASH sentinel handles concurrent move-vs-delete without orphan resurrection" {
+    let init1 = MoveOp.new(Hlc.new(1, 0, 1), 1u32, ROOT, 0)
+    let init2 = MoveOp.new(Hlc.new(2, 0, 1), 2u32, 1u32, 0) // 2 is child of 1
+    // Replica A deletes parent 1 (moves 1 -> TRASH at t=10).
+    let del_parent = MoveOp.delete(Hlc.new(10, 0, 1), 1u32, 0)
+    // Replica B concurrently rescues child 2 to ROOT at t=12.
+    let rescue_child = MoveOp.new(Hlc.new(12, 0, 2), 2u32, ROOT, 0)
+    // Hostile attempt to move TRASH itself must be ignored!
+    let bad_trash = MoveOp.new(Hlc.new(15, 0, 3), TRASH, ROOT, 0)
+
+    let a = MoveTree.new()
+    for op in [init1, init2, del_parent, rescue_child, bad_trash] {
+        let _ = a.apply_op(op)
+    }
+    let b = MoveTree.new()
+    for op in [bad_trash, rescue_child, del_parent, init2, init1] {
+        let _ = b.apply_op(op)
+    }
+
+    assert !a.has_cycle() && !b.has_cycle()
+    assert a.eq_structure(b)
+    assert a.is_trashed(1u32)
+    assert !a.is_live(1u32)
+    assert !a.is_trashed(2u32)
+    assert a.is_live(2u32)
+    assert a.parent_of(TRASH) is .None
+
+    // Compacting log before t=12 shrinks log while keeping materialized tree intact.
+    let dropped = a.compact_before(Hlc.new(12, 0, 0))
+    assert dropped == 3
+    assert a.eq_structure(b)
+    assert a.is_trashed(1u32) && a.is_live(2u32)
+}

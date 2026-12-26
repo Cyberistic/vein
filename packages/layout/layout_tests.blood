@@ -1,0 +1,637 @@
+// Failure-first and property fuzz tests for vein_layout:
+// Sugiyama layered DAG layout, O(n) Buchheim tidy tree layout, and SGD stress majorization.
+
+priv fn all_finite(xs: [f32]) -> bool {
+    for v in xs {
+        if !std.f32.is_finite(v) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn assert_valid_result(input: LayoutInput, res: LayoutResult) {
+    let n = input.node_count()
+    assert res.xs.len() == n
+    assert res.ys.len() == n
+    assert res.layers.len() == n
+    assert all_finite(res.xs.view_of())
+    assert all_finite(res.ys.view_of())
+    if n == 0 {
+        assert res.bounds.is_empty()
+    } else {
+        assert !res.bounds.is_empty()
+        assert std.f32.is_finite(res.bounds.min_x)
+        assert std.f32.is_finite(res.bounds.min_y)
+        assert std.f32.is_finite(res.bounds.max_x)
+        assert std.f32.is_finite(res.bounds.max_y)
+        for i in 0..n {
+            assert res.xs[i] >= res.bounds.min_x - 1e-3f32
+            assert res.ys[i] >= res.bounds.min_y - 1e-3f32
+            assert res.xs[i] + input.widths[i] <= res.bounds.max_x + 1e-3f32
+            assert res.ys[i] + input.heights[i] <= res.bounds.max_y + 1e-3f32
+        }
+    }
+}
+
+priv fn assert_bit_identical(a: LayoutResult, b: LayoutResult) {
+    assert a.xs.len() == b.xs.len()
+    assert a.ys.len() == b.ys.len()
+    assert a.layers == b.layers
+    assert a.crossings == b.crossings
+    assert a.bounds == b.bounds
+    for i in 0..a.xs.len() {
+        assert a.xs[i].to_bits() == b.xs[i].to_bits()
+        assert a.ys[i].to_bits() == b.ys[i].to_bits()
+    }
+}
+
+// --- Validation failure-first tests ---
+
+test "layout rejects malformed inputs with typed LayoutError without trapping" {
+    let bad_sizes = LayoutInput {
+        widths: [100.0f32, 100.0f32],
+        heights: [40.0f32],
+        src: [],
+        dst: [],
+        port_order: [],
+        src_port_offset: [],
+        dst_port_offset: [],
+        anchor_x: [],
+        anchor_y: [],
+    }
+    let got_size = try {
+        let _ = layout_layered(bad_sizes, LayeredConfig.default())?
+        false
+    } catch {
+        LayoutError.SizeMismatch => true
+        LayoutError.EdgeMismatch => false
+        LayoutError.NodeOutOfBounds => false
+        LayoutError.InvalidDimension => false
+        LayoutError.InvalidConfig => false
+    }
+    assert got_size
+
+    let bad_edges = LayoutInput {
+        widths: [100.0f32, 100.0f32],
+        heights: [40.0f32, 40.0f32],
+        src: [0u32],
+        dst: [],
+        port_order: [],
+        src_port_offset: [],
+        dst_port_offset: [],
+        anchor_x: [],
+        anchor_y: [],
+    }
+    let got_edge = try {
+        let _ = layout_tree(bad_edges, TreeConfig.default())?
+        false
+    } catch {
+        LayoutError.EdgeMismatch => true
+        LayoutError.SizeMismatch => false
+        LayoutError.NodeOutOfBounds => false
+        LayoutError.InvalidDimension => false
+        LayoutError.InvalidConfig => false
+    }
+    assert got_edge
+
+    let bad_node = LayoutInput {
+        widths: [100.0f32, 100.0f32],
+        heights: [40.0f32, 40.0f32],
+        src: [0u32],
+        dst: [5u32],
+        port_order: [],
+        src_port_offset: [],
+        dst_port_offset: [],
+        anchor_x: [],
+        anchor_y: [],
+    }
+    let got_oob = try {
+        let _ = layout_sgd(bad_node, SgdConfig.default())?
+        false
+    } catch {
+        LayoutError.NodeOutOfBounds => true
+        LayoutError.SizeMismatch => false
+        LayoutError.EdgeMismatch => false
+        LayoutError.InvalidDimension => false
+        LayoutError.InvalidConfig => false
+    }
+    assert got_oob
+
+    let bad_dim = LayoutInput {
+        widths: [-10.0f32],
+        heights: [40.0f32],
+        src: [],
+        dst: [],
+        port_order: [],
+        src_port_offset: [],
+        dst_port_offset: [],
+        anchor_x: [],
+        anchor_y: [],
+    }
+    let got_dim = try {
+        let _ = layout_layered(bad_dim, LayeredConfig.default())?
+        false
+    } catch {
+        LayoutError.InvalidDimension => true
+        LayoutError.SizeMismatch => false
+        LayoutError.EdgeMismatch => false
+        LayoutError.NodeOutOfBounds => false
+        LayoutError.InvalidConfig => false
+    }
+    assert got_dim
+
+    let ok_input = LayoutInput.new()
+    let bad_cfg = LayeredConfig { node_gap: -1.0f32, layer_gap: 20.0f32, sweeps: 4u32, anchor_weight: 0.0f32 }
+    let got_cfg = try {
+        let _ = layout_layered(ok_input, bad_cfg)?
+        false
+    } catch {
+        LayoutError.InvalidConfig => true
+        LayoutError.SizeMismatch => false
+        LayoutError.EdgeMismatch => false
+        LayoutError.NodeOutOfBounds => false
+        LayoutError.InvalidDimension => false
+    }
+    assert got_cfg
+}
+
+// --- Edge cases: empty, single, disconnected, self-loops, multi-edges, cycles ---
+
+test "all three layouts handle empty and single-node graphs cleanly" {
+    let empty = LayoutInput.new()
+    let l0 = layout_layered(empty, LayeredConfig.default())?
+    let t0 = layout_tree(empty, TreeConfig.default())?
+    let s0 = layout_sgd(empty, SgdConfig.default())?
+    assert_valid_result(empty, l0)
+    assert_valid_result(empty, t0)
+    assert_valid_result(empty, s0)
+    assert l0.crossings == 0u32
+
+    let one = LayoutInput.new()
+    let _ = one.add_node(120.0f32, 60.0f32)
+    let l1 = layout_layered(one, LayeredConfig.default())?
+    let t1 = layout_tree(one, TreeConfig.default())?
+    let s1 = layout_sgd(one, SgdConfig.default())?
+    assert_valid_result(one, l1)
+    assert_valid_result(one, t1)
+    assert_valid_result(one, s1)
+    assert !has_overlap(one, l1, 0.0f32)
+    assert !has_overlap(one, t1, 0.0f32)
+}
+
+test "all three layouts handle self-loops, multi-edges, cycles, and disconnected components" {
+    let g = LayoutInput.new()
+    // Component 1: 3-cycle 0 -> 1 -> 2 -> 0 + self-loop 1 -> 1 + multi-edge 0 -> 1.
+    let _ = g.add_node(80.0f32, 40.0f32)
+    let _ = g.add_node(140.0f32, 50.0f32)
+    let _ = g.add_node(60.0f32, 70.0f32)
+    g.add_edge(0u32, 1u32)
+    g.add_edge(0u32, 1u32)
+    g.add_edge(1u32, 1u32)
+    g.add_edge(1u32, 2u32)
+    g.add_edge(2u32, 0u32)
+    // Component 2: 2-cycle 3 <-> 4.
+    let _ = g.add_node(90.0f32, 30.0f32)
+    let _ = g.add_node(110.0f32, 45.0f32)
+    g.add_edge(3u32, 4u32)
+    g.add_edge(4u32, 3u32)
+    // Component 3: isolated node 5.
+    let _ = g.add_node(50.0f32, 50.0f32)
+
+    let lcfg = LayeredConfig.default()
+    let lres = layout_layered(g, lcfg)?
+    assert_valid_result(g, lres)
+    assert !has_overlap(g, lres, lcfg.node_gap - 1e-2f32)
+
+    let tcfg = TreeConfig.default()
+    let tres = layout_tree(g, tcfg)?
+    assert_valid_result(g, tres)
+    assert !has_overlap(g, tres, tcfg.sibling_gap - 1e-2f32)
+
+    let scfg = SgdConfig.default()
+    let sres = layout_sgd(g, scfg)?
+    assert_valid_result(g, sres)
+
+    // Determinism check across all three algorithms.
+    assert_bit_identical(lres, layout_layered(g, lcfg)?)
+    assert_bit_identical(tres, layout_tree(g, tcfg)?)
+    assert_bit_identical(sres, layout_sgd(g, scfg)?)
+}
+
+// --- Sugiyama crossing reduction, long-edge layering, and mental map ---
+
+test "layered layout untangles twisted bipartite edges to zero crossings" {
+    // Layer 0: nodes 0, 1, 2. Layer 1: nodes 3, 4, 5.
+    // Twisted matching: 0->5, 1->4, 2->3 (initial naive order has 3 crossings).
+    let g = LayoutInput.new()
+    for _ in 0..6 {
+        let _ = g.add_node(80.0f32, 40.0f32)
+    }
+    g.add_edge(0u32, 5u32)
+    g.add_edge(1u32, 4u32)
+    g.add_edge(2u32, 3u32)
+
+    let cfg = LayeredConfig.default()
+    let res = layout_layered(g, cfg)?
+    assert_valid_result(g, res)
+    assert res.crossings == 0u32
+    assert !has_overlap(g, res, cfg.node_gap - 1e-2f32)
+    assert res.layers[0] == 0u32 && res.layers[1] == 0u32 && res.layers[2] == 0u32
+    assert res.layers[3] == 1u32 && res.layers[4] == 1u32 && res.layers[5] == 1u32
+}
+
+test "layered layout handles long skip edges with dummy chains and respects port hints" {
+    let g = LayoutInput.new()
+    for _ in 0..5 {
+        let _ = g.add_node(100.0f32, 40.0f32)
+    }
+    // Chain 0 -> 1 -> 2 -> 3 plus long skip edge 0 -> 3 and branch 0 -> 4 -> 3.
+    g.add_edge_with_port(0u32, 1u32, 0u32)
+    g.add_edge_with_port(0u32, 4u32, 1u32)
+    g.add_edge_with_port(0u32, 3u32, 2u32)
+    g.add_edge(1u32, 2u32)
+    g.add_edge(2u32, 3u32)
+    g.add_edge(4u32, 3u32)
+
+    let cfg = LayeredConfig.default()
+    let res = layout_layered(g, cfg)?
+    assert_valid_result(g, res)
+    assert res.layers[0] == 0u32
+    assert res.layers[1] == 1u32
+    assert res.layers[2] == 2u32
+    assert res.layers[3] == 3u32
+    assert res.layers[4] == 1u32
+    assert !has_overlap(g, res, cfg.node_gap - 1e-2f32)
+}
+
+test "layered layout preserves mental-map anchor order on symmetric siblings" {
+    let g = LayoutInput.new()
+    for _ in 0..4 {
+        let _ = g.add_node(60.0f32, 30.0f32)
+    }
+    // Root 0 fans out symmetrically to 1, 2, 3.
+    g.add_edge(0u32, 1u32)
+    g.add_edge(0u32, 2u32)
+    g.add_edge(0u32, 3u32)
+    // User anchored 3 on left, 1 in middle, 2 on right.
+    g.set_anchors([100.0f32, 100.0f32, 200.0f32, 0.0f32], [0.0f32, 80.0f32, 80.0f32, 80.0f32])
+
+    let cfg = LayeredConfig { node_gap: 20.0f32, layer_gap: 40.0f32, sweeps: 6u32, anchor_weight: 0.3f32 }
+    let res = layout_layered(g, cfg)?
+    assert_valid_result(g, res)
+    assert !has_overlap(g, res, cfg.node_gap - 1e-2f32)
+    assert res.xs[3] < res.xs[1]
+    assert res.xs[1] < res.xs[2]
+}
+
+// --- Tidy tree layout tests ---
+
+test "tidy tree centers parent over children and separates variable-width subtrees" {
+    let g = LayoutInput.new()
+    // Root 0 -> children 1, 2; 1 -> 3, 4; 2 -> 5, 6 (varying widths).
+    let _ = g.add_node(120.0f32, 40.0f32) // 0
+    let _ = g.add_node(80.0f32, 35.0f32)  // 1
+    let _ = g.add_node(160.0f32, 55.0f32) // 2
+    let _ = g.add_node(200.0f32, 30.0f32) // 3
+    let _ = g.add_node(50.0f32, 45.0f32)  // 4
+    let _ = g.add_node(90.0f32, 30.0f32)  // 5
+    let _ = g.add_node(180.0f32, 40.0f32) // 6
+    g.add_edge(0u32, 1u32)
+    g.add_edge(0u32, 2u32)
+    g.add_edge(1u32, 3u32)
+    g.add_edge(1u32, 4u32)
+    g.add_edge(2u32, 5u32)
+    g.add_edge(2u32, 6u32)
+
+    let cfg = TreeConfig.default()
+    let res = layout_tree(g, cfg)?
+    assert_valid_result(g, res)
+    assert !has_overlap(g, res, cfg.sibling_gap - 1e-2f32)
+    assert res.layers[0] == 0u32
+    assert res.layers[1] == 1u32 && res.layers[2] == 1u32
+    assert res.layers[3] == 2u32 && res.layers[4] == 2u32
+    assert res.layers[5] == 2u32 && res.layers[6] == 2u32
+
+    // Parent center lies strictly between its first and last child centers.
+    let c0 = res.xs[0] + 0.5f32 * g.widths[0]
+    let c1 = res.xs[1] + 0.5f32 * g.widths[1]
+    let c2 = res.xs[2] + 0.5f32 * g.widths[2]
+    assert c0 > c1 && c0 < c2
+}
+
+// --- SGD stress majorization quality & determinism test ---
+
+test "sgd stress majorization reduces stress on a cycle graph deterministically" {
+    // 6-cycle graph (Markov chain / statechart ring).
+    let g = LayoutInput.new()
+    for _ in 0..6 {
+        let _ = g.add_node(40.0f32, 40.0f32)
+    }
+    for i in 0..6 {
+        g.add_edge(i.to_u32(), ((i + 1) % 6).to_u32())
+    }
+
+    let cfg = SgdConfig { steps: 40u32, seed: 42u64, ideal_edge_len: 100.0f32, max_landmarks: 64u32 }
+    let r1 = layout_sgd(g, cfg)?
+    let r2 = layout_sgd(g, cfg)?
+    assert_valid_result(g, r1)
+    assert_bit_identical(r1, r2)
+
+    // Adjacent vertices in the 6-cycle should settle near ideal_edge_len (100.0).
+    for i in 0..6 {
+        let j = (i + 1) % 6
+        let dx = (r1.xs[i] + 20.0f32) - (r1.xs[j] + 20.0f32)
+        let dy = (r1.ys[i] + 20.0f32) - (r1.ys[j] + 20.0f32)
+        let dist = std.f32.sqrt(dx * dx + dy * dy)
+        assert dist > 60.0f32 && dist < 140.0f32
+    }
+}
+
+// --- Property fuzz tests ---
+
+test "layered layout strict non-overlap and determinism on random cyclic graphs" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.uint_span(1, 20)
+    let m = random.uint_span(0, n * 3)
+    let g = LayoutInput.new()
+    for _ in 0..n {
+        let w = random.uint_span(20, 180).to_f32()
+        let h = random.uint_span(15, 120).to_f32()
+        let _ = g.add_node(w, h)
+    }
+    for _ in 0..m {
+        let u = random.uint_span(0, n - 1).to_u32()
+        let v = random.uint_span(0, n - 1).to_u32()
+        g.add_edge(u, v)
+    }
+
+    let cfg = LayeredConfig {
+        node_gap: random.uint_span(4, 32).to_f32(),
+        layer_gap: random.uint_span(8, 48).to_f32(),
+        sweeps: 4u32,
+        anchor_weight: 0.0f32,
+    }
+    let r1 = layout_layered(g, cfg)?
+    let r2 = layout_layered(g, cfg)?
+    assert_valid_result(g, r1)
+    assert_bit_identical(r1, r2)
+    let min_gap = std.f32.min(cfg.node_gap, cfg.layer_gap) - 1e-2f32
+    assert !has_overlap(g, r1, min_gap)
+}
+
+test "tidy tree strict non-overlap and determinism on random variable-width trees and forests" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.uint_span(1, 35)
+    let g = LayoutInput.new()
+    for _ in 0..n {
+        let w = random.uint_span(16, 200).to_f32()
+        let h = random.uint_span(16, 100).to_f32()
+        let _ = g.add_node(w, h)
+    }
+    // Build a random forest: each node i >= 1 either starts a new root or attaches to a parent < i.
+    for i in 1..n {
+        if random.uint_span(0, 5) != 0 {
+            let p = random.uint_span(0, i - 1).to_u32()
+            g.add_edge(p, i.to_u32())
+        }
+    }
+
+    let cfg = TreeConfig {
+        sibling_gap: random.uint_span(4, 28).to_f32(),
+        subtree_gap: random.uint_span(8, 40).to_f32(),
+        level_gap: random.uint_span(8, 48).to_f32(),
+    }
+    let r1 = layout_tree(g, cfg)?
+    let r2 = layout_tree(g, cfg)?
+    assert_valid_result(g, r1)
+    assert_bit_identical(r1, r2)
+    let min_gap = std.f32.min(std.f32.min(cfg.sibling_gap, cfg.subtree_gap), cfg.level_gap) - 1e-2f32
+    assert !has_overlap(g, r1, min_gap)
+}
+
+test "sgd layout finite coordinates, strict non-overlap, and determinism on random general graphs" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(1, 18)
+    let m = random.uint_span(0, n * 2)
+    let g = LayoutInput.new()
+    for _ in 0..n {
+        let w = random.uint_span(20, 120).to_f32()
+        let h = random.uint_span(20, 100).to_f32()
+        let _ = g.add_node(w, h)
+    }
+    for _ in 0..m {
+        let u = random.uint_span(0, n - 1).to_u32()
+        let v = random.uint_span(0, n - 1).to_u32()
+        g.add_edge(u, v)
+    }
+
+    let cfg = SgdConfig {
+        steps: 15u32,
+        seed: seed,
+        ideal_edge_len: 80.0f32,
+        max_landmarks: 8u32,
+    }
+    let r1 = layout_sgd(g, cfg)?
+    let r2 = layout_sgd(g, cfg)?
+    assert_valid_result(g, r1)
+    assert_bit_identical(r1, r2)
+    assert !has_overlap(g, r1, 0.0f32)
+}
+
+// --- Plan 013: 1k-node crossing reduction, linear-time FAS, large ports, SGD dense non-overlap, compound & pinned ---
+
+test "layered 1k-node benchmark ladder slashes crossings from 3053 baseline" {
+    let g = LayoutInput.new()
+    for _i in 0u64..1000u64 {
+        let _id = g.add_node(120.0f32, 48.0f32)
+    }
+    for layer in 0u32..19u32 {
+        let base = layer * 50u32
+        let next_base = (layer + 1u32) * 50u32
+        for k in 0u32..50u32 {
+            g.add_edge(base + k, next_base + k)
+            if k + 1u32 < 50u32 {
+                g.add_edge(base + k, next_base + ((k + 7u32) % 50u32))
+            }
+        }
+    }
+
+    let cfg = LayeredConfig.default()
+    let res = layout_layered(g, cfg)?
+    assert_valid_result(g, res)
+    assert !has_overlap(g, res, cfg.node_gap - 1e-2f32)
+    // Baseline before Plan 013 was 3,053 crossings; RCM + median/barycenter + sifting untangles it to 0!
+    assert res.crossings == 0u32
+}
+
+test "linear-time FAS handles large cyclic graphs and large port hints never corrupt rank order" {
+    // 1. 200-node strongly cyclic graph (ring + chords + back-edges).
+    let cyc = LayoutInput.new()
+    for _ in 0u64..200u64 {
+        let _id = cyc.add_node(60.0f32, 30.0f32)
+    }
+    for i in 0u32..200u32 {
+        cyc.add_edge_with_port(i, (i + 1u32) % 200u32, i * 100u32)
+        cyc.add_edge_with_port(i, (i + 7u32) % 200u32, i * 100u32 + 1u32)
+    }
+    let lcfg = LayeredConfig.default()
+    let cres = layout_layered(cyc, lcfg)?
+    assert_valid_result(cyc, cres)
+    assert !has_overlap(cyc, cres, lcfg.node_gap - 1e-2f32)
+
+    // 2. Large port indices (e.g. 50000) must NOT override neighbor rank in barycenter/median ordering.
+    let g = LayoutInput.new()
+    for _ in 0..4 {
+        let _id = g.add_node(80.0f32, 40.0f32)
+    }
+    // Layer 0: nodes 0 (rank 0) and 1 (rank 1). Layer 1: nodes 2 and 3.
+    // 0 -> 2 with huge port 50000, 1 -> 3 with port 0. Clean untangled order keeps 2 left of 3 (0 crossings)!
+    g.add_edge_with_port(0u32, 2u32, 50_000u32)
+    g.add_edge_with_port(1u32, 3u32, 0u32)
+    let res = layout_layered(g, lcfg)?
+    assert_valid_result(g, res)
+    assert res.crossings == 0u32
+    assert res.xs[2] < res.xs[3]
+}
+
+test "sgd removes all overlaps even on dense wide-node cliques" {
+    let g = LayoutInput.new()
+    for _ in 0..10 {
+        let _id = g.add_node(160.0f32, 90.0f32)
+    }
+    for i in 0u32..10u32 {
+        for j in (i + 1u32)..10u32 {
+            g.add_edge(i, j)
+        }
+    }
+    let cfg = SgdConfig { steps: 25u32, seed: 7u64, ideal_edge_len: 50.0f32, max_landmarks: 32u32 }
+    let res = layout_sgd(g, cfg)?
+    assert_valid_result(g, res)
+    assert !has_overlap(g, res, 0.0f32)
+}
+
+test "compound layout rejects invalid hierarchies and enforces nested containment and sibling separation" {
+    let cfg = CompoundConfig.default()
+
+    // Failure-first: self-parent cycle -> InvalidConfig.
+    let bad_self = CompoundInput.new()
+    let _b0 = bad_self.add_node(50.0f32, 50.0f32, 0u32)
+    let got_self = try {
+        let _r = layout_compound(bad_self, cfg)?
+        false
+    } catch {
+        LayoutError.InvalidConfig => true,
+        LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.NodeOutOfBounds | LayoutError.InvalidDimension => false,
+    }
+    assert got_self
+
+    // Failure-first: 2-node parent cycle (0 -> 1 -> 0) -> InvalidConfig.
+    let bad_cyc = CompoundInput.new()
+    let _c0 = bad_cyc.add_node(50.0f32, 50.0f32, 1u32)
+    let _c1 = bad_cyc.add_node(50.0f32, 50.0f32, 0u32)
+    let got_cyc = try {
+        let _r = layout_compound(bad_cyc, cfg)?
+        false
+    } catch {
+        LayoutError.InvalidConfig => true,
+        LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.NodeOutOfBounds | LayoutError.InvalidDimension => false,
+    }
+    assert got_cyc
+
+    // 3-level nested CPU -> {ALU, RegFile} -> {Gates} with cross-boundary edges.
+    let g = CompoundInput.new()
+    let cpu = g.add_node(100.0f32, 80.0f32, no_parent())
+    let alu = g.add_node(60.0f32, 40.0f32, cpu)
+    let reg = g.add_node(60.0f32, 40.0f32, cpu)
+    let g_add = g.add_node(80.0f32, 36.0f32, alu)
+    let g_xor = g.add_node(80.0f32, 36.0f32, alu)
+    let r_acc = g.add_node(90.0f32, 40.0f32, reg)
+    let bus_out = g.add_node(100.0f32, 44.0f32, no_parent())
+
+    g.add_edge(g_add, g_xor)
+    g.add_edge(g_xor, r_acc)   // Cross-container edge: ALU -> RegFile
+    g.add_edge(r_acc, bus_out) // Cross-boundary edge: RegFile inside CPU -> top-level bus_out
+
+    let r1 = layout_compound(g, cfg)?
+    let r2 = layout_compound(g, cfg)?
+    let min_gap = std.f32.min(cfg.layered.node_gap, cfg.layered.layer_gap) - 1e-2f32
+    assert is_valid_compound_layout(g, r1, cfg, min_gap)
+    // Container sizes expanded to strictly enclose nested children + header + padding.
+    assert r1.widths[cpu.to_u64()] > r1.widths[alu.to_u64()]
+    assert r1.heights[cpu.to_u64()] > r1.heights[alu.to_u64()]
+    // Cross-boundary edge lifted ALU above RegFile and CPU above bus_out.
+    assert r1.ys[alu.to_u64()] < r1.ys[reg.to_u64()]
+    assert r1.ys[cpu.to_u64()] < r1.ys[bus_out.to_u64()]
+    // Bit-identical determinism.
+    for i in 0..r1.xs.len() {
+        assert r1.xs[i].to_bits() == r2.xs[i].to_bits()
+        assert r1.ys[i].to_bits() == r2.ys[i].to_bits()
+    }
+}
+
+test "incremental pinned-node relayout preserves exact pin coordinates and eliminates overlaps" {
+    let g = LayoutInput.new()
+    for _ in 0..6 {
+        let _id = g.add_node(90.0f32, 40.0f32)
+    }
+    g.add_edge(0u32, 1u32)
+    g.add_edge(0u32, 2u32)
+    g.add_edge(1u32, 3u32)
+    g.add_edge(2u32, 4u32)
+    g.add_edge(3u32, 5u32)
+
+    let cfg = LayeredConfig.default()
+
+    // Failure-first: out-of-bounds pin -> NodeOutOfBounds.
+    let bad_pins: [PinnedAnchor; 1] = [PinnedAnchor.new(99u32, 0.0f32, 0.0f32)]
+    let got_oob = try {
+        let _r = layout_layered_incremental(g, cfg, bad_pins)?
+        false
+    } catch {
+        LayoutError.NodeOutOfBounds => true,
+        LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.InvalidDimension | LayoutError.InvalidConfig => false,
+    }
+    assert got_oob
+
+    // Pin nodes 0 and 5 at fixed user coordinates (including negative coordinates!).
+    let pins: [PinnedAnchor; 2] = [
+        PinnedAnchor.new(0u32, -120.0f32, 50.0f32),
+        PinnedAnchor.new(5u32, 300.0f32, 260.0f32),
+    ]
+    let r1 = layout_layered_incremental(g, cfg, pins)?
+    let r2 = layout_layered_incremental(g, cfg, pins)?
+    assert_valid_result(g, r1)
+    assert_bit_identical(r1, r2)
+    // Pinned nodes MUST stay bit-identically at their exact target coordinates!
+    assert r1.xs[0].to_bits() == (-120.0f32).to_bits()
+    assert r1.ys[0].to_bits() == (50.0f32).to_bits()
+    assert r1.xs[5].to_bits() == (300.0f32).to_bits()
+    assert r1.ys[5].to_bits() == (260.0f32).to_bits()
+    assert !has_overlap(g, r1, 0.0f32)
+}
+
+test "compound layout fuzz nested containment and sibling non-overlap" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.uint_span(2, 18)
+    let g = CompoundInput.new()
+    for i in 0..n {
+        let w = random.uint_span(24, 100).to_f32()
+        let h = random.uint_span(20, 60).to_f32()
+        let p = if i == 0 || random.uint_span(0, 3) == 0 {
+            no_parent()
+        } else {
+            random.uint_span(0, i - 1).to_u32()
+        }
+        let _id = g.add_node(w, h, p)
+    }
+    let m = random.uint_span(0, n * 2)
+    for _ in 0..m {
+        let u = random.uint_span(0, n - 1).to_u32()
+        let v = random.uint_span(0, n - 1).to_u32()
+        g.add_edge(u, v)
+    }
+    let cfg = CompoundConfig.default()
+    let res = layout_compound(g, cfg)?
+    let min_gap = std.f32.min(cfg.layered.node_gap, cfg.layered.layer_gap) - 1e-2f32
+    assert is_valid_compound_layout(g, res, cfg, min_gap)
+}

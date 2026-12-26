@@ -1,0 +1,250 @@
+namespace vein.dsp
+
+// Failure-first and property fuzz tests for vein_dsp:
+// 1. Extreme/NaN/Inf cutoff, resonance, feedback, drive, and frequency inputs NEVER produce
+//    NaN/Inf or exceed [-1.0, 1.0].
+// 2. MIDI-to-Hz and PolyBLEP oscillators (Sine, Saw, Square, Triangle, Noise) produce finite
+//    non-silent waveforms with expected pitch/RMS properties.
+// 3. All 3 presets (ArterialAcidBass, BloodCathedralPad, CyberPulseArp) produce non-silent
+//    finite stereo audio on note_on and decay smoothly after note_off.
+// 4. @budget(max_heap_allocs: 0) on render_block_into (128-sample WebAudio block!).
+// 5. std.Tape fuzzer across random knob/note/patch sweeps proving strict [-1.0, 1.0] finiteness.
+
+priv fn assert_finite_bounded(xs: [f32]) -> bool {
+    for i in 0..xs.len() {
+        let v = xs[i]
+        if !std.f32.is_finite(v) || v < -1.0f32 || v > 1.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rms_of(xs: [f32]) -> f32 {
+    if xs.len() == 0 { return 0.0f32 }
+    let acc: f64 = 0.0
+    for i in 0..xs.len() {
+        let v = xs[i].to_f64()
+        acc += v * v
+    }
+    std.f64.sqrt(acc / xs.len().to_f64()).to_f32()
+}
+
+test "midi_to_hz and all PolyBLEP oscillator shapes stay finite and active" {
+    assert std.f32.abs(midi_to_hz(69.0f32) - 440.0f32) < 0.01f32
+    assert std.f32.abs(midi_to_hz(57.0f32) - 220.0f32) < 0.01f32
+    assert std.f32.is_finite(midi_to_hz(std.f32.NAN))
+    assert std.f32.is_finite(midi_to_hz(9999.0f32))
+
+    let shapes: [OscShape; 5] = [.Sine, .Saw, .Square, .Triangle, .Noise]
+    for si in 0..5u64 {
+        let osc = PolyBlepOsc.new(shapes[si], 12345u64 + si)
+        let buf: Vec<f32> = Vec.with_capacity<f32>(256)
+        for _ in 0..256u64 {
+            let s = osc.next_sample(440.0f32, DEFAULT_SAMPLE_RATE)
+            assert std.f32.is_finite(s) && s >= -1.5f32 && s <= 1.5f32
+            buf.push(s)
+        }
+        assert rms_of(buf) > 0.1f32
+    }
+}
+
+test "filter, overdrive, delay, and synth never produce NaN/Inf under hostile inputs" {
+    let f = LadderFilter.new()
+    for _ in 0..64u64 {
+        let y0 = f.process(std.f32.NAN, std.f32.INFINITY, 100.0f32, 0.0f32)
+        let y1 = f.process(1e20f32, -500.0f32, std.f32.NAN, std.f32.NEG_INFINITY)
+        assert std.f32.is_finite(y0) && y0 >= -1.0f32 && y0 <= 1.0f32
+        assert std.f32.is_finite(y1) && y1 >= -1.0f32 && y1 <= 1.0f32
+    }
+
+    assert std.f32.is_finite(blood_overdrive(std.f32.NAN, std.f32.INFINITY))
+    let od = blood_overdrive(500.0f32, 999.0f32)
+    assert std.f32.is_finite(od) && od >= -1.0f32 && od <= 1.0f32
+
+    let s = ModularSynth.from_preset(.ArterialAcidBass, DEFAULT_SAMPLE_RATE)
+    s.params.vcf_cutoff_hz = std.f32.INFINITY
+    s.params.vcf_resonance = 99.0f32
+    s.params.delay_feedback = 5.0f32
+    s.params.drive_amount = std.f32.NAN
+    s.params.master_gain = 100.0f32
+    s.note_on(36u8, std.f32.INFINITY)
+
+    let out_l: [f32; 128] = [0.0f32; 128]
+    let out_r: [f32; 128] = [0.0f32; 128]
+    for _ in 0..8u64 {
+        s.render_block_into(mut out_l, mut out_r)
+        assert assert_finite_bounded(out_l)
+        assert assert_finite_bounded(out_r)
+    }
+}
+
+test "all 3 synth presets produce non-silent bounded stereo audio and release cleanly" {
+    let presets: [SynthPreset; 3] = [.ArterialAcidBass, .BloodCathedralPad, .CyberPulseArp]
+    let notes: [u8; 3] = [36u8, 48u8, 60u8]
+
+    for pi in 0..3u64 {
+        let s = ModularSynth.from_preset(presets[pi], DEFAULT_SAMPLE_RATE)
+        s.note_on(notes[pi], 0.9f32)
+
+        let out_l: [f32; 128] = [0.0f32; 128]
+        let out_r: [f32; 128] = [0.0f32; 128]
+        let peak_rms: f32 = 0.0f32
+        // Render ~50 ms (20 blocks of 128 samples) so even slow pad attack rises cleanly.
+        for _ in 0..20u64 {
+            s.render_block_into(mut out_l, mut out_r)
+            assert assert_finite_bounded(out_l)
+            assert assert_finite_bounded(out_r)
+            let r = rms_of(out_l)
+            if r > peak_rms { peak_rms = r }
+        }
+        assert peak_rms > 0.02f32
+        assert s.last_rms() > 0.0f32
+
+        // Release note and verify ADSR transitions to Release cleanly.
+        s.note_off()
+        s.render_block_into(mut out_l, mut out_r)
+        assert assert_finite_bounded(out_l)
+        assert assert_finite_bounded(out_r)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_render_128(mut s: ModularSynth, mut out_l: [f32], mut out_r: [f32]) -> bool {
+    s.render_block_into(mut out_l, mut out_r)
+    assert_finite_bounded(out_l) && assert_finite_bounded(out_r)
+}
+
+test "render_block_into (128-sample WebAudio block) performs zero heap allocations" {
+    let s = ModularSynth.from_preset(.CyberPulseArp, DEFAULT_SAMPLE_RATE)
+    s.note_on(55u8, 0.85f32)
+    let out_l: [f32; 128] = [0.0f32; 128]
+    let out_r: [f32; 128] = [0.0f32; 128]
+
+    assert zero_alloc_render_128(mut s, mut out_l, mut out_r)
+    assert zero_alloc_render_128(mut s, mut out_l, mut out_r)
+    assert rms_of(out_l) > 0.01f32
+}
+
+priv fn draw_shape(mut t: std.Tape) -> OscShape {
+    match t.pick(5) {
+        0 => .Sine
+        1 => .Saw
+        2 => .Square
+        3 => .Triangle
+        _ => .Noise
+    }
+}
+
+priv fn draw_src_mod(mut t: std.Tape) -> SynthModule {
+    match t.pick(4) {
+        0 => .Lfo
+        1 => .Adsr
+        2 => .Vco2
+        _ => .Sub
+    }
+}
+
+priv fn draw_dst_param(mut t: std.Tape) -> ModTarget {
+    match t.pick(7) {
+        0 => .Vco1Pitch
+        1 => .Vco2Pitch
+        2 => .VcfCutoff
+        3 => .VcfResonance
+        4 => .DriveAmount
+        5 => .DelayMix
+        _ => .MasterAmp
+    }
+}
+
+test "fuzz ModularSynth across random knob, note, and patch sweeps stays strictly finite in [-1.0, 1.0]" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let preset = match t.pick(3) {
+        0 => SynthPreset.ArterialAcidBass
+        1 => SynthPreset.BloodCathedralPad
+        _ => SynthPreset.CyberPulseArp
+    }
+    let s = ModularSynth.from_preset(preset, DEFAULT_SAMPLE_RATE)
+    s.params.vco1_shape = draw_shape(mut t)
+    s.params.vco2_shape = draw_shape(mut t)
+    s.params.vcf_cutoff_hz = t.uint_span(10, 22000).to_f32()
+    s.params.vcf_resonance = t.uint_span(0, 150).to_f32() * 0.01f32
+    s.params.drive_amount = t.uint_span(1, 30).to_f32()
+    s.params.delay_feedback = t.uint_span(0, 120).to_f32() * 0.01f32
+    s.params.delay_mix = t.uint_span(0, 100).to_f32() * 0.01f32
+
+    s.clear_cables()
+    let n_cables = t.uint_span(0, 6)
+    for _ in 0..n_cables {
+        let amt = (t.uint_span(0, 200).to_i64() - 100).to_f32() * 0.01f32
+        let _ok = s.add_cable(PatchCable {
+            src_mod: draw_src_mod(mut t)
+            dst_param: draw_dst_param(mut t)
+            amount: amt
+        })
+    }
+
+    let out_l: [f32; 128] = [0.0f32; 128]
+    let out_r: [f32; 128] = [0.0f32; 128]
+    for step in 0..4u64 {
+        if step % 2 == 0 {
+            s.note_on(t.uint_span(24, 96).to_u8(), t.uint_span(10, 120).to_f32() * 0.01f32)
+        } else {
+            s.note_off()
+        }
+        s.render_block_into(mut out_l, mut out_r)
+        assert assert_finite_bounded(out_l)
+        assert assert_finite_bounded(out_r)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_abi_render_128(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> i32 {
+    dsp_render_block(handle, mut out_l, mut out_r)
+}
+
+test "vein_dsp WASM ABI handles lifecycle, invalid args, all 21 params, cables, and 0-alloc 128-frame render" {
+    assert dsp_create_sr(99i32, DEFAULT_SAMPLE_RATE) == 0u64
+    assert dsp_destroy(0u64) == DSP_E_HANDLE
+    assert dsp_get_rms(0u64) == 0.0f32
+    assert dsp_module_level(0u64, 0i32) == 0.0f32
+
+    let h = dsp_create_sr(0i32, 48000.0f32)
+    assert h != 0u64
+    assert dsp_load_preset(h, 99i32) == DSP_E_ARG
+    assert dsp_load_preset(h, 2i32) == DSP_OK
+    assert dsp_set_param(h, -1i32, 0.5f32) == DSP_E_ARG
+    assert dsp_set_param(h, 21i32, 0.5f32) == DSP_E_ARG
+
+    // Exercise all 21 parameter IDs cleanly.
+    let vals: [f32; 21] = [
+        1.0f32, 2.0f32, 0.12f32, 0.7f32, 0.4f32, 0.35f32, 0.0f32,
+        2.5f32, 1100.0f32, 0.65f32, 2200.0f32, 0.005f32, 0.2f32,
+        0.5f32, 0.15f32, 3.0f32, 0.15f32, 0.22f32, 0.35f32, 0.25f32, 0.85f32,
+    ]
+    for pid in 0i32..21i32 {
+        assert dsp_set_param(h, pid, vals[pid.to_u64()]) == DSP_OK
+    }
+
+    assert dsp_clear_cables(h) == DSP_OK
+    assert dsp_add_cable(h, 99i32, 0i32, 0.2f32) == DSP_E_ARG
+    assert dsp_add_cable(h, 3i32, 99i32, 0.2f32) == DSP_E_ARG
+    assert dsp_add_cable(h, 3i32, 2i32, 0.3f32) == DSP_OK
+    assert dsp_note_on(h, 48i32, 0.9f32) == DSP_OK
+
+    let out_l: [f32; 128] = [0.0f32; 128]
+    let out_r: [f32; 128] = [0.0f32; 128]
+    for _ in 0u64..4u64 {
+        assert zero_alloc_abi_render_128(h, mut out_l, mut out_r) == 128i32
+        assert assert_finite_bounded(out_l)
+        assert assert_finite_bounded(out_r)
+    }
+    assert dsp_get_rms(h) > 0.01f32
+    assert dsp_module_level(h, 8i32) > 0.01f32
+    assert dsp_module_level(h, 99i32) == 0.0f32
+    assert dsp_note_off(h) == DSP_OK
+    assert dsp_destroy(h) == DSP_OK
+    // Stale handle MUST be rejected after destroy!
+    assert dsp_destroy(h) == DSP_E_HANDLE
+    assert dsp_render_block(h, mut out_l, mut out_r) == DSP_E_HANDLE
+}

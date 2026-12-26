@@ -1,0 +1,221 @@
+namespace vein.cnn
+
+// Pure, zero-allocation CNN tensor and layer primitives operating on flat f32 slices.
+
+/// Typed errors returned by CNN tensor primitives and DigitCnn inference/inspection.
+@derive(Copy, Eq, Hash, Show)
+pub enum CnnError {
+    InvalidShape
+    InvalidInputLen { expected: u64, actual: u64 }
+    NonFiniteInput { index: u64 }
+    InvalidLayer(u8)
+    InvalidDigit(u8)
+}
+
+/// Dimensions of a valid 3x3 2D convolution layer.
+@derive(Copy, Eq, Hash, Show)
+pub struct Conv2dShape {
+    pub in_c: u32
+    pub out_c: u32
+    pub in_h: u32
+    pub in_w: u32
+}
+
+/// Dimensions of a stride-2 2x2 max-pooling layer.
+@derive(Copy, Eq, Hash, Show)
+pub struct Pool2dShape {
+    pub channels: u32
+    pub in_h: u32
+    pub in_w: u32
+}
+
+/// Dimensions of a fully-connected (dense) layer.
+@derive(Copy, Eq, Hash, Show)
+pub struct DenseShape {
+    pub in_dim: u32
+    pub out_dim: u32
+}
+
+/// Verify that every element in `xs` is finite (not NaN or Inf).
+pub fn validate_finite_f32(xs: [f32]) fails { CnnError } {
+    for i in 0..xs.len() {
+        if !std.f32.is_finite(xs[i]) {
+            fail .NonFiniteInput { index: i }
+        }
+    }
+}
+
+/// Multi-channel valid 3x3 2D convolution with bias and ReLU activation (zero allocations).
+/// Tensor layout: NCHW-without-N (`[c][y][x]`), weights `[oc][ic][ky][kx]`.
+pub fn conv2d_3x3_relu(
+    input: [f32],
+    weights: [f32],
+    bias: [f32],
+    shape: Conv2dShape,
+    mut out: [f32],
+) fails { CnnError } {
+    if shape.in_c == 0 || shape.out_c == 0 || shape.in_h < 3 || shape.in_w < 3 {
+        fail .InvalidShape
+    }
+    let ic_n = shape.in_c.to_u64()
+    let oc_n = shape.out_c.to_u64()
+    let ih = shape.in_h.to_u64()
+    let iw = shape.in_w.to_u64()
+    let oh = ih - 2
+    let ow = iw - 2
+
+    if input.len() != ic_n * ih * iw
+        || weights.len() != oc_n * ic_n * 9
+        || bias.len() != oc_n
+        || out.len() != oc_n * oh * ow
+    {
+        fail .InvalidShape
+    }
+
+    let in_plane = ih * iw
+    let out_plane = oh * ow
+    for oc in 0..oc_n {
+        let b = bias[oc]
+        let oc_w_base = oc * ic_n * 9
+        let oc_o_base = oc * out_plane
+        for y in 0..oh {
+            for x in 0..ow {
+                let acc: f32 = b
+                for ic in 0..ic_n {
+                    let in_base = ic * in_plane
+                    let w_base = oc_w_base + ic * 9
+                    for ky in 0..3u64 {
+                        let row_off = in_base + (y + ky) * iw + x
+                        let w_row = w_base + ky * 3
+                        acc += input[row_off] * weights[w_row]
+                            + input[row_off + 1] * weights[w_row + 1]
+                            + input[row_off + 2] * weights[w_row + 2]
+                    }
+                }
+                out[oc_o_base + y * ow + x] = if acc > 0.0f32 { acc } else { 0.0f32 }
+            }
+        }
+    }
+}
+
+/// Stride-2 2x2 max-pooling across all channels (zero allocations).
+pub fn maxpool_2x2(input: [f32], shape: Pool2dShape, mut out: [f32]) fails { CnnError } {
+    if shape.channels == 0 || shape.in_h < 2 || shape.in_w < 2
+        || (shape.in_h % 2) != 0 || (shape.in_w % 2) != 0
+    {
+        fail .InvalidShape
+    }
+    let ch = shape.channels.to_u64()
+    let ih = shape.in_h.to_u64()
+    let iw = shape.in_w.to_u64()
+    let oh = ih >> 1
+    let ow = iw >> 1
+    if input.len() != ch * ih * iw || out.len() != ch * oh * ow {
+        fail .InvalidShape
+    }
+
+    let in_plane = ih * iw
+    let out_plane = oh * ow
+    for c in 0..ch {
+        let ib = c * in_plane
+        let ob = c * out_plane
+        for y in 0..oh {
+            let r0 = ib + (y * 2) * iw
+            let r1 = r0 + iw
+            for x in 0..ow {
+                let x0 = x * 2
+                let v00 = input[r0 + x0]
+                let v01 = input[r0 + x0 + 1]
+                let v10 = input[r1 + x0]
+                let v11 = input[r1 + x0 + 1]
+                let m0 = if v00 >= v01 { v00 } else { v01 }
+                let m1 = if v10 >= v11 { v10 } else { v11 }
+                out[ob + y * ow + x] = if m0 >= m1 { m0 } else { m1 }
+            }
+        }
+    }
+}
+
+/// Fully-connected linear projection `out = W * input + bias` (zero allocations).
+pub fn dense_linear(
+    input: [f32],
+    weights: [f32],
+    bias: [f32],
+    shape: DenseShape,
+    mut out: [f32],
+) fails { CnnError } {
+    if shape.in_dim == 0 || shape.out_dim == 0 {
+        fail .InvalidShape
+    }
+    let id = shape.in_dim.to_u64()
+    let od = shape.out_dim.to_u64()
+    if input.len() != id || weights.len() != od * id || bias.len() != od || out.len() != od {
+        fail .InvalidShape
+    }
+
+    for o in 0..od {
+        let acc: f32 = bias[o]
+        let row = o * id
+        for i in 0..id {
+            acc += input[i] * weights[row + i]
+        }
+        out[o] = acc
+    }
+}
+
+/// Fully-connected linear projection followed by ReLU activation (zero allocations).
+pub fn dense_relu(
+    input: [f32],
+    weights: [f32],
+    bias: [f32],
+    shape: DenseShape,
+    mut out: [f32],
+) fails { CnnError } {
+    dense_linear(input, weights, bias, shape, mut out)?
+    for elem in mut out {
+        if elem < 0.0f32 {
+            elem = 0.0f32
+        }
+    }
+}
+
+/// Numerically-stable max-subtracted softmax returning the argmax class index (zero allocations).
+/// Rejects empty slices, mismatched output lengths, and any non-finite logit.
+pub fn softmax(logits: [f32], mut out: [f32]) -> u8 fails { CnnError } {
+    let n = logits.len()
+    if n == 0 || n > 256 || out.len() != n {
+        fail .InvalidShape
+    }
+    validate_finite_f32(logits)?
+
+    let max_v = logits[0]
+    for i in 1..n {
+        if logits[i] > max_v { max_v = logits[i] }
+    }
+
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let e = std.f32.exp(logits[i] - max_v)
+        out[i] = e
+        sum += e.to_f64()
+    }
+
+    if !std.f64.is_finite(sum) || sum <= 0.0 {
+        let uniform = (1.0 / n.to_f64()).to_f32()
+        for i in 0..n { out[i] = uniform }
+        return 0u8
+    }
+
+    let inv = 1.0 / sum
+    let best_idx: u8 = 0u8
+    let best_p: f32 = -1.0f32
+    for i in 0..n {
+        let p = (out[i].to_f64() * inv).to_f32()
+        out[i] = p
+        if p > best_p {
+            best_p = p
+            best_idx = i.to_u8()
+        }
+    }
+    best_idx
+}

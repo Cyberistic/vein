@@ -1,0 +1,103 @@
+namespace vein.cpu6502
+
+// Failure-first behavioral & fault-injection tests for the pure-Blood DoomCpu silicon raycaster.
+
+@overflow(wrap)
+priv fn checksum_vram(cpu: DoomCpu) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i = 0u64
+    while i < DOOM_VRAM_BYTES {
+        h = (h ^ cpu.vram_byte(i).to_u64()) * 1099511628211u64
+        i += 16u64
+    }
+    h
+}
+
+priv fn read_cycles(cpu: DoomCpu) -> u64 {
+    let c = 0u64
+    for b in 0u64..8u64 {
+        c = c | (cpu.telemetry_byte(b).to_u64() << (b * 8u64))
+    }
+    c
+}
+
+test "doom cpu renders non-blank E1M1 framebuffer and advances cycles cleanly" {
+    let cpu = DoomCpu.new()
+    cpu.step_frame(32u32, 0u8)
+    assert(read_cycles(cpu) > 1000u64)
+    let first_r = cpu.vram_byte(0u64)
+    let varied = false
+    for i in 0u64..1500u64 {
+        if cpu.vram_byte(i * 16u64) != first_r {
+            varied = true
+            break
+        }
+    }
+    assert(varied)
+    assert(cpu.telemetry_byte(56u64) != 2u8) // Clean silicon never floats Hi-Z
+}
+
+test "cutting physical pMOS transistor produces real Hi-Z and measurably alters DOOM VRAM" {
+    let clean = DoomCpu.new()
+    clean.step_frame(32u32, 0u8)
+    let clean_hash = checksum_vram(clean)
+
+    let faulted = DoomCpu.new()
+    // fault_mode = 3 physically cuts M0 pMOS in vein.exec.CmosNet
+    faulted.step_frame(32u32, 3u8)
+    let fault_hash = checksum_vram(faulted)
+    assert(faulted.telemetry_byte(57u64) == 1u8)
+    assert(fault_hash != clean_hash)
+
+    let recovered = DoomCpu.new()
+    recovered.step_frame(32u32, 3u8)
+    recovered.step_frame(32u32, 0u8)
+    assert(recovered.telemetry_byte(57u64) == 0u8)
+}
+
+test "ALU stuck-at faults corrupt framebuffer deterministically while keeping CPU trap-free" {
+    let a = DoomCpu.new()
+    a.step_frame(32u32, 0u8)
+    let b = DoomCpu.new()
+    b.step_frame(32u32, 1u8)
+    let c = DoomCpu.new()
+    c.step_frame(32u32, 2u8)
+    assert(checksum_vram(a) != checksum_vram(b))
+    assert(checksum_vram(a) != checksum_vram(c))
+}
+
+test "firing plasma shotgun decrements ammo and triggers muzzle recoil" {
+    let cpu = DoomCpu.new()
+    let ammo0 = cpu.telemetry_byte(49u64)
+    cpu.step_frame(16u32, 0u8) // bit4 = fire
+    assert(cpu.telemetry_byte(49u64) < ammo0)
+    assert(cpu.telemetry_byte(50u64) > 0u8)
+}
+
+test "bad apple shadow-art GPU buffer renders high-contrast silhouettes and glitches under CMOS cut" {
+    let clean = DoomCpu.new()
+    clean.step_frame(32u32, 0u8)
+    let has_black = false
+    let has_white = false
+    let i = 0u64
+    while i < BADAPPLE_VRAM_BYTES {
+        let r = clean.badapple_byte(i)
+        if r < 20u8 { has_black = true }
+        if r > 230u8 { has_white = true }
+        i += 16u64
+    }
+    assert(has_black && has_white)
+
+    let cut = DoomCpu.new()
+    cut.step_frame(32u32, 3u8)
+    let diff = false
+    let j = 0u64
+    while j < BADAPPLE_VRAM_BYTES {
+        if cut.badapple_byte(j) != clean.badapple_byte(j) {
+            diff = true
+            break
+        }
+        j += 16u64
+    }
+    assert(diff)
+}

@@ -1,0 +1,28 @@
+{
+  "name": "@vein/core",
+  "version": "0.1.0",
+  "description": "Zero-dependency headless TypeScript core wrapping @vein/wasm with shared zero-copy DrawListView contracts",
+  "type": "module",
+  "sideEffects": false,
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@vein/wasm": "0.1.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

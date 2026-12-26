@@ -1,0 +1,96 @@
+// 3D extruded node Archimedean buoyancy, fluid-slope slosh tilt, and wet meniscus solver.
+// Zero heap allocations; clamps tilt for text legibility and locks flat when edited.
+
+/// Maximum pitch or roll angle in radians (~12.6 deg) preserving 3D label legibility.
+pub const MAX_TILT_RAD: f32 = 0.22f32
+
+priv const BUOYANCY_GAIN: f32 = 1.0f32
+priv const TILT_GAIN: f32 = 1.0f32
+priv const INERTIA_AREA_COEFF: f32 = 0.00018f32
+
+/// 16 B `@repr(C)` per-node 3D buoyancy pose and wet capillary meniscus intensity.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NodeTilt3D {
+    pub z_heave: f32
+    pub pitch_x: f32
+    pub roll_y: f32
+    pub meniscus: f32
+}
+
+/// Calm flat 3D node pose with zero heave, zero tilt, and zero meniscus.
+pub fn NodeTilt3D.flat() -> NodeTilt3D {
+    NodeTilt3D { z_heave: 0.0f32, pitch_x: 0.0f32, roll_y: 0.0f32, meniscus: 0.0f32 }
+}
+
+/// Sample 4 corners of a node slab `(u0, v0)..(u1, v1)` in toroidal UV space to compute
+/// smooth Archimedean heave, right-handed fluid-slope pitch/roll, and capillary meniscus.
+/// `damping_factor` in `[0, 1]` scales mechanical heave/tilt toward `0` when focused/edited.
+pub fn sample_node_buoyancy(
+    field: BloodField,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    damping_factor: f32,
+) -> NodeTilt3D {
+    if !u0.is_finite() || !v0.is_finite() || !u1.is_finite() || !v1.is_finite() || !damping_factor.is_finite() {
+        return NodeTilt3D.flat()
+    }
+
+    let lo_u = std.f32.min(u0, u1)
+    let hi_u = std.f32.max(u0, u1)
+    let lo_v = std.f32.min(v0, v1)
+    let hi_v = std.f32.max(v0, v1)
+    let damp = std.f32.clamp(damping_factor, 0.0f32, 1.0f32)
+
+    let h_tl = sample_height(field, lo_u, lo_v)
+    let h_tr = sample_height(field, hi_u, lo_v)
+    let h_bl = sample_height(field, lo_u, hi_v)
+    let h_br = sample_height(field, hi_u, hi_v)
+    let h_avg = 0.25f32 * (h_tl + h_tr + h_bl + h_br)
+
+    let world_w = (hi_u - lo_u) * field.config.world_extent
+    let world_h = (hi_v - lo_v) * field.config.world_extent
+    let inertia = 1.0f32 / (1.0f32 + INERTIA_AREA_COEFF * world_w * world_h)
+
+    let (cgx, cgy) = sample_grad(field, 0.5f32 * (lo_u + hi_u), 0.5f32 * (lo_v + hi_v))
+    let slope_x = if world_w > 1e-4f32 {
+        0.5f32 * ((h_tr + h_br) - (h_tl + h_bl)) / world_w
+    } else {
+        cgx
+    }
+    let slope_y = if world_h > 1e-4f32 {
+        0.5f32 * ((h_bl + h_br) - (h_tl + h_tr)) / world_h
+    } else {
+        cgy
+    }
+
+    let raw_heave = std.f32.clamp(h_avg * BUOYANCY_GAIN * inertia, -MAX_HEIGHT, MAX_HEIGHT)
+    let raw_pitch = std.f32.clamp(std.f32.atan(slope_y) * TILT_GAIN * inertia, -MAX_TILT_RAD, MAX_TILT_RAD)
+    let raw_roll = std.f32.clamp(-std.f32.atan(slope_x) * TILT_GAIN * inertia, -MAX_TILT_RAD, MAX_TILT_RAD)
+
+    let w_avg = 0.25f32 * (
+        sample_wetness(field, lo_u, lo_v)
+        + sample_wetness(field, hi_u, lo_v)
+        + sample_wetness(field, lo_u, hi_v)
+        + sample_wetness(field, hi_u, hi_v)
+    )
+    let h_min = std.f32.min(std.f32.min(h_tl, h_tr), std.f32.min(h_bl, h_br))
+    let h_max = std.f32.max(std.f32.max(h_tl, h_tr), std.f32.max(h_bl, h_br))
+    let slosh = (h_max - h_min) * 0.5f32 + std.f32.abs(h_avg) * 0.25f32
+    let meniscus = std.f32.clamp(w_avg * 0.65f32 + slosh * 0.35f32, 0.0f32, 1.0f32)
+
+    NodeTilt3D {
+        z_heave: raw_heave * damp,
+        pitch_x: raw_pitch * damp,
+        roll_y: raw_roll * damp,
+        meniscus,
+    }
+}
+
+/// Convenience wrapper accepting a `vein_core.Aabb32` UV footprint.
+pub fn sample_node_buoyancy_aabb(field: BloodField, uv_box: Aabb32, damping_factor: f32) -> NodeTilt3D {
+    if uv_box.is_empty() { return NodeTilt3D.flat() }
+    sample_node_buoyancy(field, uv_box.min_x, uv_box.min_y, uv_box.max_x, uv_box.max_y, damping_factor)
+}

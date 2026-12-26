@@ -1,0 +1,150 @@
+name: Vein CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: vein-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.20"
+
+jobs:
+  blood-kernel:
+    name: Blood Kernel (25 Pkgs), MCP, Benchmarks & WASM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Blood toolchain (pinned) & WASM linker/optimizer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld binaryen
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" | BLOOD_VERSION="${BLOOD_VERSION}" sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version, zero unsafe, zero Three.js
+        run: |
+          blood --version
+          ! grep -rnE '^\s*unsafe\b|\bunsafe\s*\{' packages/
+          ! grep -rniE '"three"\s*:|"@types/three"\s*:|from\s+["'\'']three|import\s+["'\'']three' js/ apps/ examples/ --exclude-dir=node_modules --exclude-dir=dist
+
+      - name: Load, check, and lint Blood workspace (25 packages)
+        run: |
+          blood load .
+          blood check
+          blood lint
+
+      - name: Run full Blood test suite (313 tests)
+        run: blood test
+
+      - name: Run 64-seed property sweep (55 suites)
+        run: blood test --seeds 0:64
+
+      - name: Check, lint, and test apps/vein-mcp
+        run: |
+          WS=$(mktemp -d)
+          trap 'rm -rf "$WS"' EXIT
+          cp -R packages "$WS/packages"
+          mkdir -p "$WS/apps"
+          cp -R apps/vein-mcp "$WS/apps/vein-mcp"
+          printf 'Workspace {\n    members: ["packages/*", "apps/vein-mcp"]\n}\n' > "$WS/workspace.blood"
+          (
+            cd "$WS"
+            BLOOD_DB=/tmp/vein-db-mcp blood load .
+            BLOOD_DB=/tmp/vein-db-mcp blood check apps/vein-mcp/
+            BLOOD_DB=/tmp/vein-db-mcp blood lint apps/vein-mcp/
+            BLOOD_DB=/tmp/vein-db-mcp blood test apps/vein-mcp/
+          )
+
+      - name: Check & lint benchmarks package and Python tools
+        run: |
+          python3 -m py_compile benchmarks/run_paired.py benchmarks/compare.py
+          python3 benchmarks/compare.py --markdown >/dev/null
+          WS=$(mktemp -d)
+          trap 'rm -rf "$WS"' EXIT
+          cp -R packages "$WS/packages"
+          cp -R benchmarks "$WS/benchmarks"
+          printf 'Workspace {\n    members: ["packages/*", "benchmarks"]\n}\n' > "$WS/workspace.blood"
+          (
+            cd "$WS"
+            BLOOD_DB=/tmp/vein-db-bench blood load .
+            BLOOD_DB=/tmp/vein-db-bench blood check benchmarks/
+            BLOOD_DB=/tmp/vein-db-bench blood lint benchmarks/
+          )
+
+      - name: Build vein.wasm & vein-core.wasm
+        run: sh js/wasm/build-wasm.sh
+
+      - name: Upload built WASM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vein-wasm-dist
+          path: |
+            js/wasm/dist/vein.wasm
+            js/wasm/dist/vein-core.wasm
+            js/wasm/dist/vein-3d.wasm
+            js/wasm/sizes.json
+          retention-days: 7
+
+  typescript-apps:
+    name: 5 @vein/* SDKs, Apps & Examples (typecheck, test, build)
+    needs: blood-kernel
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download built WASM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: vein-wasm-dist
+          path: js/wasm
+
+      - name: Install apps/studio dependencies (provides tsc & @types/react for SDK checks)
+        run: |
+          cd apps/studio
+          if command -v nub >/dev/null 2>&1; then
+            nub install --frozen-lockfile || nub install
+          else
+            npm ci || npm install
+          fi
+
+      - name: Build, test & verify all 5 @vein/* packages (0 Three.js)
+        run: sh scripts/verify-packages.sh
+
+      - name: Repo-wide zero-Three.js guard
+        run: |
+          ! grep -rniE '"three"\s*:|"@types/three"\s*:|from\s+["'\'']three|import\s+["'\'']three' js/ apps/ examples/ --exclude-dir=node_modules --exclude-dir=dist
+
+      - name: Typecheck & build web apps, examples, and browser benchmark harness
+        run: |
+          set -euo pipefail
+          for dir in apps/studio apps/showcase examples/* benchmarks/browser; do
+            if [ -f "$dir/package.json" ]; then
+              echo "=== App $dir ==="
+              (
+                cd "$dir"
+                if command -v nub >/dev/null 2>&1; then
+                  if [ "$dir" != "apps/studio" ]; then nub install --frozen-lockfile || nub install; fi
+                  if grep -q '"typecheck"' package.json; then nub run typecheck; fi
+                  if grep -q '"build"' package.json; then nub run build; fi
+                else
+                  if [ "$dir" != "apps/studio" ]; then npm ci || npm install; fi
+                  if grep -q '"typecheck"' package.json; then npm run typecheck; fi
+                  if grep -q '"build"' package.json; then npm run build; fi
+                fi
+              )
+            fi
+          done

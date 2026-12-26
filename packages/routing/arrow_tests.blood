@@ -1,0 +1,148 @@
+// Failure-first and property fuzz tests for curve-chord arrowhead V-rotation
+// and KiCad-style wireless Tag Portal resolution.
+
+test "arrowhead rejects degenerate, zero-length, and non-finite paths without trapping or NaN" {
+    let empty_x: [f32; 0] = []
+    let empty_y: [f32; 0] = []
+    let g0 = compute_polyline_arrowhead(empty_x, empty_y, true, .Arrow, 2.0f32)
+    assert !g0.valid
+
+    let same_x: [f32; 2] = [10.0f32, 10.0f32]
+    let same_y: [f32; 2] = [20.0f32, 20.0f32]
+    let g1 = compute_polyline_arrowhead(same_x, same_y, true, .Arrow, 2.0f32)
+    assert !g1.valid
+
+    let nan_x: [f32; 2] = [0.0f32, std.f32.NAN]
+    let nan_y: [f32; 2] = [0.0f32, 10.0f32]
+    let g2 = compute_polyline_arrowhead(nan_x, nan_y, true, .Arrow, 2.0f32)
+    assert !g2.valid
+
+    let ok_x: [f32; 2] = [0.0f32, 100.0f32]
+    let ok_y: [f32; 2] = [0.0f32, 0.0f32]
+    let g_none = compute_polyline_arrowhead(ok_x, ok_y, true, .None, 2.0f32)
+    assert !g_none.valid
+}
+
+test "V-arrow wings rotate symmetrically by +/-30 deg around tip for any angle and direction" {
+    // Horizontal right-pointing arrow: tip=(100, 0), base=(100 - L, 0), wings symmetric in Y.
+    let xs: [f32; 2] = [0.0f32, 100.0f32]
+    let ys: [f32; 2] = [0.0f32, 0.0f32]
+    let end_h = compute_polyline_arrowhead(xs, ys, true, .Arrow, 2.0f32)
+    assert end_h.valid
+    assert std.f32.abs(end_h.tip_x - 100.0f32) < 1e-4f32
+    assert std.f32.abs(end_h.tip_y) < 1e-4f32
+    // Left and right wings have identical X < tip_x and opposite equal Y!
+    assert end_h.left_x < end_h.tip_x
+    assert std.f32.abs(end_h.left_x - end_h.right_x) < 1e-3f32
+    assert std.f32.abs(end_h.left_y + end_h.right_y) < 1e-3f32
+    let wing_l = std.f32.hypot(end_h.left_x - end_h.tip_x, end_h.left_y - end_h.tip_y)
+    let wing_r = std.f32.hypot(end_h.right_x - end_h.tip_x, end_h.right_y - end_h.tip_y)
+    assert std.f32.abs(wing_l - wing_r) < 1e-3f32
+    // Exact 30-degree half-angle -> |left_y| / wing_l == sin(30 deg) == 0.5
+    assert std.f32.abs(std.f32.abs(end_h.left_y) / wing_l - 0.5f32) < 1e-3f32
+
+    // Start arrowhead points backward along -X, wings have X > 0.
+    let start_h = compute_polyline_arrowhead(xs, ys, false, .Arrow, 2.0f32)
+    assert start_h.valid
+    assert start_h.left_x > start_h.tip_x && start_h.right_x > start_h.tip_x
+
+    // EdgeDirection presets map cleanly to start/end arrowheads.
+    let (ds, de) = EdgeDirection.Directed.arrowheads(.Arrow)
+    assert ds is .None && de is .Arrow
+    let (us, ue) = EdgeDirection.Undirected.arrowheads(.Arrow)
+    assert us is .None && ue is .None
+    let (bs, be) = EdgeDirection.Bidirectional.arrowheads(.Arrow)
+    assert bs is .Arrow && be is .Arrow
+    let (rs, re) = EdgeDirection.Reverse.arrowheads(.Arrow)
+    assert rs is .Arrow && re is .None
+}
+
+test "curve-chord cubic bezier arrowhead tracks curved approach tangent with zero heap allocs" {
+    let h = bench_bezier_arrowhead_zero_alloc(
+        0.0f32, 0.0f32,
+        40.0f32, -80.0f32,
+        120.0f32, -80.0f32,
+        160.0f32, 0.0f32,
+    )
+    assert h.valid
+    assert std.f32.abs(h.tip_x - 160.0f32) < 1e-4f32
+    assert std.f32.abs(h.tip_y - 0.0f32) < 1e-4f32
+    // Curve enters (160, 0) moving downward-right, so both V-wings lie above-left (y < 0).
+    assert h.left_y < 0.0f32 || h.right_y < 0.0f32
+    let wl = std.f32.hypot(h.left_x - h.tip_x, h.left_y - h.tip_y)
+    let wr = std.f32.hypot(h.right_x - h.tip_x, h.right_y - h.tip_y)
+    assert std.f32.abs(wl - wr) < 1e-2f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_bezier_arrowhead_zero_alloc(
+    x0: f32, y0: f32, cx0: f32, cy0: f32,
+    cx1: f32, cy1: f32, x1: f32, y1: f32,
+) -> ArrowheadGeometry {
+    compute_bezier_arrowhead(x0, y0, cx0, cy0, cx1, cy1, x1, y1, true, .Arrow, 2.0f32)
+}
+
+test "KiCad-style Tag Portal resolution resolves 1-to-N fanout, ignores empty/unmatched tags, and skips self-loops" {
+    let portals: [TagPortal; 6] = [
+        TagPortal { node_id: 1u32, port_idx: 0u16, role: .Output, tag: "CLK_100M" },
+        TagPortal { node_id: 2u32, port_idx: 0u16, role: .Input, tag: "CLK_100M" },
+        TagPortal { node_id: 3u32, port_idx: 1u16, role: .Input, tag: "CLK_100M" },
+        TagPortal { node_id: 4u32, port_idx: 0u16, role: .Output, tag: "ORPHAN" },
+        TagPortal { node_id: 5u32, port_idx: 0u16, role: .Output, tag: "" },
+        TagPortal { node_id: 5u32, port_idx: 0u16, role: .Input, tag: "" },
+    ]
+    let resolved = resolve_tag_portals(portals)
+    assert resolved.len() == 2u64
+    assert resolved[0].src_node == 1u32 && resolved[0].dst_node == 2u32 && resolved[0].tag == "CLK_100M"
+    assert !resolved[0].bidirectional
+    assert resolved[1].src_node == 1u32 && resolved[1].dst_node == 3u32 && resolved[1].dst_port == 1u16
+    assert !resolved[1].bidirectional
+}
+
+test "bidirectional Tag Portals resolve pairwise once as bidirectional and interop with output/input tags" {
+    let portals: [TagPortal; 4] = [
+        TagPortal { node_id: 1u32, port_idx: 0u16, role: .Bidirectional, tag: "DATA_BUS" },
+        TagPortal { node_id: 2u32, port_idx: 0u16, role: .Bidirectional, tag: "DATA_BUS" },
+        TagPortal { node_id: 3u32, port_idx: 0u16, role: .Input, tag: "DATA_BUS" },
+        TagPortal { node_id: 4u32, port_idx: 0u16, role: .Output, tag: "DATA_BUS" },
+    ]
+    let resolved = resolve_tag_portals(portals)
+    // Expected:
+    //  1 <-> 2 (1 bidirectional edge, NOT duplicated as 2->1!)
+    //  1 -> 3  (directed)
+    //  2 -> 3  (directed)
+    //  4 -> 1  (directed)
+    //  4 -> 2  (directed)
+    //  4 -> 3  (directed)
+    assert resolved.len() == 6u64
+    let bidir_count: u64 = 0u64
+    for i in 0..resolved.len() {
+        if resolved[i].bidirectional {
+            bidir_count += 1u64
+            assert resolved[i].src_node == 1u32 && resolved[i].dst_node == 2u32
+        }
+    }
+    assert bidir_count == 1u64
+}
+
+test "fuzz rotated V-arrowheads preserve exact wing symmetry and finite bounds across arbitrary angles" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let x0 = t.uint_span(0, 400).to_f32() - 200.0f32
+    let y0 = t.uint_span(0, 400).to_f32() - 200.0f32
+    let angle = (t.uint_span(0, 3600).to_f32() / 3600.0f32) * (2.0f32 * std.f32.PI)
+    let len = t.uint_span(4, 300).to_f32()
+    let sw = (t.uint_span(10, 60).to_f32()) / 10.0f32
+    let (s, c) = std.f32.sin_cos(angle)
+    let xs: [f32; 2] = [x0, x0 + c * len]
+    let ys: [f32; 2] = [y0, y0 + s * len]
+    let g = compute_polyline_arrowhead(xs, ys, true, .Arrow, sw)
+    assert g.valid
+    assert std.f32.is_finite(g.left_x) && std.f32.is_finite(g.left_y)
+    assert std.f32.is_finite(g.right_x) && std.f32.is_finite(g.right_y)
+    let wl = std.f32.hypot(g.left_x - g.tip_x, g.left_y - g.tip_y)
+    let wr = std.f32.hypot(g.right_x - g.tip_x, g.right_y - g.tip_y)
+    assert wl > 0.0f32 && std.f32.abs(wl - wr) < 1e-2f32
+    // Dot product between (left - tip) and (right - tip) == wl * wr * cos(60 deg) == 0.5 * wl * wr
+    let dot = (g.left_x - g.tip_x) * (g.right_x - g.tip_x) + (g.left_y - g.tip_y) * (g.right_y - g.tip_y)
+    assert std.f32.abs(dot / (wl * wr) - 0.5f32) < 1e-2f32
+}

@@ -1,0 +1,91 @@
+// Hybrid Logical Clock (HLC) with strict total order and monotonic tick/receive.
+
+/// Hybrid Logical Clock timestamp combining physical wall time, logical counter, and replica ID.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct Hlc {
+    pub wall_ms: u64
+    pub logical: u32
+    pub replica: u32
+}
+
+/// Strict total order on HLC timestamps: wall_ms, then logical, then replica.
+pub fn compare_hlc(a: Hlc, b: Hlc) -> Ordering {
+    if a.wall_ms < b.wall_ms {
+        .Less
+    } else if a.wall_ms > b.wall_ms {
+        .Greater
+    } else if a.logical < b.logical {
+        .Less
+    } else if a.logical > b.logical {
+        .Greater
+    } else if a.replica < b.replica {
+        .Less
+    } else if a.replica > b.replica {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn inc_logical(wall_ms: u64, logical: u32) -> (u64, u32) {
+    if logical < std.u32.MAX {
+        (wall_ms, logical + 1u32)
+    } else if wall_ms < std.u64.MAX {
+        (wall_ms + 1u64, 0u32)
+    } else {
+        (wall_ms, logical)
+    }
+}
+
+/// Construct an HLC timestamp directly.
+pub fn Hlc.new(wall_ms: u64, logical: u32, replica: u32) -> Hlc {
+    Hlc { wall_ms, logical, replica }
+}
+
+/// Construct an initial zeroed HLC for a replica.
+pub fn Hlc.zero(replica: u32) -> Hlc {
+    Hlc { wall_ms: 0u64, logical: 0u32, replica }
+}
+
+/// Advance the local clock for an outbound event, strictly increasing past its previous value.
+pub fn Hlc.tick(mut c: Hlc, now_ms: u64) -> Hlc {
+    if now_ms > c.wall_ms {
+        c.wall_ms = now_ms
+        c.logical = 0u32
+    } else {
+        let next = inc_logical(c.wall_ms, c.logical)
+        c.wall_ms = next.0
+        c.logical = next.1
+    }
+    c
+}
+
+/// Merge a remote timestamp into the local clock, strictly dominating both local and remote.
+pub fn Hlc.receive(mut c: Hlc, remote: Hlc, now_ms: u64) -> Hlc {
+    let old_wall = c.wall_ms
+    let old_log = c.logical
+    let next_wall = std.num.max(std.num.max(old_wall, remote.wall_ms), now_ms)
+    if next_wall == old_wall && next_wall == remote.wall_ms {
+        let next = inc_logical(next_wall, std.num.max(old_log, remote.logical))
+        c.wall_ms = next.0
+        c.logical = next.1
+    } else if next_wall == old_wall {
+        let next = inc_logical(next_wall, old_log)
+        c.wall_ms = next.0
+        c.logical = next.1
+    } else if next_wall == remote.wall_ms {
+        let next = inc_logical(next_wall, remote.logical)
+        c.wall_ms = next.0
+        c.logical = next.1
+    } else {
+        c.wall_ms = next_wall
+        c.logical = 0u32
+    }
+    c
+}
+
+/// Pure functional remote merge returning the updated local clock without discarding state.
+pub fn Hlc.receive_remote(c: Hlc, remote: Hlc, now_ms: u64) -> Hlc {
+    let local = c
+    local.receive(remote, now_ms)
+}

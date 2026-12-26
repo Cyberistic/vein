@@ -1,0 +1,244 @@
+// Core generational identity handles and slot allocator for Vein.
+
+/// Sentinel index reserved for invalid/null handles.
+pub const INVALID_INDEX: u32 = 0xFFFF_FFFF
+/// Maximum number of addressable slots in a HandleTable.
+pub const MAX_HANDLE_SLOTS: u32 = 0xFFFF_FFFE
+/// First generation assigned to newly allocated slots (0 is never live).
+pub const INITIAL_GEN: u32 = 1
+/// Maximum allocatable generation before a slot permanently retires.
+pub const MAX_GEN: u32 = 0xFFFF_FFFE
+/// Generation marker written to permanently retired slots.
+pub const RETIRED_GEN: u32 = 0xFFFF_FFFF
+
+/// Raw 64-bit generational handle backing typed graph identifiers.
+@derive(Copy, Eq, Hash, Show)
+pub struct Handle {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Construct a raw Handle from a slot index and generation counter.
+pub fn Handle.new(index: u32, gen: u32) -> Handle {
+    Handle { index, gen }
+}
+
+/// Pack a Handle into a 64-bit integer `(gen << 32) | index`.
+pub fn Handle.to_u64(h: Handle) -> u64 {
+    (h.gen.to_u64() << 32) | h.index.to_u64()
+}
+
+/// Unpack a 64-bit integer `(gen << 32) | index` into a Handle.
+pub fn Handle.from_u64(bits: u64) -> Handle {
+    Handle {
+        index: (bits & 0xFFFF_FFFFu64).to_u32(),
+        gen: (bits >> 32).to_u32(),
+    }
+}
+
+/// Generational handle identifying a node in a Vein graph store.
+@derive(Copy, Eq, Hash, Show)
+pub struct NodeId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle identifying a directed or undirected edge.
+@derive(Copy, Eq, Hash, Show)
+pub struct EdgeId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle identifying a typed port/pin on a node.
+@derive(Copy, Eq, Hash, Show)
+pub struct PortId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle identifying a hypergraph net connecting pins.
+@derive(Copy, Eq, Hash, Show)
+pub struct NetId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle identifying a pin incidence attaching a port to a net.
+@derive(Copy, Eq, Hash, Show)
+pub struct PinId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Generational handle identifying a reusable hierarchical cell definition.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellId {
+    pub index: u32
+    pub gen: u32
+}
+
+/// Construct a generational NodeId from an index and generation counter.
+pub fn node_id(index: u32, gen: u32) -> NodeId {
+    NodeId { index, gen }
+}
+
+/// Construct a generational EdgeId from an index and generation counter.
+pub fn edge_id(index: u32, gen: u32) -> EdgeId {
+    EdgeId { index, gen }
+}
+
+/// Construct a generational PortId from an index and generation counter.
+pub fn port_id(index: u32, gen: u32) -> PortId {
+    PortId { index, gen }
+}
+
+/// Construct a generational NetId from an index and generation counter.
+pub fn net_id(index: u32, gen: u32) -> NetId {
+    NetId { index, gen }
+}
+
+/// Construct a generational PinId from an index and generation counter.
+pub fn pin_id(index: u32, gen: u32) -> PinId {
+    PinId { index, gen }
+}
+
+/// Construct a generational CellId from an index and generation counter.
+pub fn cell_id(index: u32, gen: u32) -> CellId {
+    CellId { index, gen }
+}
+
+/// Wrap a raw Handle as a NodeId.
+pub fn NodeId.from_handle(h: Handle) -> NodeId { NodeId { index: h.index, gen: h.gen } }
+/// Convert a NodeId to a raw Handle.
+pub fn NodeId.to_handle(id: NodeId) -> Handle { Handle { index: id.index, gen: id.gen } }
+
+/// Wrap a raw Handle as an EdgeId.
+pub fn EdgeId.from_handle(h: Handle) -> EdgeId { EdgeId { index: h.index, gen: h.gen } }
+/// Convert an EdgeId to a raw Handle.
+pub fn EdgeId.to_handle(id: EdgeId) -> Handle { Handle { index: id.index, gen: id.gen } }
+
+/// Wrap a raw Handle as a PortId.
+pub fn PortId.from_handle(h: Handle) -> PortId { PortId { index: h.index, gen: h.gen } }
+/// Convert a PortId to a raw Handle.
+pub fn PortId.to_handle(id: PortId) -> Handle { Handle { index: id.index, gen: id.gen } }
+
+/// Wrap a raw Handle as a NetId.
+pub fn NetId.from_handle(h: Handle) -> NetId { NetId { index: h.index, gen: h.gen } }
+/// Convert a NetId to a raw Handle.
+pub fn NetId.to_handle(id: NetId) -> Handle { Handle { index: id.index, gen: id.gen } }
+
+/// Wrap a raw Handle as a PinId.
+pub fn PinId.from_handle(h: Handle) -> PinId { PinId { index: h.index, gen: h.gen } }
+/// Convert a PinId to a raw Handle.
+pub fn PinId.to_handle(id: PinId) -> Handle { Handle { index: id.index, gen: id.gen } }
+
+/// Wrap a raw Handle as a CellId.
+pub fn CellId.from_handle(h: Handle) -> CellId { CellId { index: h.index, gen: h.gen } }
+/// Convert a CellId to a raw Handle.
+pub fn CellId.to_handle(id: CellId) -> Handle { Handle { index: id.index, gen: id.gen } }
+
+/// Errors returned by HandleTable operations.
+@derive(Copy, Eq, Show)
+pub enum HandleError {
+    CapacityExceeded,
+}
+
+@derive(Copy)
+priv struct Slot {
+    priv gen: u32
+    priv live: bool
+}
+
+/// Generational slot allocator with free-list reuse and permanent retirement on wrap.
+pub struct HandleTable {
+    priv slots: Vec<Slot>
+    priv free_list: Vec<u32>
+    priv live_total: u64
+    priv retired_total: u64
+    priv initial_gen: u32
+    priv max_gen: u32
+}
+
+/// Create an empty HandleTable with default generation bounds.
+pub fn HandleTable.new() -> HandleTable {
+    HandleTable.with_gen_bounds(0, INITIAL_GEN, MAX_GEN)
+}
+
+/// Create an empty HandleTable with pre-reserved slot and free-list capacity.
+pub fn HandleTable.with_capacity(cap: u64) -> HandleTable {
+    HandleTable.with_gen_bounds(cap, INITIAL_GEN, MAX_GEN)
+}
+
+/// Create an empty HandleTable with explicit capacity and generation bounds.
+pub fn HandleTable.with_gen_bounds(cap: u64, initial_gen: u32, max_gen: u32) -> HandleTable
+    requires initial_gen >= 1u32 && initial_gen <= max_gen && max_gen <= MAX_GEN
+{
+    HandleTable {
+        slots: Vec.with_capacity<Slot>(cap),
+        free_list: Vec.with_capacity<u32>(cap),
+        live_total: 0,
+        retired_total: 0,
+        initial_gen,
+        max_gen,
+    }
+}
+
+/// Allocate a fresh handle, reusing a non-retired freed slot when available.
+pub fn HandleTable.allocate(mut t: HandleTable) -> Handle fails { HandleError } {
+    let popped = try t.free_list.pop()
+    if popped is .Ok(idx) {
+        let i = idx.to_u64()
+        let gen = t.slots[i].gen
+        t.slots[i] = Slot { gen, live: true }
+        t.live_total += 1
+        return Handle { index: idx, gen }
+    }
+    if t.slots.len() >= MAX_HANDLE_SLOTS.to_u64() {
+        fail .CapacityExceeded
+    }
+    let idx = t.slots.len().to_u32()
+    let gen = t.initial_gen
+    t.slots.push(Slot { gen, live: true })
+    t.live_total += 1
+    Handle { index: idx, gen }
+}
+
+/// Free a live handle, advancing its generation or permanently retiring on overflow.
+pub fn HandleTable.free(mut t: HandleTable, h: Handle) -> bool {
+    if !t.is_live(h) { return false }
+    let i = h.index.to_u64()
+    let cur = t.slots[i].gen
+    t.live_total -= 1
+    if cur >= t.max_gen {
+        t.slots[i] = Slot { gen: RETIRED_GEN, live: false }
+        t.retired_total += 1
+    } else {
+        t.slots[i] = Slot { gen: cur + 1u32, live: false }
+        t.free_list.push(h.index)
+    }
+    true
+}
+
+/// Return true if and only if the handle currently refers to a live slot.
+pub fn HandleTable.is_live(t: HandleTable, h: Handle) -> bool {
+    let i = h.index.to_u64()
+    if i >= t.slots.len() { return false }
+    let s = t.slots[i]
+    s.live && s.gen == h.gen
+}
+
+/// Resolve a live handle to its dense slot index, or `.None` if stale/invalid.
+pub fn HandleTable.resolve(t: HandleTable, h: Handle) -> Option<u32> {
+    if t.is_live(h) { .Some(h.index) } else { .None }
+}
+
+/// Number of currently live handles in the table.
+pub fn HandleTable.live_count(t: HandleTable) -> u64 {
+    t.live_total
+}
+
+/// Number of permanently retired slots whose generation reached `max_gen`.
+pub fn HandleTable.retired_count(t: HandleTable) -> u64 {
+    t.retired_total
+}

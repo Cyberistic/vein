@@ -1,0 +1,732 @@
+namespace vein.sync
+
+// Fail-closed binary VGP1 & VGP2 snapshot, segmented checkpoint, and WAL delta codecs.
+// Frame layout (all little-endian):
+//   [0..4]   magic "VGP1" or "VGP2"
+//   [4..6]   version: u16 (1 or 2)
+//   [6]      frame_kind: u8 (1=envelope, 2=snapshot, 3=vgp2_checkpoint, 4=vgp2_delta)
+//   [7]      flags: u8 (0)
+//   [8..12]  payload_len: u32
+//   [12..12+payload_len] payload bytes
+//   [12+payload_len..20+payload_len] FNV-1a/64 checksum over header + payload
+
+/// Binary VGP1 format version.
+pub const VGP_VERSION: u16 = 1
+/// Binary VGP2 segmented/delta checkpoint format version.
+pub const VGP2_VERSION: u16 = 2
+/// VGP frame kind tag for a WAL SyncEnvelope.
+pub const VGP_KIND_ENVELOPE: u8 = 1
+/// VGP frame kind tag for a columnar ReplicaState snapshot.
+pub const VGP_KIND_SNAPSHOT: u8 = 2
+/// VGP2 frame kind tag for a segmented checkpoint keyed by `(epoch, at_seq, doc_id, shard_id, cell)`.
+pub const VGP_KIND_CHECKPOINT_V2: u8 = 3
+/// VGP2 frame kind tag for a delta WAL batch keyed by `(epoch, at_seq, doc_id, shard_id, cell)`.
+pub const VGP_KIND_DELTA_V2: u8 = 4
+/// Maximum entry count accepted per table in a single snapshot/checkpoint (prevents OOM DoS).
+pub const MAX_SNAPSHOT_ENTRIES: u32 = 1_000_000
+
+priv const VGP_HEADER_LEN: u64 = 12
+priv const VGP_TRAILER_LEN: u64 = 8
+priv const OP_NODE_UPSERT: u8 = 1
+priv const OP_NODE_DELETE: u8 = 2
+priv const OP_PROP_SET: u8 = 3
+priv const OP_MOVE_PARENT: u8 = 4
+priv const OP_NET_CONNECT: u8 = 5
+priv const OP_NET_DISCONNECT: u8 = 6
+priv const OP_NODE_MOVE: u8 = 7
+priv const OP_NODE_RESIZE: u8 = 8
+priv const OP_NODE_SET_KIND: u8 = 9
+priv const OP_NET_CONNECT_DOT: u8 = 10
+priv const OP_NET_DISCONNECT_DOT: u8 = 11
+
+/// Authority, epoch, sequence, and spatial cell locator for VGP2 segmented checkpoints & deltas.
+@derive(Copy, Eq, Hash, Show)
+pub struct CheckpointMeta {
+    pub doc_id: u64
+    pub shard_id: u16
+    pub epoch: u32
+    pub at_seq: u64
+    pub cell: CellKey
+}
+
+/// Decoded VGP2 segmented checkpoint carrying metadata and restored CRDT state.
+pub struct Vgp2Checkpoint {
+    pub meta: CheckpointMeta
+    pub state: ReplicaState
+}
+
+/// Decoded VGP2 delta WAL batch carrying metadata and envelopes.
+pub struct Vgp2Delta {
+    pub meta: CheckpointMeta
+    pub envelopes: Vec<SyncEnvelope>
+}
+
+/// Deterministic FNV-1a/64 integrity hash.
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        h ^= bytes[i].to_u64()
+        h *= 0x100000001b3u64
+    }
+    h
+}
+
+priv fn push_hlc(mut buf: std.bytes.Bytes, ts: Hlc) {
+    buf.push_u64_le(ts.wall_ms)
+    buf.push_u32_le(ts.logical)
+    buf.push_u32_le(ts.replica)
+}
+
+priv fn push_dot(mut buf: std.bytes.Bytes, d: Dot) {
+    buf.push_u32_le(d.replica)
+    buf.push_u64_le(d.seq)
+}
+
+priv fn push_i32_le(mut buf: std.bytes.Bytes, v: i32) {
+    buf.push_u32_le(v.to_u32())
+}
+
+priv fn push_cell(mut buf: std.bytes.Bytes, c: CellKey) {
+    buf.push_byte(c.level)
+    push_i32_le(mut buf, c.x)
+    push_i32_le(mut buf, c.y)
+}
+
+priv fn push_meta(mut buf: std.bytes.Bytes, m: CheckpointMeta) {
+    buf.push_u64_le(m.doc_id)
+    buf.push_u16_le(m.shard_id)
+    buf.push_u32_le(m.epoch)
+    buf.push_u64_le(m.at_seq)
+    push_cell(mut buf, m.cell)
+}
+
+priv fn wrap_frame(magic: [u8], version: u16, frame_kind: u8, payload: [u8]) -> Vec<u8> {
+    let total = VGP_HEADER_LEN + payload.len() + VGP_TRAILER_LEN
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_bytes(magic)
+    buf.push_u16_le(version)
+    buf.push_byte(frame_kind)
+    buf.push_byte(0u8)
+    buf.push_u32_le(payload.len().to_u32())
+    buf.push_bytes(payload)
+    let csum = fnv1a_64(buf.view_of())
+    buf.push_u64_le(csum)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn push_envelope_body(mut p: std.bytes.Bytes, env: SyncEnvelope) {
+    p.push_u64_le(env.seq)
+    push_cell(mut p, env.cell)
+    push_hlc(mut p, env.ts)
+    match env.op {
+        .NodeUpsert { node_id, kind, x_bits, y_bits } => {
+            p.push_byte(OP_NODE_UPSERT)
+            p.push_u32_le(node_id)
+            p.push_u32_le(kind)
+            p.push_u64_le(x_bits)
+            p.push_u64_le(y_bits)
+        }
+        .NodeDelete { node_id } => {
+            p.push_byte(OP_NODE_DELETE)
+            p.push_u32_le(node_id)
+        }
+        .PropSet { node_id, prop_id, val_bits } => {
+            p.push_byte(OP_PROP_SET)
+            p.push_u32_le(node_id)
+            p.push_u32_le(prop_id)
+            p.push_u64_le(val_bits)
+        }
+        .MoveParent(m) => {
+            p.push_byte(OP_MOVE_PARENT)
+            push_hlc(mut p, m.ts)
+            p.push_u32_le(m.child)
+            p.push_u32_le(m.new_parent)
+            p.push_u64_le(m.meta)
+        }
+        .NetConnect { net_id, port_id } => {
+            p.push_byte(OP_NET_CONNECT)
+            p.push_u32_le(net_id)
+            p.push_u32_le(port_id)
+        }
+        .NetDisconnect { net_id, port_id } => {
+            p.push_byte(OP_NET_DISCONNECT)
+            p.push_u32_le(net_id)
+            p.push_u32_le(port_id)
+        }
+        .NodeMove { node_id, x_bits, y_bits } => {
+            p.push_byte(OP_NODE_MOVE)
+            p.push_u32_le(node_id)
+            p.push_u64_le(x_bits)
+            p.push_u64_le(y_bits)
+        }
+        .NodeResize { node_id, w_bits, h_bits } => {
+            p.push_byte(OP_NODE_RESIZE)
+            p.push_u32_le(node_id)
+            p.push_u64_le(w_bits)
+            p.push_u64_le(h_bits)
+        }
+        .NodeSetKind { node_id, kind } => {
+            p.push_byte(OP_NODE_SET_KIND)
+            p.push_u32_le(node_id)
+            p.push_u32_le(kind)
+        }
+        .NetConnectDot { net_id, port_id, dot } => {
+            p.push_byte(OP_NET_CONNECT_DOT)
+            p.push_u32_le(net_id)
+            p.push_u32_le(port_id)
+            push_dot(mut p, dot)
+        }
+        .NetDisconnectDot { net_id, port_id, dot } => {
+            p.push_byte(OP_NET_DISCONNECT_DOT)
+            p.push_u32_le(net_id)
+            p.push_u32_le(port_id)
+            push_dot(mut p, dot)
+        }
+    }
+}
+
+/// Encode a `SyncEnvelope` into a checksummed VGP1 binary frame.
+pub fn encode_envelope(env: SyncEnvelope) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(80)
+    push_envelope_body(mut p, env)
+    wrap_frame(b"VGP1", VGP_VERSION, VGP_KIND_ENVELOPE, p.view_of())
+}
+
+priv fn push_u8_col(mut p: std.bytes.Bytes, rows: [FieldU8Entry]) {
+    for i in 0..rows.len() {
+        let e = rows[i]
+        p.push_u32_le(e.node_id)
+        push_hlc(mut p, e.reg.ts)
+        p.push_byte(if e.reg.deleted { 1u8 } else { 0u8 })
+        if e.reg.value is .Some(v) {
+            p.push_byte(1u8)
+            p.push_byte(v)
+        } else {
+            p.push_byte(0u8)
+        }
+    }
+}
+
+priv fn push_u32_col(mut p: std.bytes.Bytes, rows: [FieldU32Entry]) {
+    for i in 0..rows.len() {
+        let e = rows[i]
+        p.push_u32_le(e.node_id)
+        push_hlc(mut p, e.reg.ts)
+        p.push_byte(if e.reg.deleted { 1u8 } else { 0u8 })
+        if e.reg.value is .Some(v) {
+            p.push_byte(1u8)
+            p.push_u32_le(v)
+        } else {
+            p.push_byte(0u8)
+        }
+    }
+}
+
+priv fn push_u64_col(mut p: std.bytes.Bytes, rows: [FieldU64Entry]) {
+    for i in 0..rows.len() {
+        let e = rows[i]
+        p.push_u32_le(e.node_id)
+        push_hlc(mut p, e.reg.ts)
+        p.push_byte(if e.reg.deleted { 1u8 } else { 0u8 })
+        if e.reg.value is .Some(v) {
+            p.push_byte(1u8)
+            p.push_u64_le(v)
+        } else {
+            p.push_byte(0u8)
+        }
+    }
+}
+
+priv fn push_state_columns(mut p: std.bytes.Bytes, st: ReplicaState) {
+    let alive = export_u8_cells(st.node_alive)
+    let kinds = export_u32_cells(st.node_kind)
+    let xs = export_u64_cells(st.node_x)
+    let ys = export_u64_cells(st.node_y)
+    let ws = export_u64_cells(st.node_w)
+    let hs = export_u64_cells(st.node_h)
+    let props = export_sorted_props(st)
+    let or_live = export_sorted_or_live(st)
+    let or_tombs = export_sorted_or_tombs(st)
+    let nets = export_sorted_nets(st)
+    let moves = export_sorted_moves(st)
+    let vv = export_vv(st)
+
+    // Keep alive count first at payload offset 0 (frame offset 12) for DoS count checks.
+    p.push_u32_le(alive.len().to_u32())
+    p.push_u32_le(kinds.len().to_u32())
+    p.push_u32_le(xs.len().to_u32())
+    p.push_u32_le(ys.len().to_u32())
+    p.push_u32_le(ws.len().to_u32())
+    p.push_u32_le(hs.len().to_u32())
+    p.push_u32_le(props.len().to_u32())
+    p.push_u32_le(or_live.len().to_u32())
+    p.push_u32_le(or_tombs.len().to_u32())
+    p.push_u32_le(nets.len().to_u32())
+    p.push_u32_le(moves.len().to_u32())
+    p.push_u32_le(vv.len().to_u32())
+
+    push_u8_col(mut p, alive)
+    push_u32_col(mut p, kinds)
+    push_u64_col(mut p, xs)
+    push_u64_col(mut p, ys)
+    push_u64_col(mut p, ws)
+    push_u64_col(mut p, hs)
+
+    for i in 0..props.len() {
+        let e = props[i]
+        p.push_u32_le(e.key.node_id)
+        p.push_u32_le(e.key.prop_id)
+        push_hlc(mut p, e.reg.ts)
+        p.push_byte(if e.reg.deleted { 1u8 } else { 0u8 })
+        if e.reg.value is .Some(v) {
+            p.push_byte(1u8)
+            p.push_u64_le(v)
+        } else {
+            p.push_byte(0u8)
+        }
+    }
+
+    for i in 0..or_live.len() {
+        p.push_u64_le(or_live[i].elem)
+        push_dot(mut p, or_live[i].dot)
+    }
+    for i in 0..or_tombs.len() {
+        push_dot(mut p, or_tombs[i])
+    }
+
+    for i in 0..nets.len() {
+        let e = nets[i]
+        p.push_u32_le(e.key.net_id)
+        p.push_u32_le(e.key.port_id)
+        push_hlc(mut p, e.reg.ts)
+        p.push_byte(if e.reg.deleted { 1u8 } else { 0u8 })
+        p.push_byte(if e.reg.value.is_some() { 1u8 } else { 0u8 })
+    }
+
+    for i in 0..moves.len() {
+        let m = moves[i]
+        push_hlc(mut p, m.ts)
+        p.push_u32_le(m.child)
+        p.push_u32_le(m.new_parent)
+        p.push_u64_le(m.meta)
+    }
+
+    for i in 0..vv.len() {
+        p.push_u32_le(vv[i].replica)
+        p.push_u64_le(vv[i].seq)
+    }
+}
+
+/// Encode a `ReplicaState` into a canonical, checksummed columnar VGP1 snapshot.
+pub fn encode_snapshot(st: ReplicaState) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(128)
+    push_state_columns(mut p, st)
+    wrap_frame(b"VGP1", VGP_VERSION, VGP_KIND_SNAPSHOT, p.view_of())
+}
+
+/// Encode a `VGP2` segmented checkpoint keyed by `(doc_id, shard_id, epoch, at_seq, cell)`.
+pub fn encode_vgp2_checkpoint(meta: CheckpointMeta, st: ReplicaState) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(160)
+    push_meta(mut p, meta)
+    push_state_columns(mut p, st)
+    wrap_frame(b"VGP2", VGP2_VERSION, VGP_KIND_CHECKPOINT_V2, p.view_of())
+}
+
+/// Encode a `VGP2` delta WAL batch keyed by `(doc_id, shard_id, epoch, at_seq, cell)`.
+pub fn encode_vgp2_delta(meta: CheckpointMeta, envs: [SyncEnvelope]) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(64 + envs.len() * 64)
+    push_meta(mut p, meta)
+    p.push_u32_le(envs.len().to_u32())
+    for i in 0..envs.len() {
+        push_envelope_body(mut p, envs[i])
+    }
+    wrap_frame(b"VGP2", VGP2_VERSION, VGP_KIND_DELTA_V2, p.view_of())
+}
+
+// Fail-closed cursor reader (every read checks bounds before indexing, zero traps).
+@derive(Copy)
+priv struct Cursor {
+    priv pos: u64
+    priv end: u64
+}
+
+priv fn read_u8(raw: [u8], mut c: Cursor) -> u8 fails { SyncError } {
+    if c.pos + 1 > c.end { fail .Truncated }
+    let v = raw[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn read_bool(raw: [u8], mut c: Cursor) -> bool fails { SyncError } {
+    let b = read_u8(raw, mut c)?
+    if b == 0u8 { false }
+    else if b == 1u8 { true }
+    else { fail .InvalidTag(b) }
+}
+
+priv fn read_u16(raw: [u8], mut c: Cursor) -> u16 fails { SyncError } {
+    if c.pos + 2 > c.end { fail .Truncated }
+    let v = std.bytes.load_u16_le(raw, c.pos)
+    c.pos += 2
+    v
+}
+
+priv fn read_u32(raw: [u8], mut c: Cursor) -> u32 fails { SyncError } {
+    if c.pos + 4 > c.end { fail .Truncated }
+    let v = std.bytes.load_u32_le(raw, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn read_i32(raw: [u8], mut c: Cursor) -> i32 fails { SyncError } {
+    if c.pos + 4 > c.end { fail .Truncated }
+    let v = std.bytes.load_i32_le(raw, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn read_u64(raw: [u8], mut c: Cursor) -> u64 fails { SyncError } {
+    if c.pos + 8 > c.end { fail .Truncated }
+    let v = std.bytes.load_u64_le(raw, c.pos)
+    c.pos += 8
+    v
+}
+
+priv fn read_hlc(raw: [u8], mut c: Cursor) -> Hlc fails { SyncError } {
+    let wall_ms = read_u64(raw, mut c)?
+    let logical = read_u32(raw, mut c)?
+    let replica = read_u32(raw, mut c)?
+    Hlc.new(wall_ms, logical, replica)
+}
+
+priv fn read_dot(raw: [u8], mut c: Cursor) -> Dot fails { SyncError } {
+    let replica = read_u32(raw, mut c)?
+    let seq = read_u64(raw, mut c)?
+    Dot.new(replica, seq)
+}
+
+priv fn read_cell(raw: [u8], mut c: Cursor) -> CellKey fails { SyncError } {
+    let level = read_u8(raw, mut c)?
+    let cx = read_i32(raw, mut c)?
+    let cy = read_i32(raw, mut c)?
+    CellKey.new(level, cx, cy)
+}
+
+priv fn read_meta(raw: [u8], mut c: Cursor) -> CheckpointMeta fails { SyncError } {
+    let doc_id = read_u64(raw, mut c)?
+    let shard_id = read_u16(raw, mut c)?
+    let epoch = read_u32(raw, mut c)?
+    let at_seq = read_u64(raw, mut c)?
+    let cell = read_cell(raw, mut c)?
+    CheckpointMeta { doc_id, shard_id, epoch, at_seq, cell }
+}
+
+priv fn verify_header(
+    raw: [u8],
+    magic3: u8,
+    expected_version: u16,
+    expected_kind: u8,
+) -> Cursor fails { SyncError } {
+    if raw.len() < VGP_HEADER_LEN + VGP_TRAILER_LEN {
+        fail .Truncated
+    }
+    if raw[0] != 'V' || raw[1] != 'G' || raw[2] != 'P' || raw[3] != magic3 {
+        fail .BadMagic
+    }
+    let body_end = raw.len() - VGP_TRAILER_LEN
+    let payload_len = std.bytes.load_u32_le(raw, 8).to_u64()
+    if VGP_HEADER_LEN + payload_len != body_end {
+        fail .Truncated
+    }
+    let expected_csum = std.bytes.load_u64_le(raw, body_end)
+    let actual_csum = fnv1a_64(raw[0..body_end])
+    if actual_csum != expected_csum {
+        fail .ChecksumMismatch { expected: expected_csum, actual: actual_csum }
+    }
+
+    let version = std.bytes.load_u16_le(raw, 4)
+    if version != expected_version {
+        fail .UnsupportedVersion(version)
+    }
+    let kind = raw[6]
+    if kind != expected_kind {
+        fail .InvalidTag(kind)
+    }
+    let flags = raw[7]
+    if flags != 0u8 {
+        fail .InvalidTag(flags)
+    }
+    Cursor { pos: VGP_HEADER_LEN, end: body_end }
+}
+
+priv fn read_envelope_body(raw: [u8], mut cur: Cursor) -> SyncEnvelope fails { SyncError } {
+    let seq = read_u64(raw, mut cur)?
+    let cell = read_cell(raw, mut cur)?
+    let ts = read_hlc(raw, mut cur)?
+    let tag = read_u8(raw, mut cur)?
+    let op = match tag {
+        1 => {
+            let node_id = read_u32(raw, mut cur)?
+            let kind = read_u32(raw, mut cur)?
+            let x_bits = read_u64(raw, mut cur)?
+            let y_bits = read_u64(raw, mut cur)?
+            SyncOp.NodeUpsert { node_id, kind, x_bits, y_bits }
+        }
+        2 => {
+            let node_id = read_u32(raw, mut cur)?
+            SyncOp.NodeDelete { node_id }
+        }
+        3 => {
+            let node_id = read_u32(raw, mut cur)?
+            let prop_id = read_u32(raw, mut cur)?
+            let val_bits = read_u64(raw, mut cur)?
+            SyncOp.PropSet { node_id, prop_id, val_bits }
+        }
+        4 => {
+            let mts = read_hlc(raw, mut cur)?
+            let child = read_u32(raw, mut cur)?
+            let new_parent = read_u32(raw, mut cur)?
+            let meta = read_u64(raw, mut cur)?
+            SyncOp.MoveParent(MoveOp.new(mts, child, new_parent, meta))
+        }
+        5 => {
+            let net_id = read_u32(raw, mut cur)?
+            let port_id = read_u32(raw, mut cur)?
+            SyncOp.NetConnect { net_id, port_id }
+        }
+        6 => {
+            let net_id = read_u32(raw, mut cur)?
+            let port_id = read_u32(raw, mut cur)?
+            SyncOp.NetDisconnect { net_id, port_id }
+        }
+        7 => {
+            let node_id = read_u32(raw, mut cur)?
+            let x_bits = read_u64(raw, mut cur)?
+            let y_bits = read_u64(raw, mut cur)?
+            SyncOp.NodeMove { node_id, x_bits, y_bits }
+        }
+        8 => {
+            let node_id = read_u32(raw, mut cur)?
+            let w_bits = read_u64(raw, mut cur)?
+            let h_bits = read_u64(raw, mut cur)?
+            SyncOp.NodeResize { node_id, w_bits, h_bits }
+        }
+        9 => {
+            let node_id = read_u32(raw, mut cur)?
+            let kind = read_u32(raw, mut cur)?
+            SyncOp.NodeSetKind { node_id, kind }
+        }
+        10 => {
+            let net_id = read_u32(raw, mut cur)?
+            let port_id = read_u32(raw, mut cur)?
+            let dot = read_dot(raw, mut cur)?
+            SyncOp.NetConnectDot { net_id, port_id, dot }
+        }
+        11 => {
+            let net_id = read_u32(raw, mut cur)?
+            let port_id = read_u32(raw, mut cur)?
+            let dot = read_dot(raw, mut cur)?
+            SyncOp.NetDisconnectDot { net_id, port_id, dot }
+        }
+        bad => fail .InvalidTag(bad)
+    }
+    SyncEnvelope { seq, cell, ts, op }
+}
+
+priv fn read_u8_col(raw: [u8], mut cur: Cursor, count: u64) -> Vec<FieldU8Entry> fails { SyncError } {
+    let out: Vec<FieldU8Entry> = Vec.with_capacity<FieldU8Entry>(count)
+    for _ in 0..count {
+        let node_id = read_u32(raw, mut cur)?
+        let ts = read_hlc(raw, mut cur)?
+        let deleted = read_bool(raw, mut cur)?
+        let has_val = read_bool(raw, mut cur)?
+        if deleted == has_val { fail .InvalidTag(if deleted { 1u8 } else { 0u8 }) }
+        let value: Option<u8> = if has_val { .Some(read_u8(raw, mut cur)?) } else { .None }
+        out.push(FieldU8Entry { node_id, reg: LwwReg { ts, deleted, value } })
+    }
+    out
+}
+
+priv fn read_u32_col(raw: [u8], mut cur: Cursor, count: u64) -> Vec<FieldU32Entry> fails { SyncError } {
+    let out: Vec<FieldU32Entry> = Vec.with_capacity<FieldU32Entry>(count)
+    for _ in 0..count {
+        let node_id = read_u32(raw, mut cur)?
+        let ts = read_hlc(raw, mut cur)?
+        let deleted = read_bool(raw, mut cur)?
+        let has_val = read_bool(raw, mut cur)?
+        if deleted == has_val { fail .InvalidTag(if deleted { 1u8 } else { 0u8 }) }
+        let value: Option<u32> = if has_val { .Some(read_u32(raw, mut cur)?) } else { .None }
+        out.push(FieldU32Entry { node_id, reg: LwwReg { ts, deleted, value } })
+    }
+    out
+}
+
+priv fn read_u64_col(raw: [u8], mut cur: Cursor, count: u64) -> Vec<FieldU64Entry> fails { SyncError } {
+    let out: Vec<FieldU64Entry> = Vec.with_capacity<FieldU64Entry>(count)
+    for _ in 0..count {
+        let node_id = read_u32(raw, mut cur)?
+        let ts = read_hlc(raw, mut cur)?
+        let deleted = read_bool(raw, mut cur)?
+        let has_val = read_bool(raw, mut cur)?
+        if deleted == has_val { fail .InvalidTag(if deleted { 1u8 } else { 0u8 }) }
+        let value: Option<u64> = if has_val { .Some(read_u64(raw, mut cur)?) } else { .None }
+        out.push(FieldU64Entry { node_id, reg: LwwReg { ts, deleted, value } })
+    }
+    out
+}
+
+priv fn read_state_columns(raw: [u8], mut cur: Cursor, replica_id: u32) -> ReplicaState fails { SyncError } {
+    let c_alive = read_u32(raw, mut cur)?
+    let c_kind = read_u32(raw, mut cur)?
+    let c_x = read_u32(raw, mut cur)?
+    let c_y = read_u32(raw, mut cur)?
+    let c_w = read_u32(raw, mut cur)?
+    let c_h = read_u32(raw, mut cur)?
+    let c_prop = read_u32(raw, mut cur)?
+    let c_or_live = read_u32(raw, mut cur)?
+    let c_or_tomb = read_u32(raw, mut cur)?
+    let c_net = read_u32(raw, mut cur)?
+    let c_move = read_u32(raw, mut cur)?
+    let c_vv = read_u32(raw, mut cur)?
+
+    if c_alive > MAX_SNAPSHOT_ENTRIES
+        || c_kind > MAX_SNAPSHOT_ENTRIES
+        || c_x > MAX_SNAPSHOT_ENTRIES
+        || c_y > MAX_SNAPSHOT_ENTRIES
+        || c_w > MAX_SNAPSHOT_ENTRIES
+        || c_h > MAX_SNAPSHOT_ENTRIES
+        || c_prop > MAX_SNAPSHOT_ENTRIES
+        || c_or_live > MAX_SNAPSHOT_ENTRIES
+        || c_or_tomb > MAX_SNAPSHOT_ENTRIES
+        || c_net > MAX_SNAPSHOT_ENTRIES
+        || c_move > MAX_SNAPSHOT_ENTRIES
+        || c_vv > MAX_SNAPSHOT_ENTRIES
+    {
+        fail .BoundsExceeded
+    }
+
+    // Verify minimum encoded byte size BEFORE pre-allocating (zero OOM on hostile counts).
+    let rem = cur.end - cur.pos
+    let min_bytes = (c_alive.to_u64() + c_kind.to_u64() + c_x.to_u64() + c_y.to_u64() + c_w.to_u64() + c_h.to_u64()) * 22
+        + c_prop.to_u64() * 26
+        + c_or_live.to_u64() * 20
+        + c_or_tomb.to_u64() * 12
+        + c_net.to_u64() * 26
+        + c_move.to_u64() * 32
+        + c_vv.to_u64() * 12
+    if min_bytes > rem {
+        fail .Truncated
+    }
+
+    let alive = read_u8_col(raw, mut cur, c_alive.to_u64())?
+    let kinds = read_u32_col(raw, mut cur, c_kind.to_u64())?
+    let xs = read_u64_col(raw, mut cur, c_x.to_u64())?
+    let ys = read_u64_col(raw, mut cur, c_y.to_u64())?
+    let ws = read_u64_col(raw, mut cur, c_w.to_u64())?
+    let hs = read_u64_col(raw, mut cur, c_h.to_u64())?
+
+    let props: Vec<PropEntry> = Vec.with_capacity<PropEntry>(c_prop.to_u64())
+    for _ in 0..c_prop.to_u64() {
+        let node_id = read_u32(raw, mut cur)?
+        let prop_id = read_u32(raw, mut cur)?
+        let ts = read_hlc(raw, mut cur)?
+        let deleted = read_bool(raw, mut cur)?
+        let has_val = read_bool(raw, mut cur)?
+        if deleted == has_val { fail .InvalidTag(if deleted { 1u8 } else { 0u8 }) }
+        let value: Option<u64> = if has_val { .Some(read_u64(raw, mut cur)?) } else { .None }
+        props.push(PropEntry { key: PropKey { node_id, prop_id }, reg: LwwReg { ts, deleted, value } })
+    }
+
+    let or_live: Vec<OrDotEntry> = Vec.with_capacity<OrDotEntry>(c_or_live.to_u64())
+    for _ in 0..c_or_live.to_u64() {
+        let elem = read_u64(raw, mut cur)?
+        let dot = read_dot(raw, mut cur)?
+        or_live.push(OrDotEntry { elem, dot })
+    }
+
+    let or_tombs: Vec<Dot> = Vec.with_capacity<Dot>(c_or_tomb.to_u64())
+    for _ in 0..c_or_tomb.to_u64() {
+        or_tombs.push(read_dot(raw, mut cur)?)
+    }
+
+    let nets: Vec<NetEntry> = Vec.with_capacity<NetEntry>(c_net.to_u64())
+    for _ in 0..c_net.to_u64() {
+        let net_id = read_u32(raw, mut cur)?
+        let port_id = read_u32(raw, mut cur)?
+        let ts = read_hlc(raw, mut cur)?
+        let deleted = read_bool(raw, mut cur)?
+        let has_val = read_bool(raw, mut cur)?
+        if deleted == has_val { fail .InvalidTag(if deleted { 1u8 } else { 0u8 }) }
+        let value: Option<u8> = if has_val { .Some(1u8) } else { .None }
+        nets.push(NetEntry { key: NetLinkKey { net_id, port_id }, reg: LwwReg { ts, deleted, value } })
+    }
+
+    let moves: Vec<MoveOp> = Vec.with_capacity<MoveOp>(c_move.to_u64())
+    for _ in 0..c_move.to_u64() {
+        let ts = read_hlc(raw, mut cur)?
+        let child = read_u32(raw, mut cur)?
+        let new_parent = read_u32(raw, mut cur)?
+        let meta = read_u64(raw, mut cur)?
+        moves.push(MoveOp.new(ts, child, new_parent, meta))
+    }
+
+    let vv: Vec<VvEntry> = Vec.with_capacity<VvEntry>(c_vv.to_u64())
+    for _ in 0..c_vv.to_u64() {
+        let rep = read_u32(raw, mut cur)?
+        let seq = read_u64(raw, mut cur)?
+        vv.push(VvEntry { replica: rep, seq })
+    }
+
+    if cur.pos != cur.end {
+        fail .Truncated
+    }
+
+    restore_from_columns(replica_id, vv, alive, kinds, xs, ys, ws, hs, props, or_live, or_tombs, nets, moves)
+}
+
+/// Fail-closed decoder for a binary VGP1 `SyncEnvelope` frame.
+pub fn decode_envelope(raw: [u8]) -> SyncEnvelope fails { SyncError } {
+    let cur = verify_header(raw, '1', VGP_VERSION, VGP_KIND_ENVELOPE)?
+    let env = read_envelope_body(raw, mut cur)?
+    if cur.pos != cur.end {
+        fail .Truncated
+    }
+    env
+}
+
+/// Fail-closed decoder for a binary VGP1 `ReplicaState` snapshot frame.
+pub fn decode_snapshot(raw: [u8], replica_id: u32) -> ReplicaState fails { SyncError } {
+    let cur = verify_header(raw, '1', VGP_VERSION, VGP_KIND_SNAPSHOT)?
+    read_state_columns(raw, mut cur, replica_id)?
+}
+
+/// Fail-closed decoder for a binary VGP2 segmented checkpoint frame.
+pub fn decode_vgp2_checkpoint(raw: [u8], replica_id: u32) -> Vgp2Checkpoint fails { SyncError } {
+    let cur = verify_header(raw, '2', VGP2_VERSION, VGP_KIND_CHECKPOINT_V2)?
+    let meta = read_meta(raw, mut cur)?
+    let state = read_state_columns(raw, mut cur, replica_id)?
+    Vgp2Checkpoint { meta, state }
+}
+
+/// Fail-closed decoder for a binary VGP2 delta WAL batch frame.
+pub fn decode_vgp2_delta(raw: [u8]) -> Vgp2Delta fails { SyncError } {
+    let cur = verify_header(raw, '2', VGP2_VERSION, VGP_KIND_DELTA_V2)?
+    let meta = read_meta(raw, mut cur)?
+    let count = read_u32(raw, mut cur)?
+    if count > MAX_SNAPSHOT_ENTRIES {
+        fail .BoundsExceeded
+    }
+    let rem = cur.end - cur.pos
+    if count.to_u64() * 34 > rem {
+        fail .Truncated
+    }
+    let envelopes: Vec<SyncEnvelope> = Vec.with_capacity<SyncEnvelope>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        envelopes.push(read_envelope_body(raw, mut cur)?)
+    }
+    if cur.pos != cur.end {
+        fail .Truncated
+    }
+    Vgp2Delta { meta, envelopes }
+}

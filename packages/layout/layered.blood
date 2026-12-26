@@ -1,0 +1,1689 @@
+// SOTA Sugiyama / ELK-style 4-stage layered DAG layout (Research 33, 36, 37):
+// 1) Tarjan SCC-first + linear-time O(V + E) bucketed Eades-Lin-Smyth FAS (0 inter-SCC reversals!)
+// 2) Longest-path layering + dummy node insertion carrying port offsets
+// 3) BJM (2004) single-pass accumulator-tree cross counting (`u64`), O(d_a+d_b) sorted-merge pair
+//    crossings, degree-0 freezing, odd-sweep plateau walks, Bachmaier Global Block Sifting,
+//    RCM vertical blocks, and PACE 2024 exact OSCM bitmask DP for small layers
+// 4) Corrected Size- & Port-Aware Brandes-Kopf with Type-1/Type-2 conflict marking,
+//    Brandes-Walter-Zink (2020) reverse-topological class-DAG compaction (Flaws S & A fixed,
+//    cyclic block-graph breaking), smallest-width 4-way alignment, and port-offset `inner_shift`
+
+@derive(Copy, Eq, Show)
+priv struct DirEdge {
+    priv u: u32
+    priv v: u32
+    priv port: u32
+    priv src_off: f32
+    priv dst_off: f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct AdjEdge {
+    priv nbr: u32
+    priv port: u32
+    priv self_off: f32
+    priv nbr_off: f32
+}
+
+priv fn cmp_f32_total(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn edge_key(u: u32, v: u32) -> u64 {
+    (u.to_u64() << 32u64) | v.to_u64()
+}
+
+priv fn bucket_insert(
+    u: u32,
+    b: u64,
+    mut head: Vec<u32>,
+    mut prev: Vec<u32>,
+    mut next: Vec<u32>,
+    mut bucket_of: Vec<u64>,
+    mut in_bucket: Vec<bool>,
+) {
+    let nil: u32 = 0xFFFF_FFFFu32
+    let ui = u.to_u64()
+    let old_h = head[b]
+    prev[ui] = nil
+    next[ui] = old_h
+    if old_h != nil {
+        prev[old_h.to_u64()] = u
+    }
+    head[b] = u
+    bucket_of[ui] = b
+    in_bucket[ui] = true
+}
+
+priv fn bucket_remove(
+    u: u32,
+    mut head: Vec<u32>,
+    mut prev: Vec<u32>,
+    mut next: Vec<u32>,
+    bucket_of: [u64],
+    mut in_bucket: Vec<bool>,
+) {
+    let nil: u32 = 0xFFFF_FFFFu32
+    let ui = u.to_u64()
+    if !in_bucket[ui] { return }
+    let b = bucket_of[ui]
+    let p = prev[ui]
+    let nx = next[ui]
+    if p != nil {
+        next[p.to_u64()] = nx
+    } else {
+        head[b] = nx
+    }
+    if nx != nil {
+        prev[nx.to_u64()] = p
+    }
+    prev[ui] = nil
+    next[ui] = nil
+    in_bucket[ui] = false
+}
+
+// Linear-time O(|S| + |E_S|) bucketed Eades-Lin-Smyth greedy FAS on a single non-trivial SCC.
+priv fn fas_order_scc(k: u64, scc_edges: [(u32, u32)]) -> Vec<u32> {
+    let out_adj: Vec<Vec<u32>> = []
+    let in_adj: Vec<Vec<u32>> = []
+    for _ in 0u64..k {
+        out_adj.push([])
+        in_adj.push([])
+    }
+    let in_deg = Vec.filled(k, 0i32)
+    let out_deg = Vec.filled(k, 0i32)
+    for e in scc_edges {
+        out_adj[e.0.to_u64()].push(e.1)
+        in_adj[e.1.to_u64()].push(e.0)
+        out_deg[e.0.to_u64()] += 1i32
+        in_deg[e.1.to_u64()] += 1i32
+    }
+
+    let max_in: i32 = 0
+    let max_out: i32 = 0
+    for i in 0u64..k {
+        if in_deg[i] > max_in { max_in = in_deg[i] }
+        if out_deg[i] > max_out { max_out = out_deg[i] }
+    }
+    let bias = max_in
+    let num_buckets = (max_in + max_out + 1i32).to_u64()
+    let nil: u32 = 0xFFFF_FFFFu32
+    let b_head = Vec.filled(num_buckets, nil)
+    let b_prev = Vec.filled(k, nil)
+    let b_next = Vec.filled(k, nil)
+    let bucket_of = Vec.filled(k, 0u64)
+    let in_bucket = Vec.filled(k, false)
+
+    let sinks: Vec<u32> = []
+    let sources: Vec<u32> = []
+    let sink_head: u64 = 0u64
+    let src_head: u64 = 0u64
+    let max_bucket: u64 = 0u64
+
+    let idx = k
+    while idx > 0u64 {
+        idx -= 1u64
+        let u = idx.to_u32()
+        if out_deg[idx] == 0i32 {
+            sinks.push(u)
+        } else if in_deg[idx] == 0i32 {
+            sources.push(u)
+        } else {
+            let b = (out_deg[idx] - in_deg[idx] + bias).to_u64()
+            bucket_insert(u, b, mut b_head, mut b_prev, mut b_next, mut bucket_of, mut in_bucket)
+            if b > max_bucket { max_bucket = b }
+        }
+    }
+
+    let active = Vec.filled(k, true)
+    let left: Vec<u32> = Vec.with_capacity<u32>(k)
+    let right: Vec<u32> = Vec.with_capacity<u32>(k)
+    let rem = k
+
+    while rem > 0u64 {
+        let picked = nil
+        let to_right = false
+        while sink_head < sinks.len() {
+            let cand = sinks[sink_head]
+            sink_head += 1u64
+            if active[cand.to_u64()] {
+                picked = cand
+                to_right = true
+                break
+            }
+        }
+        if picked == nil {
+            while src_head < sources.len() {
+                let cand = sources[src_head]
+                src_head += 1u64
+                if active[cand.to_u64()] {
+                    picked = cand
+                    to_right = false
+                    break
+                }
+            }
+        }
+        if picked == nil {
+            while max_bucket > 0u64 && b_head[max_bucket] == nil {
+                max_bucket -= 1u64
+            }
+            let cand = b_head[max_bucket]
+            if cand != nil {
+                bucket_remove(cand, mut b_head, mut b_prev, mut b_next, bucket_of.view_of(), mut in_bucket)
+                picked = cand
+                to_right = false
+            }
+        }
+        if picked == nil { break }
+
+        let pi = picked.to_u64()
+        active[pi] = false
+        rem -= 1u64
+        if to_right { right.push(picked) } else { left.push(picked) }
+
+        for p in in_adj[pi] {
+            let p_idx = p.to_u64()
+            if !active[p_idx] { continue }
+            bucket_remove(p, mut b_head, mut b_prev, mut b_next, bucket_of.view_of(), mut in_bucket)
+            out_deg[p_idx] -= 1i32
+            if out_deg[p_idx] == 0i32 {
+                sinks.push(p)
+            } else if in_deg[p_idx] == 0i32 {
+                sources.push(p)
+            } else {
+                let nb = (out_deg[p_idx] - in_deg[p_idx] + bias).to_u64()
+                bucket_insert(p, nb, mut b_head, mut b_prev, mut b_next, mut bucket_of, mut in_bucket)
+                if nb > max_bucket { max_bucket = nb }
+            }
+        }
+        for q in out_adj[pi] {
+            let q_idx = q.to_u64()
+            if !active[q_idx] { continue }
+            bucket_remove(q, mut b_head, mut b_prev, mut b_next, bucket_of.view_of(), mut in_bucket)
+            in_deg[q_idx] -= 1i32
+            if out_deg[q_idx] == 0i32 {
+                sinks.push(q)
+            } else if in_deg[q_idx] == 0i32 {
+                sources.push(q)
+            } else {
+                let nb = (out_deg[q_idx] - in_deg[q_idx] + bias).to_u64()
+                bucket_insert(q, nb, mut b_head, mut b_prev, mut b_next, mut bucket_of, mut in_bucket)
+                if nb > max_bucket { max_bucket = nb }
+            }
+        }
+    }
+
+    let pos = Vec.filled(k, 0u32)
+    let cursor: u32 = 0u32
+    for u in left {
+        pos[u.to_u64()] = cursor
+        cursor += 1u32
+    }
+    let r = right.len()
+    while r > 0u64 {
+        r -= 1u64
+        pos[right[r].to_u64()] = cursor
+        cursor += 1u32
+    }
+    pos
+}
+
+// Stage 1: Tarjan SCC-first cycle breaking — guarantees ZERO inter-SCC edges are ever reversed!
+priv fn break_cycles(n: u64, input: LayoutInput) -> Vec<DirEdge> {
+    let out_adj: Vec<Vec<u32>> = []
+    for _ in 0u64..n { out_adj.push([]) }
+    let raw: Vec<DirEdge> = []
+    let has_ports = input.port_order.len() == input.src.len()
+    let has_src_off = input.src_port_offset.len() == input.src.len()
+    let has_dst_off = input.dst_port_offset.len() == input.src.len()
+    for e in 0u64..input.src.len() {
+        let u = input.src[e]
+        let v = input.dst[e]
+        if u == v { continue }
+        let p = if has_ports { input.port_order[e] } else { 0u32 }
+        let so = if has_src_off { input.src_port_offset[e] } else { 0.0f32 }
+        let doff = if has_dst_off { input.dst_port_offset[e] } else { 0.0f32 }
+        raw.push(DirEdge { u, v, port: p, src_off: so, dst_off: doff })
+        out_adj[u.to_u64()].push(v)
+    }
+
+    // 1. Decompose into SCCs (reverse topological order: inter-SCC edge u->v has comp[u] > comp[v]).
+    let (comp_id, num_comps) = tarjan_scc(n, out_adj.view_of())
+    let comps: Vec<Vec<u32>> = []
+    for _ in 0u32..num_comps { comps.push([]) }
+    let local_idx = Vec.filled(n, 0u32)
+    for u in 0u64..n {
+        let c = comp_id[u].to_u64()
+        local_idx[u] = comps[c].len().to_u32()
+        comps[c].push(u.to_u32())
+    }
+
+    // 2. Collect intra-SCC edges per component and run ELS FAS only on SCCs with |S| > 1.
+    let scc_edges: Vec<Vec<(u32, u32)>> = []
+    for _ in 0u32..num_comps { scc_edges.push([]) }
+    for e in raw {
+        let cu = comp_id[e.u.to_u64()]
+        if cu == comp_id[e.v.to_u64()] {
+            scc_edges[cu.to_u64()].push((local_idx[e.u.to_u64()], local_idx[e.v.to_u64()]))
+        }
+    }
+
+    let intra_pos = Vec.filled(n, 0u32)
+    for c in 0u64..num_comps.to_u64() {
+        let k = comps[c].len()
+        if k <= 1u64 { continue }
+        let local_pos = fas_order_scc(k, scc_edges[c].view_of())
+        for i in 0u64..k {
+            intra_pos[comps[c][i].to_u64()] = local_pos[i]
+        }
+    }
+
+    // 3. Emit DAG: inter-SCC edges ALWAYS stay forward; intra-SCC back-edges reverse cleanly.
+    let dag: Vec<DirEdge> = Vec.with_capacity<DirEdge>(raw.len())
+    for e in raw {
+        let cu = comp_id[e.u.to_u64()]
+        let cv = comp_id[e.v.to_u64()]
+        if cu != cv || intra_pos[e.u.to_u64()] < intra_pos[e.v.to_u64()] {
+            dag.push(e)
+        } else {
+            dag.push(DirEdge { u: e.v, v: e.u, port: 0u32, src_off: e.dst_off, dst_off: e.src_off })
+        }
+    }
+    dag
+}
+
+/// Diagnostic helper verifying Tarjan SCC-first cycle breaking reverses 0 inter-SCC edges.
+pub fn count_reversed_inter_scc_edges(input: LayoutInput) -> u32 fails { LayoutError } {
+    validate_input(input)?
+    let n = input.widths.len()
+    let out_adj: Vec<Vec<u32>> = []
+    for _ in 0u64..n { out_adj.push([]) }
+    for e in 0u64..input.src.len() {
+        let u = input.src[e]
+        let v = input.dst[e]
+        if u != v { out_adj[u.to_u64()].push(v) }
+    }
+    let (comp_id, _nc) = tarjan_scc(n, out_adj.view_of())
+    let dag = break_cycles(n, input)
+    let reversed_inter: u32 = 0u32
+    for e in dag {
+        if comp_id[e.u.to_u64()] < comp_id[e.v.to_u64()] {
+            reversed_inter += 1u32
+        }
+    }
+    reversed_inter
+}
+
+// Stage 2: Longest-path topological layering.
+priv fn assign_layers(n: u64, edges: [DirEdge]) -> (Vec<u32>, u32) {
+    let out_adj: Vec<Vec<u32>> = []
+    for _ in 0u64..n { out_adj.push([]) }
+    let in_deg = Vec.filled(n, 0u32)
+    for e in edges {
+        out_adj[e.u.to_u64()].push(e.v)
+        in_deg[e.v.to_u64()] += 1u32
+    }
+
+    let queue: Vec<u32> = []
+    for i in 0u64..n {
+        if in_deg[i] == 0u32 { queue.push(i.to_u32()) }
+    }
+    let layer = Vec.filled(n, 0u32)
+    let head: u64 = 0u64
+    let max_layer: u32 = 0u32
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        let lu = layer[u.to_u64()]
+        if lu > max_layer { max_layer = lu }
+        for v in out_adj[u.to_u64()] {
+            let vi = v.to_u64()
+            if lu + 1u32 > layer[vi] { layer[vi] = lu + 1u32 }
+            in_deg[vi] -= 1u32
+            if in_deg[vi] == 0u32 { queue.push(v) }
+        }
+    }
+    (move layer, max_layer + 1u32)
+}
+
+// Single-pass Barth-Jünger-Mutzel (2004) accumulator-tree cross counter over min(|L_l|, |L_{l+1}|)
+// using a `u64` accumulator (zero `u32` overflow on dense layers!).
+priv fn count_between_bjm(
+    upper: [u32],
+    lower: [u32],
+    out_adj: [Vec<AdjEdge>],
+    in_adj: [Vec<AdjEdge>],
+    rank: [u32],
+) -> u64 {
+    let nu = upper.len()
+    let nl = lower.len()
+    if nu == 0u64 || nl == 0u64 { return 0u64 }
+
+    // Index the smaller layer with the BJM binary accumulator tree for O(E log min(|U|, |L|)).
+    let scan_upper = nl <= nu
+    let tree_dim = if scan_upper { nl } else { nu }
+    let first_idx: u64 = 1u64
+    while first_idx < tree_dim { first_idx = first_idx << 1u64 }
+    let tree_size = 2u64 * first_idx - 1u64
+    let first_leaf = first_idx - 1u64
+    let tree = Vec.filled(tree_size, 0u32)
+
+    let cross: u64 = 0u64
+    let tmp_ranks: Vec<u32> = Vec.with_capacity<u32>(16u64)
+
+    if scan_upper {
+        for u in upper {
+            tmp_ranks.clear()
+            for e in out_adj[u.to_u64()] {
+                tmp_ranks.push(rank[e.nbr.to_u64()])
+            }
+            if tmp_ranks.len() > 1u64 { tmp_ranks.sort() }
+            for r in tmp_ranks {
+                let idx = r.to_u64() + first_leaf
+                tree[idx] += 1u32
+                while idx > 0u64 {
+                    if (idx & 1u64) != 0u64 {
+                        cross += tree[idx + 1u64].to_u64()
+                    }
+                    idx = (idx - 1u64) >> 1u64
+                    tree[idx] += 1u32
+                }
+            }
+        }
+    } else {
+        for v in lower {
+            tmp_ranks.clear()
+            for e in in_adj[v.to_u64()] {
+                tmp_ranks.push(rank[e.nbr.to_u64()])
+            }
+            if tmp_ranks.len() > 1u64 { tmp_ranks.sort() }
+            for r in tmp_ranks {
+                let idx = r.to_u64() + first_leaf
+                tree[idx] += 1u32
+                while idx > 0u64 {
+                    if (idx & 1u64) != 0u64 {
+                        cross += tree[idx + 1u64].to_u64()
+                    }
+                    idx = (idx - 1u64) >> 1u64
+                    tree[idx] += 1u32
+                }
+            }
+        }
+    }
+    cross
+}
+
+priv fn count_total_crossings(
+    layers: [Vec<u32>],
+    out_adj: [Vec<AdjEdge>],
+    in_adj: [Vec<AdjEdge>],
+    rank: [u32],
+) -> u64 {
+    if layers.len() <= 1u64 { return 0u64 }
+    let total: u64 = 0u64
+    for l in 0u64..(layers.len() - 1u64) {
+        total += count_between_bjm(layers[l].view_of(), layers[l + 1u64].view_of(), out_adj, in_adj, rank)
+    }
+    total
+}
+
+priv fn refresh_ranks(layer: [u32], mut rank: Vec<u32>) {
+    for i in 0u64..layer.len() {
+        rank[layer[i].to_u64()] = i.to_u32()
+    }
+}
+
+priv fn refresh_all_ranks(layers: [Vec<u32>], mut rank: Vec<u32>) {
+    for l in 0u64..layers.len() {
+        refresh_ranks(layers[l].view_of(), mut rank)
+    }
+}
+
+// Barycenter sort freezing degree-0 nodes in place + clean port tie-breaking.
+priv fn barycenter_sort(
+    mut layer: Vec<u32>,
+    nbrs: [Vec<AdjEdge>],
+    mut rank: Vec<u32>,
+) {
+    let k = layer.len()
+    if k <= 1u64 { return }
+    let free_slots: Vec<u64> = Vec.with_capacity<u64>(k)
+    let keys: Vec<(f32, f32, u32, u32)> = Vec.with_capacity<(f32, f32, u32, u32)>(k)
+    for i in 0u64..k {
+        let u = layer[i]
+        let ns = nbrs[u.to_u64()].view_of()
+        if ns.len() == 0u64 { continue }
+        free_slots.push(i)
+        let r_sum = 0.0f32
+        let p_sum = 0.0f32
+        for nb in ns {
+            r_sum += rank[nb.nbr.to_u64()].to_f32()
+            p_sum += nb.port.to_f32()
+        }
+        let inv = 1.0f32 / ns.len().to_f32()
+        keys.push((r_sum * inv, p_sum * inv, i.to_u32(), u))
+    }
+    if keys.len() <= 1u64 { return }
+    keys.sort_by { a, b =>
+        let c0 = cmp_f32_total(a.0, b.0)
+        if c0 != .Equal { return c0 }
+        let c1 = cmp_f32_total(a.1, b.1)
+        if c1 != .Equal { return c1 }
+        let c2 = std.Ord.cmp(a.2, b.2)
+        if c2 != .Equal { return c2 }
+        std.Ord.cmp(a.3, b.3)
+    }
+    for j in 0u64..keys.len() {
+        layer[free_slots[j]] = keys[j].3
+    }
+    refresh_ranks(layer.view_of(), mut rank)
+}
+
+// Median heuristic (Gansner et al. 1993) freezing degree-0 nodes in place.
+priv fn median_sort(
+    mut layer: Vec<u32>,
+    nbrs: [Vec<AdjEdge>],
+    mut rank: Vec<u32>,
+) {
+    let k = layer.len()
+    if k <= 1u64 { return }
+    let free_slots: Vec<u64> = Vec.with_capacity<u64>(k)
+    let keys: Vec<(f32, f32, u32, u32)> = Vec.with_capacity<(f32, f32, u32, u32)>(k)
+    let tmp: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    for i in 0u64..k {
+        let u = layer[i]
+        let ns = nbrs[u.to_u64()].view_of()
+        let d = ns.len()
+        if d == 0u64 { continue }
+        free_slots.push(i)
+        tmp.clear()
+        let p_sum = 0.0f32
+        for nb in ns {
+            tmp.push(rank[nb.nbr.to_u64()])
+            p_sum += nb.port.to_f32()
+        }
+        tmp.sort()
+        let med = if d % 2u64 == 1u64 {
+            tmp[d / 2u64].to_f32()
+        } else if d == 2u64 {
+            0.5f32 * (tmp[0].to_f32() + tmp[1].to_f32())
+        } else {
+            let m = d / 2u64
+            let left = (tmp[m - 1u64] - tmp[0]).to_f32()
+            let right = (tmp[d - 1u64] - tmp[m]).to_f32()
+            let denom = left + right
+            if denom > 0.0f32 {
+                (tmp[m - 1u64].to_f32() * right + tmp[m].to_f32() * left) / denom
+            } else {
+                0.5f32 * (tmp[m - 1u64].to_f32() + tmp[m].to_f32())
+            }
+        }
+        keys.push((med, p_sum / d.to_f32(), i.to_u32(), u))
+    }
+    if keys.len() <= 1u64 { return }
+    keys.sort_by { a, b =>
+        let c0 = cmp_f32_total(a.0, b.0)
+        if c0 != .Equal { return c0 }
+        let c1 = cmp_f32_total(a.1, b.1)
+        if c1 != .Equal { return c1 }
+        let c2 = std.Ord.cmp(a.2, b.2)
+        if c2 != .Equal { return c2 }
+        std.Ord.cmp(a.3, b.3)
+    }
+    for j in 0u64..keys.len() {
+        layer[free_slots[j]] = keys[j].3
+    }
+    refresh_ranks(layer.view_of(), mut rank)
+}
+
+// Flat CSR of sorted neighbor ranks (2 Vecs total instead of k Vecs!) for O(d_a + d_b) `pair_cross_sorted`.
+priv fn collect_sorted_ranks_flat(layer: [u32], adj: [Vec<AdjEdge>], rank: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let k = layer.len()
+    let total_e: u64 = 0u64
+    for u in layer { total_e += adj[u.to_u64()].len() }
+    let off: Vec<u32> = Vec.with_capacity<u32>(k + 1u64)
+    let vals: Vec<u32> = Vec.with_capacity<u32>(total_e)
+    let tmp: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    for u in layer {
+        off.push(vals.len().to_u32())
+        tmp.clear()
+        for nb in adj[u.to_u64()] {
+            tmp.push(rank[nb.nbr.to_u64()])
+        }
+        if tmp.len() > 1u64 { tmp.sort() }
+        for r in tmp { vals.push(r) }
+    }
+    off.push(vals.len().to_u32())
+    (move off, move vals)
+}
+
+priv fn pair_cross_both_flat(
+    a_slot: u64,
+    b_slot: u64,
+    in_off: [u32],
+    in_vals: [u32],
+    out_off: [u32],
+    out_vals: [u32],
+) -> (u32, u32) {
+    let ai0 = in_off[a_slot].to_u64()
+    let ai1 = in_off[a_slot + 1u64].to_u64()
+    let bi0 = in_off[b_slot].to_u64()
+    let bi1 = in_off[b_slot + 1u64].to_u64()
+    let ci = pair_cross_sorted(in_vals[ai0..ai1], in_vals[bi0..bi1])
+    let ao0 = out_off[a_slot].to_u64()
+    let ao1 = out_off[a_slot + 1u64].to_u64()
+    let bo0 = out_off[b_slot].to_u64()
+    let bo1 = out_off[b_slot + 1u64].to_u64()
+    let co = pair_cross_sorted(out_vals[ao0..ao1], out_vals[bo0..bo1])
+    (ci.0 + co.0, ci.1 + co.1)
+}
+
+// Combined local sifting + adjacent exchange (with odd-sweep plateau walks) sharing ONE flat CSR!
+priv fn layer_sift_and_exchange(
+    mut layer: Vec<u32>,
+    in_adj: [Vec<AdjEdge>],
+    out_adj: [Vec<AdjEdge>],
+    mut rank: Vec<u32>,
+    allow_equal: bool,
+) {
+    let k = layer.len()
+    if k <= 1u64 { return }
+    let (in_off, in_vals) = collect_sorted_ranks_flat(layer.view_of(), in_adj, rank.view_of())
+    let (out_off, out_vals) = collect_sorted_ranks_flat(layer.view_of(), out_adj, rank.view_of())
+    let cur_slots: Vec<u64> = Vec.with_capacity<u64>(k)
+    for i in 0u64..k { cur_slots.push(i) }
+
+    if k > 2u64 {
+        let window: u64 = if k <= 64u64 { k } else { 32u64 }
+        let order: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(k)
+        for i in 0u64..k {
+            let deg = (in_off[i + 1u64] - in_off[i] + out_off[i + 1u64] - out_off[i]).to_u64()
+            order.push((deg, i))
+        }
+        order.sort_by { a, b =>
+            let c0 = std.Ord.cmp(b.0, a.0)
+            if c0 != .Equal { c0 } else { std.Ord.cmp(a.1, b.1) }
+        }
+        for item in order {
+            let orig_s = item.1
+            let pos: u64 = 0u64
+            for p in 0u64..k {
+                if cur_slots[p] == orig_s { pos = p; break }
+            }
+            let lo = if pos > window { pos - window } else { 0u64 }
+            let hi = if pos + window < k - 1u64 { pos + window } else { k - 1u64 }
+
+            let best_pos = pos
+            let best_delta: i64 = 0i64
+            let cur_delta: i64 = 0i64
+            let j = pos
+            while j > lo {
+                j -= 1u64
+                let c = pair_cross_both_flat(cur_slots[j], orig_s, in_off.view_of(), in_vals.view_of(), out_off.view_of(), out_vals.view_of())
+                cur_delta += c.1.to_i64() - c.0.to_i64()
+                if cur_delta < best_delta {
+                    best_delta = cur_delta
+                    best_pos = j
+                }
+            }
+            cur_delta = 0i64
+            for r in (pos + 1u64)..(hi + 1u64) {
+                let c = pair_cross_both_flat(orig_s, cur_slots[r], in_off.view_of(), in_vals.view_of(), out_off.view_of(), out_vals.view_of())
+                cur_delta += c.1.to_i64() - c.0.to_i64()
+                if cur_delta < best_delta {
+                    best_delta = cur_delta
+                    best_pos = r
+                }
+            }
+
+            if best_pos < pos {
+                let moved_u = layer[pos]
+                let idx = pos
+                while idx > best_pos {
+                    layer[idx] = layer[idx - 1u64]
+                    cur_slots[idx] = cur_slots[idx - 1u64]
+                    idx -= 1u64
+                }
+                layer[best_pos] = moved_u
+                cur_slots[best_pos] = orig_s
+            } else if best_pos > pos {
+                let moved_u = layer[pos]
+                for idx in pos..best_pos {
+                    layer[idx] = layer[idx + 1u64]
+                    cur_slots[idx] = cur_slots[idx + 1u64]
+                }
+                layer[best_pos] = moved_u
+                cur_slots[best_pos] = orig_s
+            }
+        }
+    }
+
+    let max_pass: u32 = if allow_equal { 2u32 } else { 4u32 }
+    let pass: u32 = 0u32
+    let improved = true
+    while improved && pass < max_pass {
+        improved = false
+        pass += 1u32
+        for i in 0u64..(k - 1u64) {
+            let c = pair_cross_both_flat(cur_slots[i], cur_slots[i + 1u64], in_off.view_of(), in_vals.view_of(), out_off.view_of(), out_vals.view_of())
+            let do_swap = if allow_equal { c.1 <= c.0 && (c.0 > 0u32 || c.1 > 0u32) } else { c.1 < c.0 }
+            if do_swap {
+                let ta = layer[i]
+                layer[i] = layer[i + 1u64]
+                layer[i + 1u64] = ta
+                let ts = cur_slots[i]
+                cur_slots[i] = cur_slots[i + 1u64]
+                cur_slots[i + 1u64] = ts
+                improved = true
+            }
+        }
+    }
+    refresh_ranks(layer.view_of(), mut rank)
+}
+
+priv fn collect_sorted_ranks(layer: [u32], adj: [Vec<AdjEdge>], rank: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(layer.len())
+    for u in layer {
+        let ns = adj[u.to_u64()].view_of()
+        let rs: Vec<u32> = Vec.with_capacity<u32>(ns.len())
+        for nb in ns { rs.push(rank[nb.nbr.to_u64()]) }
+        if rs.len() > 1u64 { rs.sort() }
+        out.push(move rs)
+    }
+    out
+}
+
+// Count crossings strictly across layer indices `lo..hi` (inclusive of pairs `(l, l+1)` for `l in lo..hi`).
+priv fn count_span_crossings(
+    layers: [Vec<u32>],
+    out_adj: [Vec<AdjEdge>],
+    in_adj: [Vec<AdjEdge>],
+    rank: [u32],
+    lo: u64,
+    hi: u64,
+) -> u64 {
+    let n = layers.len()
+    if n <= 1u64 || lo >= hi { return 0u64 }
+    let end = if hi < n - 1u64 { hi } else { n - 1u64 }
+    let total: u64 = 0u64
+    for l in lo..end {
+        total += count_between_bjm(layers[l].view_of(), layers[l + 1u64].view_of(), out_adj, in_adj, rank)
+    }
+    total
+}
+
+// Bachmaier Global Block Sifting: moves multi-layer long-edge dummy chains atomically across
+// all layers they span to escape single-layer local minima (O(span) local crossing updates, 0 clones!).
+priv fn global_block_sift(
+    orig_n: u64,
+    total: u64,
+    mut layers: Vec<Vec<u32>>,
+    node_layer: [u32],
+    in_adj: [Vec<AdjEdge>],
+    out_adj: [Vec<AdjEdge>],
+    mut rank: Vec<u32>,
+) {
+    if total <= orig_n { return }
+    let num_layers = layers.len()
+    if num_layers < 3u64 { return }
+
+    let seen = Vec.filled(total, false)
+    let chains: Vec<Vec<u32>> = []
+    for u in orig_n..total {
+        if seen[u] { continue }
+        let top = u.to_u32()
+        while in_adj[top.to_u64()].len() == 1u64 {
+            let p = in_adj[top.to_u64()][0].nbr
+            if p.to_u64() >= orig_n && !seen[p.to_u64()] {
+                top = p
+            } else {
+                break
+            }
+        }
+        let chain: Vec<u32> = []
+        let cur = top
+        while cur.to_u64() >= orig_n && !seen[cur.to_u64()] {
+            seen[cur.to_u64()] = true
+            chain.push(cur)
+            if out_adj[cur.to_u64()].len() == 1u64 {
+                let nxt = out_adj[cur.to_u64()][0].nbr
+                if nxt.to_u64() >= orig_n {
+                    cur = nxt
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if chain.len() >= 2u64 {
+            chains.push(move chain)
+        }
+    }
+    if chains.is_empty() { return }
+
+    refresh_all_ranks(layers.view_of(), mut rank)
+    let max_chains = if chains.len() < 8u64 { chains.len() } else { 8u64 }
+    for ci in 0u64..max_chains {
+        let ch = chains[ci].view_of()
+        let top_l = node_layer[ch[0].to_u64()].to_u64()
+        let bot_l = node_layer[ch[ch.len() - 1u64].to_u64()].to_u64()
+        let span_lo = if top_l > 0u64 { top_l - 1u64 } else { 0u64 }
+        let span_hi = bot_l + 1u64
+        let best_cross = count_span_crossings(layers.view_of(), out_adj, in_adj, rank.view_of(), span_lo, span_hi)
+        if best_cross == 0u64 { continue }
+        let best_shift: i32 = 0i32
+
+        for dir in 0u32..2u32 {
+            let moved_steps: u32 = 0u32
+            for _step in 0u32..2u32 {
+                let can_move = for d in ch {
+                    let li = node_layer[d.to_u64()].to_u64()
+                    let r = rank[d.to_u64()].to_u64()
+                    if dir == 0u32 {
+                        if r == 0u64 { break false }
+                    } else {
+                        if r + 1u64 >= layers[li].len() { break false }
+                    }
+                } else { true }
+                if !can_move { break }
+                for d in ch {
+                    let li = node_layer[d.to_u64()].to_u64()
+                    let r = rank[d.to_u64()].to_u64()
+                    let target = if dir == 0u32 { r - 1u64 } else { r + 1u64 }
+                    let other = layers[li][target]
+                    layers[li][target] = d
+                    layers[li][r] = other
+                    rank[d.to_u64()] = target.to_u32()
+                    rank[other.to_u64()] = r.to_u32()
+                }
+                moved_steps += 1u32
+                let c = count_span_crossings(layers.view_of(), out_adj, in_adj, rank.view_of(), span_lo, span_hi)
+                if c < best_cross {
+                    best_cross = c
+                    best_shift = if dir == 0u32 { -(moved_steps.to_i32()) } else { moved_steps.to_i32() }
+                }
+            }
+            for _u in 0u32..moved_steps {
+                for d in ch {
+                    let li = node_layer[d.to_u64()].to_u64()
+                    let r = rank[d.to_u64()].to_u64()
+                    let target = if dir == 0u32 { r + 1u64 } else { r - 1u64 }
+                    let other = layers[li][target]
+                    layers[li][target] = d
+                    layers[li][r] = other
+                    rank[d.to_u64()] = target.to_u32()
+                    rank[other.to_u64()] = r.to_u32()
+                }
+            }
+        }
+        if best_shift != 0i32 {
+            let steps_abs = if best_shift < 0i32 { (-best_shift).to_u32() } else { best_shift.to_u32() }
+            let go_left = best_shift < 0i32
+            for _s in 0u32..steps_abs {
+                for d in ch {
+                    let li = node_layer[d.to_u64()].to_u64()
+                    let r = rank[d.to_u64()].to_u64()
+                    let target = if go_left { r - 1u64 } else { r + 1u64 }
+                    let other = layers[li][target]
+                    layers[li][target] = d
+                    layers[li][r] = other
+                    rank[d.to_u64()] = target.to_u32()
+                    rank[other.to_u64()] = r.to_u32()
+                }
+            }
+        }
+    }
+}
+
+// Build a Reverse Cuthill-McKee (RCM) bandwidth-minimizing initial ordering over vertical chains.
+priv fn build_rcm_block_layers(
+    total: u64,
+    layers: [Vec<u32>],
+    in_adj: [Vec<AdjEdge>],
+    out_adj: [Vec<AdjEdge>],
+) -> Vec<Vec<u32>> {
+    let num_layers = layers.len()
+    let block_of = Vec.filled(total, 0xFFFF_FFFFu32)
+    let block_last_layer: Vec<u64> = []
+
+    for l in 0u64..num_layers {
+        for u in layers[l] {
+            let chosen = 0xFFFF_FFFFu32
+            for nb in in_adj[u.to_u64()] {
+                let pb = block_of[nb.nbr.to_u64()]
+                if pb != 0xFFFF_FFFFu32 && block_last_layer[pb.to_u64()] < l {
+                    chosen = pb
+                    break
+                }
+            }
+            if chosen == 0xFFFF_FFFFu32 {
+                chosen = block_last_layer.len().to_u32()
+                block_last_layer.push(l)
+            } else {
+                block_last_layer[chosen.to_u64()] = l
+            }
+            block_of[u.to_u64()] = chosen
+        }
+    }
+
+    let num_blocks = block_last_layer.len()
+    let q_adj: Vec<Vec<u32>> = []
+    for _ in 0u64..num_blocks { q_adj.push([]) }
+    for u in 0u64..total {
+        let bu = block_of[u]
+        for nb in out_adj[u] {
+            let bv = block_of[nb.nbr.to_u64()]
+            if bu != bv {
+                q_adj[bu.to_u64()].push(bv)
+                q_adj[bv.to_u64()].push(bu)
+            }
+        }
+    }
+    for b in 0u64..num_blocks {
+        q_adj[b].sort()
+        q_adj[b].dedup()
+    }
+
+    let visited = Vec.filled(num_blocks, false)
+    let order: Vec<u32> = Vec.with_capacity<u32>(num_blocks)
+    let start_cands: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(num_blocks)
+    for b in 0u64..num_blocks {
+        start_cands.push((q_adj[b].len(), b.to_u32()))
+    }
+    start_cands.sort_by { a, b =>
+        let c0 = std.Ord.cmp(a.0, b.0)
+        if c0 != .Equal { c0 } else { std.Ord.cmp(a.1, b.1) }
+    }
+
+    for sc in start_cands {
+        let root = sc.1
+        if visited[root.to_u64()] { continue }
+        visited[root.to_u64()] = true
+        let q: Vec<u32> = [root]
+        let qh: u64 = 0u64
+        while qh < q.len() {
+            let cur = q[qh]
+            qh += 1u64
+            order.push(cur)
+            let nbrs: Vec<(u64, u32)> = []
+            for nb in q_adj[cur.to_u64()] {
+                if !visited[nb.to_u64()] {
+                    nbrs.push((q_adj[nb.to_u64()].len(), nb))
+                }
+            }
+            nbrs.sort_by { a, b =>
+                let c0 = std.Ord.cmp(a.0, b.0)
+                if c0 != .Equal { c0 } else { std.Ord.cmp(a.1, b.1) }
+            }
+            for item in nbrs {
+                let nb = item.1
+                if !visited[nb.to_u64()] {
+                    visited[nb.to_u64()] = true
+                    q.push(nb)
+                }
+            }
+        }
+    }
+
+    let block_rank = Vec.filled(num_blocks, 0u32)
+    for i in 0u64..order.len() {
+        block_rank[order[order.len() - 1u64 - i].to_u64()] = i.to_u32()
+    }
+
+    let out: Vec<Vec<u32>> = []
+    for l in 0u64..num_layers {
+        let row = layers[l].clone()
+        row.sort_by { a, b =>
+            let ra = block_rank[block_of[a.to_u64()].to_u64()]
+            let rb = block_rank[block_of[b.to_u64()].to_u64()]
+            let c0 = std.Ord.cmp(ra, rb)
+            if c0 != .Equal { c0 } else { std.Ord.cmp(a, b) }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn refine_layers(
+    mut layers: Vec<Vec<u32>>,
+    in_adj: [Vec<AdjEdge>],
+    out_adj: [Vec<AdjEdge>],
+    mut rank: Vec<u32>,
+    sweeps: u32,
+) -> (Vec<Vec<u32>>, u64) {
+    let num_layers = layers.len()
+    refresh_all_ranks(layers.view_of(), mut rank)
+    let best_cross = count_total_crossings(layers.view_of(), out_adj, in_adj, rank.view_of())
+    let best_layers = layers.clone()
+
+    for sw in 0u32..sweeps {
+        if best_cross == 0u64 { break }
+        let odd = (sw % 2u32) == 1u32
+        for l in 1u64..num_layers {
+            if odd {
+                median_sort(mut layers[l], in_adj, mut rank)
+            } else {
+                barycenter_sort(mut layers[l], in_adj, mut rank)
+            }
+            layer_sift_and_exchange(mut layers[l], in_adj, out_adj, mut rank, odd)
+        }
+        let c_down = count_total_crossings(layers.view_of(), out_adj, in_adj, rank.view_of())
+        if c_down < best_cross {
+            best_cross = c_down
+            best_layers = layers.clone()
+        }
+        if best_cross == 0u64 { break }
+        if num_layers >= 2u64 {
+            let l = num_layers - 1u64
+            while l > 0u64 {
+                l -= 1u64
+                if odd {
+                    median_sort(mut layers[l], out_adj, mut rank)
+                } else {
+                    barycenter_sort(mut layers[l], out_adj, mut rank)
+                }
+                layer_sift_and_exchange(mut layers[l], in_adj, out_adj, mut rank, odd)
+            }
+        }
+        let c_up = count_total_crossings(layers.view_of(), out_adj, in_adj, rank.view_of())
+        if c_up < best_cross {
+            best_cross = c_up
+            best_layers = layers.clone()
+        }
+    }
+    (move best_layers, best_cross)
+}
+
+// Run Global Block Sifting + PACE 2024 exact OSCM polish once on the winning layer ordering.
+priv fn polish_layers_sota(
+    orig_n: u64,
+    total: u64,
+    mut layers: Vec<Vec<u32>>,
+    node_layer: [u32],
+    in_adj: [Vec<AdjEdge>],
+    out_adj: [Vec<AdjEdge>],
+    mut rank: Vec<u32>,
+    cur_cross: u64,
+) -> u64 {
+    let best_cross = cur_cross
+    if best_cross == 0u64 { return 0u64 }
+    let num_layers = layers.len()
+    if num_layers < 2u64 { return best_cross }
+
+    global_block_sift(orig_n, total, mut layers, node_layer, in_adj, out_adj, mut rank)
+    refresh_all_ranks(layers.view_of(), mut rank)
+    best_cross = count_total_crossings(layers.view_of(), out_adj, in_adj, rank.view_of())
+    if best_cross == 0u64 { return 0u64 }
+
+    // PACE 2024 exact OSCM on small layers (<= 20 nodes, DP cap 10 -> <= 4 KB!) with local span check!
+    for l in 1u64..num_layers {
+        if layers[l].len() >= 2u64 && layers[l].len() <= 20u64 {
+            let span_lo = l - 1u64
+            let span_hi = l + 1u64
+            let c_before = count_span_crossings(layers.view_of(), out_adj, in_adj, rank.view_of(), span_lo, span_hi)
+            if c_before == 0u64 { continue }
+            let sr = collect_sorted_ranks(layers[l].view_of(), in_adj, rank.view_of())
+            let cand = solve_oscm_layer(layers[l].view_of(), sr.view_of(), 10u64)
+            let saved = layers[l].clone()
+            layers[l] = move cand
+            refresh_ranks(layers[l].view_of(), mut rank)
+            let c_after = count_span_crossings(layers.view_of(), out_adj, in_adj, rank.view_of(), span_lo, span_hi)
+            if c_after < c_before {
+                best_cross = best_cross - (c_before - c_after)
+            } else {
+                layers[l] = move saved
+                refresh_ranks(layers[l].view_of(), mut rank)
+            }
+        }
+    }
+    if best_cross > 0u64 {
+        let l = num_layers - 1u64
+        while l > 0u64 {
+            l -= 1u64
+            if layers[l].len() >= 2u64 && layers[l].len() <= 20u64 {
+                let span_lo = if l > 0u64 { l - 1u64 } else { 0u64 }
+                let span_hi = l + 1u64
+                let c_before = count_span_crossings(layers.view_of(), out_adj, in_adj, rank.view_of(), span_lo, span_hi)
+                if c_before == 0u64 { continue }
+                let sr = collect_sorted_ranks(layers[l].view_of(), out_adj, rank.view_of())
+                let cand = solve_oscm_layer(layers[l].view_of(), sr.view_of(), 10u64)
+                let saved = layers[l].clone()
+                layers[l] = move cand
+                refresh_ranks(layers[l].view_of(), mut rank)
+                let c_after = count_span_crossings(layers.view_of(), out_adj, in_adj, rank.view_of(), span_lo, span_hi)
+                if c_after < c_before {
+                    best_cross = best_cross - (c_before - c_after)
+                } else {
+                    layers[l] = move saved
+                    refresh_ranks(layers[l].view_of(), mut rank)
+                }
+            }
+        }
+    }
+    best_cross
+}
+
+// ============================================================================
+// Stage 4: Corrected Size- & Port-Aware Brandes-Köpf (Research 37)
+// Fixes all 6 audited defects: Type-1/Type-2 conflicts, BWZ 2020 Flaws (S) & (A),
+// cyclic block-graph breaking, smallest-width 4-way alignment, and port `inner_shift`.
+// ============================================================================
+
+/// Detect Type-1 (non-inner vs inner) and Type-2 (inner vs inner) edge conflicts across adjacent layers.
+/// Returns a set of directed edge keys `edge_key(upper_node, lower_node)` forbidden from vertical alignment.
+priv fn mark_conflicts(
+    orig_n: u64,
+    layers: [Vec<u32>],
+    in_adj: [Vec<AdjEdge>],
+    rank: [u32],
+) -> Set<u64> {
+    let conflicts: Set<u64> = Set.new<u64>()
+    let num_layers = layers.len()
+    if num_layers < 3u64 { return conflicts }
+
+    for l in 1u64..(num_layers - 1u64) {
+        let row_lo = layers[l + 1u64].view_of()
+        let m_lo = row_lo.len()
+        if m_lo == 0u64 { continue }
+        let up_max = layers[l].len()
+
+        // Collect all inner segments (dummy -> dummy) between layer `l` and `l + 1`.
+        let inner_edges: Vec<(u32, u32, u32, u32)> = [] // (u, v, pos_u, pos_v)
+        for pos_v in 0u64..m_lo {
+            let v = row_lo[pos_v]
+            if v.to_u64() >= orig_n {
+                for e in in_adj[v.to_u64()] {
+                    if e.nbr.to_u64() >= orig_n {
+                        inner_edges.push((e.nbr, v, rank[e.nbr.to_u64()], pos_v.to_u32()))
+                    }
+                }
+            }
+        }
+        if inner_edges.is_empty() { continue }
+
+        // Type-2 conflicts: two inner segments cross -> mark the second one deterministically.
+        for a in 0u64..inner_edges.len() {
+            let ea = inner_edges[a]
+            for b in (a + 1u64)..inner_edges.len() {
+                let eb = inner_edges[b]
+                if (ea.2 < eb.2 && ea.3 > eb.3) || (ea.2 > eb.2 && ea.3 < eb.3) {
+                    let _ = conflicts.insert(edge_key(eb.0, eb.1))
+                }
+            }
+        }
+
+        // Type-1 conflicts: non-inner segment crosses any inner segment -> mark the non-inner segment.
+        let k0: u64 = 0u64
+        let l_cursor: u64 = 0u64
+        for l1 in 0u64..m_lo {
+            let v1 = row_lo[l1]
+            let is_inner_v = v1.to_u64() >= orig_n
+                && in_adj[v1.to_u64()].len() > 0u64
+                && in_adj[v1.to_u64()][0].nbr.to_u64() >= orig_n
+            if l1 + 1u64 == m_lo || is_inner_v {
+                let k1 = if is_inner_v {
+                    rank[in_adj[v1.to_u64()][0].nbr.to_u64()].to_u64()
+                } else {
+                    up_max
+                }
+                while l_cursor <= l1 {
+                    let vl = row_lo[l_cursor]
+                    for e in in_adj[vl.to_u64()] {
+                        let u = e.nbr
+                        let is_inner = u.to_u64() >= orig_n && vl.to_u64() >= orig_n
+                        if !is_inner {
+                            let ku = rank[u.to_u64()].to_u64()
+                            if ku < k0 || ku > k1 {
+                                let _ = conflicts.insert(edge_key(u, vl))
+                            }
+                        }
+                    }
+                    l_cursor += 1u64
+                }
+                if is_inner_v { k0 = k1 }
+            }
+        }
+    }
+    conflicts
+}
+
+/// One corrected Size- & Port-Aware Brandes-Kopf directional pass (`down`/`up` × `left`/`right`).
+/// Implements:
+/// - Type-1/Type-2 conflict avoidance
+/// - Port-offset-exact `inner_shift` alignment
+/// - Cyclic block-graph detection & splitting (so ZERO blocks ever stall at `x = 0.0`!)
+/// - Brandes-Walter-Zink (2020) reverse-topological class-DAG compaction (Flaws S & A fixed!)
+priv fn bk_pass(
+    orig_n: u64,
+    total: u64,
+    layers: [Vec<u32>],
+    in_adj: [Vec<AdjEdge>],
+    out_adj: [Vec<AdjEdge>],
+    widths: [f32],
+    node_gap: f32,
+    conflicts: Set<u64>,
+    down: bool,
+    right_to_left: bool,
+) -> Vec<f32> {
+    let num_layers = layers.len()
+    let work: Vec<Vec<u32>> = []
+    let pos = Vec.filled(total, 0u32)
+    for l in 0u64..num_layers {
+        let src_l = if down { l } else { num_layers - 1u64 - l }
+        let row: Vec<u32> = []
+        let k = layers[src_l].len()
+        for i in 0u64..k {
+            let u = if right_to_left { layers[src_l][k - 1u64 - i] } else { layers[src_l][i] }
+            pos[u.to_u64()] = i.to_u32()
+            row.push(u)
+        }
+        work.push(move row)
+    }
+
+    // Step 1: Vertical alignment respecting Type-1/Type-2 conflicts + port `inner_shift`.
+    let root: Vec<u32> = Vec.with_capacity<u32>(total)
+    for i in 0u64..total { root.push(i.to_u32()) }
+    let inner_shift = Vec.filled(total, 0.0f32)
+    let dir_sign = if right_to_left { -1.0f32 } else { 1.0f32 }
+
+    for l in 1u64..num_layers {
+        let last_r: i64 = -1i64
+        for u in work[l] {
+            let ui = u.to_u64()
+            let nbrs = if down { in_adj[ui].view_of() } else { out_adj[ui].view_of() }
+            if nbrs.len() == 0u64 { continue }
+            let npos: Vec<(u32, u32, f32, f32)> = Vec.with_capacity<(u32, u32, f32, f32)>(nbrs.len())
+            for nb in nbrs {
+                npos.push((pos[nb.nbr.to_u64()], nb.nbr, nb.self_off, nb.nbr_off))
+            }
+            npos.sort_by { a, b =>
+                let c0 = std.Ord.cmp(a.0, b.0)
+                if c0 != .Equal { c0 } else { std.Ord.cmp(a.1, b.1) }
+            }
+            let d = npos.len()
+            let m0 = (d - 1u64) / 2u64
+            let m1 = d / 2u64
+            let cand_idx = m0
+            let chosen = false
+            while cand_idx <= m1 && !chosen {
+                let p_rank = npos[cand_idx].0.to_i64()
+                let parent = npos[cand_idx].1
+                let ck = if down { edge_key(parent, u) } else { edge_key(u, parent) }
+                // Inner segments (dummy-dummy) take priority; skip marked conflict edges!
+                let is_conflict = conflicts.contains(ck)
+                if !is_conflict && p_rank > last_r {
+                    let pi = parent.to_u64()
+                    root[ui] = root[pi]
+                    // Align port centers: x[u] + self_off == x[parent] + nbr_off (mirrored when right_to_left).
+                    let off_delta = (npos[cand_idx].3 - npos[cand_idx].2) * dir_sign
+                    inner_shift[ui] = inner_shift[pi] + off_delta
+                    last_r = p_rank
+                    chosen = true
+                }
+                cand_idx += 1u64
+            }
+        }
+    }
+
+    // Step 2: Build block separation DAG; if a block cycle exists (topo.len() < root_count),
+    // split only the cyclic block SCCs via Tarjan and rebuild so ZERO blocks ever stall at x = 0.0!
+    let blk_out: Vec<Vec<(u32, f32)>> = []
+    let blk_in = Vec.filled(total, 0u32)
+    let topo: Vec<u32> = Vec.with_capacity<u32>(total)
+    let sink: Vec<u32> = Vec.with_capacity<u32>(total)
+    let bx = Vec.filled(total, 0.0f32)
+
+    for attempt in 0u32..2u32 {
+        blk_out.clear()
+        for _ in 0u64..total { blk_out.push([]) }
+        for i in 0u64..total {
+            blk_in[i] = 0u32
+            bx[i] = 0.0f32
+        }
+        for l in 0u64..num_layers {
+            let row = work[l].view_of()
+            for i in 1u64..row.len() {
+                let a = row[i - 1u64]
+                let b = row[i]
+                let ai = a.to_u64()
+                let bi = b.to_u64()
+                let ra = root[ai]
+                let rb = root[bi]
+                if ra != rb {
+                    let sep = 0.5f32 * widths[ai] + 0.5f32 * widths[bi] + node_gap + inner_shift[ai] - inner_shift[bi]
+                    blk_out[ra.to_u64()].push((rb, sep))
+                    blk_in[rb.to_u64()] += 1u32
+                }
+            }
+        }
+        topo.clear()
+        sink.clear()
+        let root_count: u64 = 0u64
+        for i in 0u64..total {
+            sink.push(i.to_u32())
+            if root[i] == i.to_u32() {
+                root_count += 1u64
+                if blk_in[i] == 0u32 {
+                    topo.push(i.to_u32())
+                }
+            }
+        }
+        let head: u64 = 0u64
+        while head < topo.len() {
+            let u = topo[head]
+            head += 1u64
+            let ui = u.to_u64()
+            let xu = bx[ui]
+            for edge in blk_out[ui] {
+                let v = edge.0
+                let vi = v.to_u64()
+                let cand = xu + edge.1
+                if cand > bx[vi] || sink[vi] == v {
+                    if cand > bx[vi] {
+                        bx[vi] = cand
+                        sink[vi] = sink[ui]
+                    } else if sink[vi] == v {
+                        sink[vi] = sink[ui]
+                    }
+                }
+                blk_in[vi] -= 1u32
+                if blk_in[vi] == 0u32 {
+                    topo.push(v)
+                }
+            }
+        }
+        if topo.len() == root_count || attempt == 1u32 {
+            break
+        }
+        // Slow path: cyclic block graph detected -> split cyclic block SCCs into single-node blocks and retry.
+        let blk_adj_ids: Vec<Vec<u32>> = []
+        for i in 0u64..total {
+            let ids: Vec<u32> = Vec.with_capacity<u32>(blk_out[i].len())
+            for e in blk_out[i] { ids.push(e.0) }
+            blk_adj_ids.push(move ids)
+        }
+        let (b_comp, b_num_comps) = tarjan_scc(total, blk_adj_ids.view_of())
+        let b_comp_size = Vec.filled(b_num_comps.to_u64(), 0u32)
+        for i in 0u64..total {
+            if root[i] == i.to_u32() {
+                b_comp_size[b_comp[i].to_u64()] += 1u32
+            }
+        }
+        for i in 0u64..total {
+            let r = root[i].to_u64()
+            if b_comp_size[b_comp[r].to_u64()] > 1u32 {
+                root[i] = i.to_u32()
+                inner_shift[i] = 0.0f32
+            }
+        }
+    }
+
+    // Step 5 (BWZ 2020 Flaw A fix): Reverse-topological class-DAG compaction!
+    // Pull every source/floating class rightward as tightly as all its outgoing constraints allow
+    // without ever violating any cross-class separation constraint.
+    let class_out: Vec<Vec<(u32, f32)>> = []
+    for _ in 0u64..total { class_out.push([]) }
+    let class_has_out = Vec.filled(total, false)
+    for ui in 0u64..total {
+        if root[ui] != ui.to_u32() { continue }
+        let su = sink[ui]
+        for edge in blk_out[ui] {
+            let vi = edge.0.to_u64()
+            let sv = sink[vi]
+            if su != sv {
+                // Constraint: (bx[vi] + shift[sv]) - (bx[ui] + shift[su]) >= edge.1
+                // <=> shift[su] <= shift[sv] + (bx[vi] - bx[ui] - edge.1)
+                let slack = bx[vi] - bx[ui] - edge.1
+                class_out[su.to_u64()].push((sv, slack))
+                class_has_out[su.to_u64()] = true
+            }
+        }
+    }
+    // Reverse topological walk over blocks propagates exact transitive `class_shift` bounds (Flaw A).
+    let inf_shift = 1.0e30f32
+    let class_shift = Vec.filled(total, inf_shift)
+    let ti = topo.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        let r = topo[ti].to_u64()
+        let s = sink[r].to_u64()
+        if !class_has_out[s] {
+            class_shift[s] = 0.0f32
+        } else {
+            let best = class_shift[s]
+            for ce in class_out[s] {
+                let target_s = ce.0.to_u64()
+                let t_shift = if class_shift[target_s] < inf_shift * 0.5f32 { class_shift[target_s] } else { 0.0f32 }
+                let bound = t_shift + ce.1
+                if bound < best { best = bound }
+            }
+            if best < inf_shift * 0.5f32 {
+                class_shift[s] = best
+            } else {
+                class_shift[s] = 0.0f32
+            }
+        }
+    }
+
+    // Step 6 (BWZ 2020 Flaw S fix): Shift roots ONCE in Pass 1, then copy root + inner_shift in Pass 2!
+    for i in 0u64..total {
+        if root[i] == i.to_u32() {
+            let sh = class_shift[sink[i].to_u64()]
+            if sh < inf_shift * 0.5f32 && sh > 0.0f32 {
+                bx[i] += sh
+            }
+        }
+    }
+    let cx = Vec.filled(total, 0.0f32)
+    let _orig = orig_n
+    for i in 0u64..total {
+        let v = bx[root[i].to_u64()] + inner_shift[i]
+        cx[i] = if right_to_left { -v } else { v }
+    }
+    cx
+}
+
+/// Align all 4 BK directional passes to the narrowest pass's `[min, max]` interval (BK02 Alg. 3).
+priv fn align_four_passes(
+    total: u64,
+    widths: [f32],
+    mut c_dl: Vec<f32>,
+    mut c_dr: Vec<f32>,
+    mut c_ul: Vec<f32>,
+    mut c_ur: Vec<f32>,
+) {
+    if total == 0u64 { return }
+    let min_dl = 1.0e30f32; let max_dl = -1.0e30f32
+    let min_dr = 1.0e30f32; let max_dr = -1.0e30f32
+    let min_ul = 1.0e30f32; let max_ul = -1.0e30f32
+    let min_ur = 1.0e30f32; let max_ur = -1.0e30f32
+    for i in 0u64..total {
+        let hw = 0.5f32 * widths[i]
+        if c_dl[i] - hw < min_dl { min_dl = c_dl[i] - hw }
+        if c_dl[i] + hw > max_dl { max_dl = c_dl[i] + hw }
+        if c_dr[i] - hw < min_dr { min_dr = c_dr[i] - hw }
+        if c_dr[i] + hw > max_dr { max_dr = c_dr[i] + hw }
+        if c_ul[i] - hw < min_ul { min_ul = c_ul[i] - hw }
+        if c_ul[i] + hw > max_ul { max_ul = c_ul[i] + hw }
+        if c_ur[i] - hw < min_ur { min_ur = c_ur[i] - hw }
+        if c_ur[i] + hw > max_ur { max_ur = c_ur[i] + hw }
+    }
+    let w_dl = max_dl - min_dl
+    let w_dr = max_dr - min_dr
+    let w_ul = max_ul - min_ul
+    let w_ur = max_ur - min_ur
+
+    let best_min = min_dl
+    let best_max = max_dl
+    let best_w = w_dl
+    if w_dr < best_w { best_w = w_dr; best_min = min_dr; best_max = max_dr }
+    if w_ul < best_w { best_w = w_ul; best_min = min_ul; best_max = max_ul }
+    if w_ur < best_w { best_min = min_ur; best_max = max_ur }
+
+    // Left-biased passes align to `best_min`; right-biased passes align to `best_max`.
+    let shift_dl = best_min - min_dl
+    let shift_ul = best_min - min_ul
+    let shift_dr = best_max - max_dr
+    let shift_ur = best_max - max_ur
+    for i in 0u64..total {
+        c_dl[i] += shift_dl
+        c_ul[i] += shift_ul
+        c_dr[i] += shift_dr
+        c_ur[i] += shift_ur
+    }
+}
+
+priv fn median4_avg(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let lo = std.f32.min(std.f32.min(a, b), std.f32.min(c, d))
+    let hi = std.f32.max(std.f32.max(a, b), std.f32.max(c, d))
+    0.5f32 * ((a + b + c + d) - lo - hi)
+}
+
+priv fn raw_pass_has_overlap(layers: [Vec<u32>], widths: [f32], cx: [f32], node_gap: f32) -> bool {
+    let tol = 1.0e-3f32
+    for l in 0u64..layers.len() {
+        let row = layers[l].view_of()
+        for i in 1u64..row.len() {
+            let a = row[i - 1u64].to_u64()
+            let b = row[i].to_u64()
+            let need = 0.5f32 * widths[a] + 0.5f32 * widths[b] + node_gap
+            if cx[b] - cx[a] + tol < need {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Diagnostic verifier confirming every individual raw BK pass (DL, DR, UL, UR) produces
+/// ZERO intra-layer overlaps without relying on any post-hoc clamp!
+pub fn verify_raw_bk_passes_overlap_free(input: LayoutInput, cfg: LayeredConfig) -> bool fails { LayoutError } {
+    validate_input(input)?
+    let n = input.widths.len()
+    if n <= 1u64 { return true }
+    let dag_edges = break_cycles(n, input)
+    let (real_layers, num_layers_u32) = assign_layers(n, dag_edges.view_of())
+    let num_layers = num_layers_u32.to_u64()
+
+    let widths: Vec<f32> = []
+    let node_layer: Vec<u32> = []
+    for i in 0u64..n {
+        widths.push(input.widths[i])
+        node_layer.push(real_layers[i])
+    }
+    let proper_edges: Vec<DirEdge> = []
+    for e in dag_edges {
+        let lu = real_layers[e.u.to_u64()]
+        let lv = real_layers[e.v.to_u64()]
+        if lv <= lu + 1u32 {
+            proper_edges.push(e)
+        } else {
+            let prev = e.u
+            let cur_l = lu + 1u32
+            let first = true
+            while cur_l < lv {
+                let dummy = widths.len().to_u32()
+                widths.push(0.0f32)
+                node_layer.push(cur_l)
+                proper_edges.push(DirEdge {
+                    u: prev,
+                    v: dummy,
+                    port: e.port,
+                    src_off: if first { e.src_off } else { 0.0f32 },
+                    dst_off: 0.0f32,
+                })
+                first = false
+                prev = dummy
+                cur_l += 1u32
+            }
+            proper_edges.push(DirEdge { u: prev, v: e.v, port: e.port, src_off: 0.0f32, dst_off: e.dst_off })
+        }
+    }
+    let total = widths.len()
+    let out_adj: Vec<Vec<AdjEdge>> = []
+    let in_adj: Vec<Vec<AdjEdge>> = []
+    for _ in 0u64..total { out_adj.push([]); in_adj.push([]) }
+    for e in proper_edges {
+        out_adj[e.u.to_u64()].push(AdjEdge { nbr: e.v, port: e.port, self_off: e.src_off, nbr_off: e.dst_off })
+        in_adj[e.v.to_u64()].push(AdjEdge { nbr: e.u, port: e.port, self_off: e.dst_off, nbr_off: e.src_off })
+    }
+    let layers: Vec<Vec<u32>> = []
+    for _ in 0u64..num_layers { layers.push([]) }
+    for i in 0u64..total { layers[node_layer[i].to_u64()].push(i.to_u32()) }
+    let rank = Vec.filled(total, 0u32)
+    let (best_layers, _c) = refine_layers(mut layers, in_adj.view_of(), out_adj.view_of(), mut rank, cfg.sweeps)
+    refresh_all_ranks(best_layers.view_of(), mut rank)
+    let conflicts = mark_conflicts(n, best_layers.view_of(), in_adj.view_of(), rank.view_of())
+
+    let c_dl = bk_pass(n, total, best_layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, true, false)
+    let c_dr = bk_pass(n, total, best_layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, true, true)
+    let c_ul = bk_pass(n, total, best_layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, false, false)
+    let c_ur = bk_pass(n, total, best_layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, false, true)
+    !raw_pass_has_overlap(best_layers.view_of(), widths.view_of(), c_dl.view_of(), cfg.node_gap)
+        && !raw_pass_has_overlap(best_layers.view_of(), widths.view_of(), c_dr.view_of(), cfg.node_gap)
+        && !raw_pass_has_overlap(best_layers.view_of(), widths.view_of(), c_ul.view_of(), cfg.node_gap)
+        && !raw_pass_has_overlap(best_layers.view_of(), widths.view_of(), c_ur.view_of(), cfg.node_gap)
+}
+
+/// Run the SOTA 4-stage Sugiyama / ELK-style layered DAG layout.
+pub fn layout_layered(input: LayoutInput, cfg: LayeredConfig) -> LayoutResult fails { LayoutError } {
+    validate_input(input)?
+    if !std.f32.is_finite(cfg.node_gap) || !std.f32.is_finite(cfg.layer_gap)
+        || !std.f32.is_finite(cfg.anchor_weight)
+        || cfg.node_gap < 0.0f32 || cfg.layer_gap < 0.0f32
+        || cfg.anchor_weight < 0.0f32 || cfg.anchor_weight > 1.0f32 {
+        fail .InvalidConfig
+    }
+    let n = input.widths.len()
+    if n == 0u64 {
+        return LayoutResult.empty()
+    }
+
+    // Stage 1: Tarjan SCC-first + bucketed ELS FAS cycle breaking (0 inter-SCC reversals).
+    let dag_edges = break_cycles(n, input)
+
+    // Stage 2: Longest-path layering + dummy nodes carrying port offsets.
+    let (real_layers, num_layers_u32) = assign_layers(n, dag_edges.view_of())
+    let num_layers = num_layers_u32.to_u64()
+
+    let widths: Vec<f32> = []
+    let node_layer: Vec<u32> = []
+    for i in 0u64..n {
+        widths.push(input.widths[i])
+        node_layer.push(real_layers[i])
+    }
+    let proper_edges: Vec<DirEdge> = []
+    for e in dag_edges {
+        let lu = real_layers[e.u.to_u64()]
+        let lv = real_layers[e.v.to_u64()]
+        if lv <= lu + 1u32 {
+            proper_edges.push(e)
+        } else {
+            let prev = e.u
+            let cur_l = lu + 1u32
+            let first = true
+            while cur_l < lv {
+                let dummy = widths.len().to_u32()
+                widths.push(0.0f32)
+                node_layer.push(cur_l)
+                proper_edges.push(DirEdge {
+                    u: prev,
+                    v: dummy,
+                    port: e.port,
+                    src_off: if first { e.src_off } else { 0.0f32 },
+                    dst_off: 0.0f32,
+                })
+                first = false
+                prev = dummy
+                cur_l += 1u32
+            }
+            proper_edges.push(DirEdge { u: prev, v: e.v, port: e.port, src_off: 0.0f32, dst_off: e.dst_off })
+        }
+    }
+    let total = widths.len()
+
+    let out_adj: Vec<Vec<AdjEdge>> = []
+    let in_adj: Vec<Vec<AdjEdge>> = []
+    for _ in 0u64..total {
+        out_adj.push([])
+        in_adj.push([])
+    }
+    for e in proper_edges {
+        out_adj[e.u.to_u64()].push(AdjEdge { nbr: e.v, port: e.port, self_off: e.src_off, nbr_off: e.dst_off })
+        in_adj[e.v.to_u64()].push(AdjEdge { nbr: e.u, port: e.port, self_off: e.dst_off, nbr_off: e.src_off })
+    }
+
+    let layers: Vec<Vec<u32>> = []
+    for _ in 0u64..num_layers { layers.push([]) }
+    for i in 0u64..total {
+        layers[node_layer[i].to_u64()].push(i.to_u32())
+    }
+
+    let has_anchors = input.anchor_x.len() == n
+    if has_anchors {
+        for l in 0u64..num_layers {
+            layers[l].sort_by { a, b =>
+                let ax = if a.to_u64() < n { input.anchor_x[a.to_u64()] } else { 0.0f32 }
+                let bx = if b.to_u64() < n { input.anchor_x[b.to_u64()] } else { 0.0f32 }
+                let c0 = cmp_f32_total(ax, bx)
+                if c0 != .Equal { c0 } else { std.Ord.cmp(a, b) }
+            }
+        }
+    }
+
+    // Stage 3: SOTA crossing minimization (BJM + sorted-merge sifting + RCM + Global Block Sifting + exact OSCM).
+    let rank = Vec.filled(total, 0u32)
+    let base_ref = refine_layers(mut layers, in_adj.view_of(), out_adj.view_of(), mut rank, cfg.sweeps)
+    let best_layers = move base_ref.0
+    let best_cross = base_ref.1
+
+    if !has_anchors && best_cross > 0u64 && num_layers >= 2u64 {
+        let rcm_init = build_rcm_block_layers(total, best_layers.view_of(), in_adj.view_of(), out_adj.view_of())
+        let rcm_ref = refine_layers(mut rcm_init, in_adj.view_of(), out_adj.view_of(), mut rank, cfg.sweeps)
+        if rcm_ref.1 < best_cross {
+            best_layers = move rcm_ref.0
+            best_cross = rcm_ref.1
+        }
+    }
+    if best_cross > 0u64 {
+        best_cross = polish_layers_sota(n, total, mut best_layers, node_layer.view_of(), in_adj.view_of(), out_adj.view_of(), mut rank, best_cross)
+    }
+    layers = move best_layers
+    refresh_all_ranks(layers.view_of(), mut rank)
+
+    // Stage 4: Corrected Size- & Port-Aware Brandes-Kopf + narrowest-pass 4-way alignment.
+    let conflicts = mark_conflicts(n, layers.view_of(), in_adj.view_of(), rank.view_of())
+    let c_dl = bk_pass(n, total, layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, true, false)
+    let c_dr = bk_pass(n, total, layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, true, true)
+    let c_ul = bk_pass(n, total, layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, false, false)
+    let c_ur = bk_pass(n, total, layers.view_of(), in_adj.view_of(), out_adj.view_of(), widths.view_of(), cfg.node_gap, conflicts, false, true)
+    align_four_passes(total, widths.view_of(), mut c_dl, mut c_dr, mut c_ul, mut c_ur)
+
+    let xs = Vec.filled(n, 0.0f32)
+    let ys = Vec.filled(n, 0.0f32)
+    let cur_y = 0.0f32
+    for l in 0u64..num_layers {
+        let row = layers[l].view_of()
+        let band_h = 0.0f32
+        let has_real = false
+        let prev_right = 0.0f32
+        for u in row {
+            let ui = u.to_u64()
+            if ui >= n { continue }
+            let cx = median4_avg(c_dl[ui], c_dr[ui], c_ul[ui], c_ur[ui])
+            if has_anchors && cfg.anchor_weight > 0.0f32 {
+                let target_cx = input.anchor_x[ui] + 0.5f32 * input.widths[ui]
+                cx = (1.0f32 - cfg.anchor_weight) * cx + cfg.anchor_weight * target_cx
+            }
+            let x = cx - 0.5f32 * input.widths[ui]
+            if has_real {
+                let min_x = prev_right + cfg.node_gap
+                if x < min_x { x = min_x }
+            }
+            xs[ui] = x
+            prev_right = x + input.widths[ui]
+            if input.heights[ui] > band_h { band_h = input.heights[ui] }
+            has_real = true
+        }
+        if has_real {
+            for u in row {
+                let ui = u.to_u64()
+                if ui < n {
+                    ys[ui] = cur_y + 0.5f32 * (band_h - input.heights[ui])
+                }
+            }
+            cur_y += band_h + cfg.layer_gap
+        }
+    }
+
+    let crossings_u32 = if best_cross > std.u32.MAX.to_u64() { std.u32.MAX } else { best_cross.to_u32() }
+    finalize_result(
+        input.widths.view_of(),
+        input.heights.view_of(),
+        move xs,
+        move ys,
+        move real_layers,
+        crossings_u32,
+    )
+}

@@ -1,0 +1,207 @@
+// Real gate-level 8-bit CPU running programs on 4-state logic gates (vein_exec.CircuitSim)
+// paired with a 4-level zoomable chip hierarchy (Die -> Blocks -> Gates -> Transistors).
+
+/// Selectable program wired into the gate-level 8-bit CPU datapath.
+@derive(Copy, Eq, Show)
+pub enum CpuProgram {
+    Fibonacci
+    BinaryCounter
+}
+
+/// Live architectural + gate-level snapshot produced on every CPU clock cycle.
+@derive(Eq, Show)
+pub struct CpuSnapshot {
+    pub cycle: u64
+    pub pc: u8
+    pub r0: u8
+    pub r1: u8
+    pub alu_out: u8
+    pub carry: bool
+    pub zero: bool
+    pub gate_signals: Vec<u8>
+}
+
+/// Gate-level 8-bit CPU with clocked DFF registers (R0, R1, PC), 8-bit ripple-carry
+/// full-adder ALU, PC +1 incrementer, and program-select Mux2 control datapath.
+pub struct CpuDemo {
+    priv sim: vein.exec.CircuitSim
+    priv r0: [NodeId; 8]
+    priv r1: [NodeId; 8]
+    priv pc: [NodeId; 8]
+    priv alu_out: [NodeId; 8]
+    priv carry: NodeId
+    priv zero: NodeId
+    priv probed: Vec<NodeId>
+}
+
+priv fn read_bus8(sim: vein.exec.CircuitSim, bits: [NodeId; 8]) -> u8 fails { vein.exec.ExecError } {
+    let out: u8 = 0u8
+    for i in 0u64..8u64 {
+        if sim.value(bits[i])?.lane(0u64) == vein.exec.LogicBit.One {
+            out |= (1u8 << i.to_u8())
+        }
+    }
+    out
+}
+
+priv fn logic_bit_code(bit: vein.exec.LogicBit) -> u8 {
+    match bit {
+        vein.exec.LogicBit.Zero => 0u8
+        vein.exec.LogicBit.One => 1u8
+        vein.exec.LogicBit.Z => 2u8
+        vein.exec.LogicBit.X => 3u8
+    }
+}
+
+/// Build and compile a gate-level 8-bit CPU configured for `program`.
+pub fn CpuDemo.new(program: CpuProgram) -> CpuDemo fails { vein.exec.ExecError } {
+    let sim = vein.exec.CircuitSim.new()
+    let c0 = sim.add_const(vein.exec.Val64.zero())?
+    let c1 = sim.add_const(vein.exec.Val64.one())?
+    let is_fib = match program {
+        CpuProgram.Fibonacci => c1
+        CpuProgram.BinaryCounter => c0
+    }
+
+    // 8-bit DFF registers: R0 initialized to 0, R1 initialized to 1, PC initialized to 0.
+    let r0: [NodeId; 8] = [
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+    ]
+    let r1: [NodeId; 8] = [
+        sim.add_dff_placeholder(vein.exec.Val64.one())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+    ]
+    let pc: [NodeId; 8] = [
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+        sim.add_dff_placeholder(vein.exec.Val64.zero())?, sim.add_dff_placeholder(vein.exec.Val64.zero())?,
+    ]
+
+    // 8-bit ripple-carry full-adder ALU computing R0 + R1, plus 8-bit PC + 1 incrementer.
+    let alu_out: [NodeId; 8] = [c0, c0, c0, c0, c0, c0, c0, c0]
+    let alu_carry = c0
+    let pc_carry = c1
+    for i in 0u64..8u64 {
+        let fa = vein.exec.build_full_adder(mut sim, r0[i], r1[i], alu_carry)?
+        alu_out[i] = fa.sum
+        alu_carry = fa.cout
+
+        // Fibonacci: R0 <- R1, R1 <- alu_out. BinaryCounter: R0 <- alu_out, R1 <- R1 (1).
+        let r0_next = sim.add_mux2(is_fib, fa.sum, r1[i])?
+        let r1_next = sim.add_mux2(is_fib, r1[i], fa.sum)?
+        sim.wire_dff(r0[i], r0_next)?
+        sim.wire_dff(r1[i], r1_next)?
+
+        // PC incrementer via half-adder chain (PC + 1).
+        let pc_sum = sim.add_xor(pc[i], pc_carry)?
+        pc_carry = sim.add_and(pc[i], pc_carry)?
+        sim.wire_dff(pc[i], pc_sum)?
+    }
+
+    // Zero flag = NOR over all 8 ALU output bits.
+    let o01 = sim.add_or(alu_out[0], alu_out[1])?
+    let o23 = sim.add_or(alu_out[2], alu_out[3])?
+    let o45 = sim.add_or(alu_out[4], alu_out[5])?
+    let o67 = sim.add_or(alu_out[6], alu_out[7])?
+    let o03 = sim.add_or(o01, o23)?
+    let o47 = sim.add_or(o45, o67)?
+    let zero = sim.add_nor(o03, o47)?
+
+    sim.compile()?
+
+    let probed: Vec<NodeId> = Vec.with_capacity<NodeId>(34u64)
+    for i in 0u64..8u64 { probed.push(r0[i]) }
+    for i in 0u64..8u64 { probed.push(r1[i]) }
+    for i in 0u64..8u64 { probed.push(pc[i]) }
+    for i in 0u64..8u64 { probed.push(alu_out[i]) }
+    probed.push(alu_carry)
+    probed.push(zero)
+
+    CpuDemo { sim, r0, r1, pc, alu_out, carry: alu_carry, zero, probed }
+}
+
+/// Total logic gates and flip-flops compiled in the CPU netlist.
+pub fn CpuDemo.gate_count(cpu: CpuDemo) -> u32 {
+    cpu.sim.gate_count()
+}
+
+/// Capture the current architectural and gate-signal snapshot without advancing the clock.
+pub fn CpuDemo.snapshot(cpu: CpuDemo) -> CpuSnapshot fails { vein.exec.ExecError } {
+    let sigs: Vec<u8> = Vec.with_capacity<u8>(cpu.probed.len())
+    for i in 0u64..cpu.probed.len() {
+        sigs.push(logic_bit_code(cpu.sim.value(cpu.probed[i])?.lane(0u64)))
+    }
+    CpuSnapshot {
+        cycle: cpu.sim.cycle(),
+        pc: read_bus8(cpu.sim, cpu.pc)?,
+        r0: read_bus8(cpu.sim, cpu.r0)?,
+        r1: read_bus8(cpu.sim, cpu.r1)?,
+        alu_out: read_bus8(cpu.sim, cpu.alu_out)?,
+        carry: cpu.sim.value(cpu.carry)?.lane(0u64) == vein.exec.LogicBit.One,
+        zero: cpu.sim.value(cpu.zero)?.lane(0u64) == vein.exec.LogicBit.One,
+        gate_signals: sigs,
+    }
+}
+
+/// Advance one rising clock edge on all DFF registers and return the resulting snapshot.
+pub fn CpuDemo.step_cycle(mut cpu: CpuDemo) -> CpuSnapshot fails { vein.exec.ExecError } {
+    cpu.sim.tick_clock()?
+    cpu.snapshot()?
+}
+
+priv fn populate_block_gates(
+    mut tree: LodTree,
+    block_id: u32,
+    bx: f64,
+    by: f64,
+    gate_count: u64,
+    gate_color: u32,
+    tx_color: u32,
+) fails { LodError } {
+    for g in 0u64..gate_count {
+        let gx = bx + 200.0 + (g % 4u64).to_f64() * 900.0
+        let gy = by + 400.0 + (g / 4u64).to_f64() * 1600.0
+        let gate_b = Aabb64.new(gx, gy, gx + 600.0, gy + 600.0)
+        let gid = tree.add_child(block_id, gate_b, 4u32, 6u32, .Hydrated, gate_color)?
+        for t in 0u64..4u64 {
+            let tx = gx + 50.0 + (t % 2u64).to_f64() * 260.0
+            let ty = gy + 50.0 + (t / 2u64).to_f64() * 260.0
+            let _ = tree.add_child(gid, Aabb64.new(tx, ty, tx + 180.0, ty + 180.0), 1u32, 2u32, .Hydrated, tx_color)?
+        }
+    }
+}
+
+priv fn build_cpu_lod_tree_inner() -> LodTree fails { LodError } {
+    let tree = LodTree.new()
+    let die = tree.add_root(Aabb64.new(0.0, 0.0, 10000.0, 10000.0), 256u32, 512u32, .Hydrated, 0x3A0A12FFu32)
+
+    let ctrl = tree.add_child(die, Aabb64.new(500.0, 500.0, 4500.0, 4500.0), 40u32, 64u32, .Hydrated, 0x6B1220FFu32)?
+    let regf = tree.add_child(die, Aabb64.new(500.0, 5500.0, 4500.0, 9500.0), 96u32, 160u32, .Hydrated, 0x8C1828FFu32)?
+    let alu = tree.add_child(die, Aabb64.new(5500.0, 500.0, 9500.0, 4500.0), 80u32, 192u32, .Hydrated, 0xB81D30FFu32)?
+    let rom = tree.add_child(die, Aabb64.new(5500.0, 5500.0, 9500.0, 9500.0), 40u32, 96u32, .Hydrated, 0x52101BFFu32)?
+
+    populate_block_gates(mut tree, ctrl, 500.0, 500.0, 4u64, 0xA82034FFu32, 0xE63950FFu32)?
+    populate_block_gates(mut tree, regf, 500.0, 5500.0, 8u64, 0xC4243BFFu32, 0xFF4D66FFu32)?
+    populate_block_gates(mut tree, alu, 5500.0, 500.0, 8u64, 0xD92B42FFu32, 0xFF667DFFu32)?
+    populate_block_gates(mut tree, rom, 5500.0, 5500.0, 4u64, 0x8F1D2EFFu32, 0xCC334AFFu32)?
+
+    let _ = tree.add_bus(BusProxy { src_cluster: ctrl, dst_cluster: alu, wire_count: 4u32, signal_bits: 0x0Fu32, width_hint: 3.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: regf, dst_cluster: alu, wire_count: 16u32, signal_bits: 0xFFu32, width_hint: 5.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: alu, dst_cluster: regf, wire_count: 8u32, signal_bits: 0xAAu32, width_hint: 4.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: rom, dst_cluster: ctrl, wire_count: 8u32, signal_bits: 0x55u32, width_hint: 3.5f32 })
+
+    tree.finalize()
+    tree
+}
+
+/// Build a 4-level zoomable chip hierarchy (CPU Die -> Control/RegFile/ALU/ROM -> Gates -> Transistors)
+/// with aggregated 8-bit inter-block buses.
+pub fn build_cpu_lod_tree() -> LodTree {
+    build_cpu_lod_tree_inner() catch { LodError.InvalidParent => LodTree.new() }
+}

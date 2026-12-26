@@ -1,0 +1,278 @@
+namespace vein.exec
+
+// Deterministic Time-Travel & Causal Trace (`TraceHistory`) for ReactiveGraph.
+// Records sparse per-tick state deltas and causal wire attribution, supports
+// deterministic forward/backward scrubbing (`scrub_to`), causal blame queries
+// (`blame_causes`), and fault injection + baseline diffing (`inject_fault`, `diff_from_baseline`).
+
+/// Single node value transition recorded at one execution tick.
+@derive(Copy, Eq, Show)
+pub struct StateDelta {
+    pub node: NodeId
+    pub old_val: f64
+    pub new_val: f64
+}
+
+/// Directed causal attribution edge `(src_node -> dst_node)` recorded at `tick`.
+@derive(Copy, Eq, Show)
+pub struct CausalLink {
+    pub tick: u64
+    pub src_node: NodeId
+    pub dst_node: NodeId
+    pub src_old: f64
+    pub src_new: f64
+    pub dst_new: f64
+}
+
+/// Difference between a node's unfaulted baseline value and its current faulted value.
+@derive(Copy, Eq, Show)
+pub struct BaselineDiff {
+    pub node: NodeId
+    pub baseline_val: f64
+    pub faulted_val: f64
+}
+
+priv struct TickRecord {
+    priv tick: u64
+    priv deltas: Vec<StateDelta>
+    priv causal_links: Vec<CausalLink>
+}
+
+/// Deterministic timeline of sparse state deltas and causal edges over a `ReactiveGraph`.
+pub struct TraceHistory {
+    priv node_ids: Vec<NodeId>
+    priv baseline_vals: Vec<f64>
+    priv ticks: Vec<TickRecord>
+    priv cursor_tick: u64
+}
+
+/// Capture tick 0 baseline state from a compiled `ReactiveGraph`.
+pub fn TraceHistory.capture_initial(g: ReactiveGraph) -> TraceHistory fails { ExecError } {
+    if !reactive_is_compiled(g) {
+        fail .NotCompiled
+    }
+    let ids_v = reactive_node_ids_view(g)
+    let vals_v = reactive_values_view(g)
+    let node_ids: Vec<NodeId> = Vec.with_capacity<NodeId>(ids_v.len())
+    let baseline_vals: Vec<f64> = Vec.with_capacity<f64>(vals_v.len())
+    for i in 0..ids_v.len() {
+        node_ids.push(ids_v[i])
+        baseline_vals.push(vals_v[i])
+    }
+    TraceHistory {
+        node_ids: move node_ids
+        baseline_vals: move baseline_vals
+        ticks: []
+        cursor_tick: 0
+    }
+}
+
+/// Total number of recorded ticks (`0..=tick_count()` are valid scrub targets).
+pub fn TraceHistory.tick_count(tr: TraceHistory) -> u64 { tr.ticks.len() }
+
+/// Current tick position in the timeline.
+pub fn TraceHistory.current_tick(tr: TraceHistory) -> u64 { tr.cursor_tick }
+
+/// Propagate pending edits in `g`, record sparse deltas & causal links as a new tick,
+/// and return the new 1-based tick index.
+pub fn TraceHistory.step_and_record(
+    mut tr: TraceHistory,
+    mut g: ReactiveGraph,
+) -> u64 fails { ExecError } {
+    if !reactive_is_compiled(g) {
+        fail .NotCompiled
+    }
+    // Truncate any future branch if recording after scrubbing backward.
+    while tr.ticks.len() > tr.cursor_tick {
+        let _popped = try tr.ticks.pop()
+    }
+
+    let n = tr.baseline_vals.len()
+    let prev_vals = tr.baseline_vals.clone()
+    let _evals = g.propagate()?
+    let next_vals = reactive_values_view(g)
+
+    let changed: Vec<bool> = Vec.with_capacity<bool>(n)
+    let deltas: Vec<StateDelta> = []
+    for i in 0..n {
+        let old_v = prev_vals[i]
+        let new_v = next_vals[i]
+        if old_v.to_bits() != new_v.to_bits() {
+            changed.push(true)
+            deltas.push(StateDelta { node: tr.node_ids[i], old_val: old_v, new_val: new_v })
+            tr.baseline_vals[i] = new_v
+        } else {
+            changed.push(false)
+        }
+    }
+
+    let tick = tr.ticks.len() + 1
+    let causal_links: Vec<CausalLink> = []
+    for i in 0..n {
+        if !changed[i] { continue }
+        let (arity, in0, in1, in2) = reactive_inputs_of(g, i)
+        let dst = tr.node_ids[i]
+        let dst_new = next_vals[i]
+        if arity >= 1 {
+            let s = in0.to_u64()
+            if changed[s] {
+                causal_links.push(CausalLink {
+                    tick
+                    src_node: tr.node_ids[s]
+                    dst_node: dst
+                    src_old: prev_vals[s]
+                    src_new: next_vals[s]
+                    dst_new
+                })
+            }
+        }
+        if arity >= 2 && in1 != in0 {
+            let s = in1.to_u64()
+            if changed[s] {
+                causal_links.push(CausalLink {
+                    tick
+                    src_node: tr.node_ids[s]
+                    dst_node: dst
+                    src_old: prev_vals[s]
+                    src_new: next_vals[s]
+                    dst_new
+                })
+            }
+        }
+        if arity >= 3 && in2 != in0 && in2 != in1 {
+            let s = in2.to_u64()
+            if changed[s] {
+                causal_links.push(CausalLink {
+                    tick
+                    src_node: tr.node_ids[s]
+                    dst_node: dst
+                    src_old: prev_vals[s]
+                    src_new: next_vals[s]
+                    dst_new
+                })
+            }
+        }
+    }
+
+    tr.ticks.push(TickRecord { tick, deltas: move deltas, causal_links: move causal_links })
+    tr.cursor_tick = tick
+    tick
+}
+
+/// Deterministically rewind or replay `g` to `target_tick` (`0..=tick_count()`).
+pub fn TraceHistory.scrub_to(
+    mut tr: TraceHistory,
+    mut g: ReactiveGraph,
+    target_tick: u64,
+) fails { ExecError } {
+    if !reactive_is_compiled(g) { fail .NotCompiled }
+    if target_tick > tr.ticks.len() {
+        fail .InvalidTick(target_tick)
+    }
+    reactive_clear_all_faults(mut g)?
+    reactive_clear_dirty(mut g)
+
+    // Rewind backward by applying inverse `old_val` deltas.
+    while tr.cursor_tick > target_tick {
+        let rec_idx = tr.cursor_tick - 1
+        let deltas = tr.ticks[rec_idx].deltas.view_of()
+        let i = deltas.len()
+        while i > 0 {
+            i -= 1
+            let d = deltas[i]
+            reactive_restore_value(mut g, d.node, d.old_val)?
+            tr.baseline_vals[d.node.index.to_u64()] = d.old_val
+        }
+        tr.cursor_tick -= 1
+    }
+
+    // Replay forward by applying `new_val` deltas.
+    while tr.cursor_tick < target_tick {
+        let rec_idx = tr.cursor_tick
+        let deltas = tr.ticks[rec_idx].deltas.view_of()
+        for i in 0..deltas.len() {
+            let d = deltas[i]
+            reactive_restore_value(mut g, d.node, d.new_val)?
+            tr.baseline_vals[d.node.index.to_u64()] = d.new_val
+        }
+        tr.cursor_tick += 1
+    }
+}
+
+/// Walk backward from `node_id` at `tick` (`1..=tick_count()`) to return the causal chain of
+/// edges `(src_node -> dst_node)` that caused `node_id` to change on that tick.
+pub fn TraceHistory.blame_causes(
+    tr: TraceHistory,
+    tick: u64,
+    node_id: NodeId,
+) -> Vec<CausalLink> fails { ExecError } {
+    if tick == 0 || tick > tr.ticks.len() {
+        fail .InvalidTick(tick)
+    }
+    let links = tr.ticks[tick - 1].causal_links.view_of()
+    let visited = Set.new<NodeId>()
+    let queue: Vec<NodeId> = [node_id]
+    let _ins = visited.insert(node_id)
+    let out: Vec<CausalLink> = []
+
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for i in 0..links.len() {
+            let cl = links[i]
+            if cl.dst_node == cur {
+                out.push(cl)
+                if !visited.contains(cl.src_node) {
+                    let _v = visited.insert(cl.src_node)
+                    queue.push(cl.src_node)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Inject a live fault forcing `node_id` to `forced_val` and propagate downstream.
+pub fn TraceHistory.inject_fault(
+    mut tr: TraceHistory,
+    mut g: ReactiveGraph,
+    node_id: NodeId,
+    forced_val: f64,
+) fails { ExecError } {
+    let _t = tr.cursor_tick
+    reactive_set_fault(mut g, node_id, forced_val)?
+    let _evals = g.propagate()?
+}
+
+/// Clear all active injected faults and propagate `g` back to its unfaulted baseline.
+pub fn TraceHistory.clear_faults(
+    mut tr: TraceHistory,
+    mut g: ReactiveGraph,
+) fails { ExecError } {
+    let _t = tr.cursor_tick
+    reactive_clear_all_faults(mut g)?
+    let _evals = g.propagate()?
+}
+
+/// Compare every node's current value in `g` against the unfaulted baseline at `current_tick()`.
+pub fn TraceHistory.diff_from_baseline(
+    tr: TraceHistory,
+    g: ReactiveGraph,
+) -> Vec<BaselineDiff> fails { ExecError } {
+    if !reactive_is_compiled(g) { fail .NotCompiled }
+    let cur_vals = reactive_values_view(g)
+    let out: Vec<BaselineDiff> = []
+    for i in 0..tr.baseline_vals.len() {
+        let base_v = tr.baseline_vals[i]
+        let cur_v = cur_vals[i]
+        if base_v.to_bits() != cur_v.to_bits() {
+            out.push(BaselineDiff {
+                node: tr.node_ids[i]
+                baseline_val: base_v
+                faulted_val: cur_v
+            })
+        }
+    }
+    out
+}

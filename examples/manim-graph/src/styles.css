@@ -1,0 +1,287 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.manim-stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  font-family: 'STIX Two Text', 'CMU Serif', 'Latin Modern Roman', Georgia, serif;
+}
+
+.palette-blackboard {
+  --chrome-bg: rgba(13, 17, 25, 0.78);
+  --chrome-border: rgba(88, 196, 221, 0.2);
+  --chrome-ink: #eceff4;
+  --chrome-muted: #8b97ad;
+  --chrome-active-bg: rgba(88, 196, 221, 0.18);
+  --chrome-active-ink: #58c4dd;
+  --accent-gold: #f0ac5f;
+  --accent-coral: #fc6255;
+  --accent-green: #83c167;
+  background: #0a0d12;
+  color: #eceff4;
+}
+
+.palette-paper {
+  --chrome-bg: rgba(255, 253, 249, 0.86);
+  --chrome-border: rgba(24, 28, 36, 0.14);
+  --chrome-ink: #181c24;
+  --chrome-muted: #5d6575;
+  --chrome-active-bg: rgba(30, 126, 156, 0.13);
+  --chrome-active-ink: #1e7e9c;
+  --accent-gold: #b86e18;
+  --accent-coral: #c83b32;
+  --accent-green: #3c7f34;
+  background: #faf8f3;
+  color: #181c24;
+}
+
+.manim-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.manim-svg:active {
+  cursor: grabbing;
+}
+
+/* Whisper-quiet top-left editorial serif title */
+.floating-title {
+  position: fixed;
+  top: 24px;
+  left: 30px;
+  pointer-events: none;
+  user-select: none;
+  max-width: 540px;
+}
+
+.floating-title h1 {
+  font-size: 24px;
+  font-weight: 500;
+  font-style: italic;
+  letter-spacing: 0.01em;
+  color: var(--chrome-ink);
+  line-height: 1.2;
+}
+
+.floating-title p {
+  margin-top: 5px;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--chrome-muted);
+  line-height: 1.35;
+}
+
+/* Whisper-quiet top-right pill */
+.floating-top-right {
+  position: fixed;
+  top: 22px;
+  right: 26px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.theme-pill,
+.wasm-status {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+}
+
+.theme-pill {
+  padding: 3px;
+  gap: 2px;
+}
+
+.theme-pill button {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.theme-pill button:hover {
+  color: var(--chrome-ink);
+}
+
+.theme-pill button.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.wasm-status {
+  padding: 6px 12px;
+  gap: 7px;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--chrome-muted);
+}
+
+.status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green);
+}
+
+.wasm-status.error .status-dot {
+  background: var(--accent-coral);
+  box-shadow: 0 0 8px var(--accent-coral);
+}
+
+.wasm-status.loading .status-dot {
+  background: var(--accent-gold);
+}
+
+/* Single translucent bottom-center floating glass dock */
+.floating-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.22);
+}
+
+.dock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.dock-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--chrome-border);
+  margin: 0 2px;
+}
+
+.dock-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 6px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+}
+
+.dock-btn:hover {
+  color: var(--chrome-ink);
+  background: rgba(128, 128, 128, 0.09);
+}
+
+.dock-btn.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.dock-btn.accent-coral {
+  color: var(--accent-coral);
+}
+
+.dock-btn.accent-coral:hover {
+  background: rgba(252, 98, 85, 0.14);
+}
+
+.dock-btn.accent-gold {
+  color: var(--accent-gold);
+}
+
+.dock-btn.accent-gold:hover {
+  background: rgba(240, 172, 95, 0.15);
+}
+
+/* Whisper-quiet Scene V decoupled wire driver sub-pill floating above main dock */
+.wire-mode-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 78px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 6px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.18);
+}
+
+.wire-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 4px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+}
+
+.wire-mode-btn:hover {
+  color: var(--chrome-ink);
+  background: rgba(128, 128, 128, 0.09);
+}
+
+.wire-mode-btn.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.wire-mode-btn.accent-gold {
+  color: var(--accent-gold);
+}
+
+.wire-mode-btn.accent-gold:hover {
+  background: rgba(240, 172, 95, 0.15);
+}
+
+.wire-mode-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--chrome-border);
+  margin: 0 3px;
+}

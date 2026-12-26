@@ -1,0 +1,300 @@
+// 100% real gate-level 8x8 toroidal Conway's Game of Life hardware circuit built
+// strictly out of 4-state logic gates (HA/FA popcount adder tree + B3/S23 rule gates
+// + Mux2 seed loader + clocked DFF flip-flops) inside vein_exec.CircuitSim.
+
+/// Built-in 8x8 toroidal Conway's Game of Life seed patterns.
+@derive(Copy, Eq, Show)
+pub enum LifePattern {
+    Glider
+    Blinker
+    Toad
+    RPentomino
+}
+
+/// Live internal gate signals probed from a single cell subcircuit.
+@derive(Copy, Eq, Show)
+pub struct CellGateSignals {
+    pub alive: bool
+    pub s0: bool
+    pub s1: bool
+    pub s2: bool
+    pub s3: bool
+    pub is_2: bool
+    pub is_3: bool
+    pub next_alive: bool
+}
+
+priv struct CellProbes {
+    priv dff: NodeId
+    priv seed_in: NodeId
+    priv s0: NodeId
+    priv s1: NodeId
+    priv s2: NodeId
+    priv s3: NodeId
+    priv is_2: NodeId
+    priv is_3: NodeId
+    priv next_alive: NodeId
+}
+
+/// Real gate-level 8x8 toroidal Conway's Game of Life hardware circuit (~2,433 logic gates).
+pub struct LifeCircuit {
+    priv sim: vein.exec.CircuitSim
+    priv load_en: NodeId
+    priv cells: Vec<CellProbes>
+    priv generation: u64
+}
+
+@derive(Copy)
+priv struct HalfAdderOut {
+    priv sum: NodeId
+    priv cout: NodeId
+}
+
+priv fn build_half_adder(
+    mut s: vein.exec.CircuitSim,
+    a: NodeId,
+    b: NodeId,
+) -> HalfAdderOut fails { vein.exec.ExecError } {
+    let sum = s.add_xor(a, b)?
+    let cout = s.add_and(a, b)?
+    HalfAdderOut { sum, cout }
+}
+
+priv fn bit_mask(r: u64, c: u64) -> u64 {
+    1u64 << (r * 8u64 + c)
+}
+
+/// Return the 64-bit initial bitmask for a built-in `LifePattern` on an 8x8 grid.
+pub fn life_pattern_bits(pattern: LifePattern) -> u64 {
+    match pattern {
+        LifePattern.Glider => {
+            bit_mask(0u64, 1u64)
+                | bit_mask(1u64, 2u64)
+                | bit_mask(2u64, 0u64)
+                | bit_mask(2u64, 1u64)
+                | bit_mask(2u64, 2u64)
+        }
+        LifePattern.Blinker => {
+            bit_mask(3u64, 2u64) | bit_mask(3u64, 3u64) | bit_mask(3u64, 4u64)
+        }
+        LifePattern.Toad => {
+            bit_mask(3u64, 3u64) | bit_mask(3u64, 4u64) | bit_mask(3u64, 5u64)
+                | bit_mask(4u64, 2u64) | bit_mask(4u64, 3u64) | bit_mask(4u64, 4u64)
+        }
+        LifePattern.RPentomino => {
+            bit_mask(2u64, 3u64) | bit_mask(2u64, 4u64)
+                | bit_mask(3u64, 2u64) | bit_mask(3u64, 3u64)
+                | bit_mask(4u64, 3u64)
+        }
+    }
+}
+
+/// Construct and compile the full 8x8 gate-level toroidal Game of Life hardware circuit.
+pub fn LifeCircuit.new() -> LifeCircuit fails { vein.exec.ExecError } {
+    let sim = vein.exec.CircuitSim.new()
+    let load_en = sim.add_input(vein.exec.Val64.zero())?
+
+    // Allocate all 64 DFF placeholders and 64 seed-load primary inputs first.
+    let dffs: Vec<NodeId> = Vec.with_capacity<NodeId>(64u64)
+    let seeds: Vec<NodeId> = Vec.with_capacity<NodeId>(64u64)
+    for _ in 0u64..64u64 {
+        dffs.push(sim.add_dff_placeholder(vein.exec.Val64.zero())?)
+        seeds.push(sim.add_input(vein.exec.Val64.zero())?)
+    }
+
+    // Wire each cell's 8-neighbor popcount adder tree, B3/S23 combinational rule gates, and Mux2 -> DFF.
+    let cells: Vec<CellProbes> = Vec.with_capacity<CellProbes>(64u64)
+    for r in 0u64..8u64 {
+        let rm = (r + 7u64) & 7u64
+        let rp = (r + 1u64) & 7u64
+        for c in 0u64..8u64 {
+            let cm = (c + 7u64) & 7u64
+            let cp = (c + 1u64) & 7u64
+            let idx = r * 8u64 + c
+
+            let n0 = dffs[rm * 8u64 + cm]
+            let n1 = dffs[rm * 8u64 + c]
+            let n2 = dffs[rm * 8u64 + cp]
+            let n3 = dffs[r * 8u64 + cm]
+            let n4 = dffs[r * 8u64 + cp]
+            let n5 = dffs[rp * 8u64 + cm]
+            let n6 = dffs[rp * 8u64 + c]
+            let n7 = dffs[rp * 8u64 + cp]
+
+            // Stage 1: compress 8 neighbor bits via 2 Full-Adders + 1 Half-Adder.
+            let fa0 = vein.exec.build_full_adder(mut sim, n0, n1, n2)?
+            let fa1 = vein.exec.build_full_adder(mut sim, n3, n4, n5)?
+            let ha0 = build_half_adder(mut sim, n6, n7)?
+
+            // Stage 2: sum weight-1 bits and weight-2 carries via 2 Full-Adders.
+            let fa_w1 = vein.exec.build_full_adder(mut sim, fa0.sum, fa1.sum, ha0.sum)?
+            let fa_w2 = vein.exec.build_full_adder(mut sim, fa0.cout, fa1.cout, ha0.cout)?
+
+            // Stage 3: combine weight-2 and weight-4 carries into 4-bit binary popcount (s3, s2, s1, s0).
+            let s0 = fa_w1.sum
+            let ha_w2 = build_half_adder(mut sim, fa_w2.sum, fa_w1.cout)?
+            let s1 = ha_w2.sum
+            let ha_w4 = build_half_adder(mut sim, fa_w2.cout, ha_w2.cout)?
+            let s2 = ha_w4.sum
+            let s3 = ha_w4.cout
+
+            // Stage 4: exact combinational B3/S23 rule gates.
+            let ns3 = sim.add_not(s3)?
+            let ns2 = sim.add_not(s2)?
+            let ns0 = sim.add_not(s0)?
+            let hi_zero = sim.add_and(ns3, ns2)?
+            let eq_2_or_3 = sim.add_and(hi_zero, s1)?
+            let is_3 = sim.add_and(eq_2_or_3, s0)?
+            let is_2 = sim.add_and(eq_2_or_3, ns0)?
+            let survive = sim.add_and(dffs[idx], is_2)?
+            let next_alive = sim.add_or(is_3, survive)?
+
+            // Stage 5: synchronous seed-load Mux2 feeding the cell's DFF.
+            let dff_d = sim.add_mux2(load_en, next_alive, seeds[idx])?
+            sim.wire_dff(dffs[idx], dff_d)?
+
+            cells.push(CellProbes {
+                dff: dffs[idx],
+                seed_in: seeds[idx],
+                s0,
+                s1,
+                s2,
+                s3,
+                is_2,
+                is_3,
+                next_alive,
+            })
+        }
+    }
+
+    sim.compile()?
+    LifeCircuit { sim, load_en, cells, generation: 0u64 }
+}
+
+/// Load an arbitrary 64-bit pattern into the 64 DFF flip-flops via the real hardware `load_en` Mux2 path.
+pub fn LifeCircuit.load_bits(mut life: LifeCircuit, bits: u64) fails { vein.exec.ExecError } {
+    for i in 0u64..64u64 {
+        let v = if ((bits >> i) & 1u64) != 0u64 {
+            vein.exec.Val64.one()
+        } else {
+            vein.exec.Val64.zero()
+        }
+        life.sim.set_input(life.cells[i].seed_in, v)?
+    }
+    life.sim.set_input(life.load_en, vein.exec.Val64.one())?
+    life.sim.tick_clock()?
+    life.sim.set_input(life.load_en, vein.exec.Val64.zero())?
+    life.sim.eval_comb()?
+    life.generation = 0u64
+}
+
+/// Load a named `LifePattern` into the 64 hardware DFF flip-flops.
+pub fn LifeCircuit.load_pattern(mut life: LifeCircuit, pattern: LifePattern) fails { vein.exec.ExecError } {
+    life.load_bits(life_pattern_bits(pattern))?
+}
+
+/// Advance one Game of Life generation by clocking all 64 DFF flip-flops through `CircuitSim.tick_clock()`.
+/// Strictly zero heap allocations.
+pub fn LifeCircuit.step_generation(mut life: LifeCircuit) fails { vein.exec.ExecError } {
+    life.sim.set_input(life.load_en, vein.exec.Val64.zero())?
+    life.sim.tick_clock()?
+    life.generation += 1u64
+}
+
+/// Read the live 64-bit LED Matrix Display screen directly from the 64 hardware DFF outputs.
+pub fn LifeCircuit.read_grid_u64(life: LifeCircuit) -> u64 fails { vein.exec.ExecError } {
+    let out: u64 = 0u64
+    for i in 0u64..64u64 {
+        if life.sim.value(life.cells[i].dff)?.lane(0u64) == vein.exec.LogicBit.One {
+            out |= (1u64 << i)
+        }
+    }
+    out
+}
+
+/// Total logic gates and flip-flops compiled in the Game of Life circuit netlist.
+pub fn LifeCircuit.gate_count(life: LifeCircuit) -> u32 {
+    life.sim.gate_count()
+}
+
+/// Number of generations elapsed since the last pattern load.
+pub fn LifeCircuit.generation(life: LifeCircuit) -> u64 {
+    life.generation
+}
+
+/// Read live internal gate signals (DFF, 4-bit popcount adder bits, B3/S23 gates, next state) for `cell_idx`.
+pub fn LifeCircuit.cell_gate_signals(life: LifeCircuit, cell_idx: u32) -> Option<CellGateSignals>
+    fails { vein.exec.ExecError }
+{
+    let idx = cell_idx.to_u64()
+    if idx >= life.cells.len() {
+        return .None
+    }
+    .Some(CellGateSignals {
+        alive: life.sim.value(life.cells[idx].dff)?.lane(0u64) == vein.exec.LogicBit.One,
+        s0: life.sim.value(life.cells[idx].s0)?.lane(0u64) == vein.exec.LogicBit.One,
+        s1: life.sim.value(life.cells[idx].s1)?.lane(0u64) == vein.exec.LogicBit.One,
+        s2: life.sim.value(life.cells[idx].s2)?.lane(0u64) == vein.exec.LogicBit.One,
+        s3: life.sim.value(life.cells[idx].s3)?.lane(0u64) == vein.exec.LogicBit.One,
+        is_2: life.sim.value(life.cells[idx].is_2)?.lane(0u64) == vein.exec.LogicBit.One,
+        is_3: life.sim.value(life.cells[idx].is_3)?.lane(0u64) == vein.exec.LogicBit.One,
+        next_alive: life.sim.value(life.cells[idx].next_alive)?.lane(0u64) == vein.exec.LogicBit.One,
+    })
+}
+
+priv fn build_life_lod_inner() -> LodTree fails { LodError } {
+    let tree = LodTree.new()
+    // Level 0: 4 heterogeneous System Board component nodes.
+    let clock_node = tree.add_root(Aabb64.new(400.0, 1000.0, 3200.0, 4200.0), 8u32, 12u32, .Hydrated, 0xF75C40FFu32)
+    let switch_node = tree.add_root(Aabb64.new(400.0, 5200.0, 3200.0, 8800.0), 65u32, 65u32, .Hydrated, 0x8C1828FFu32)
+    let array_ic = tree.add_root(Aabb64.new(4000.0, 800.0, 11200.0, 9200.0), 2433u32, 4800u32, .Hydrated, 0x3D0610FFu32)
+    let led_screen = tree.add_root(Aabb64.new(12000.0, 1200.0, 15600.0, 8800.0), 64u32, 64u32, .Hydrated, 0xDC1F3AFFu32)
+
+    // Level 1: 64 Cell Subcircuit nodes inside the Silicon Array IC.
+    // Level 2: 6 Logic Gate clusters per cell (FA/HA/B3/S23/MUX/DFF).
+    // Level 3: PMOS & NMOS CMOS transistor pairs inside each gate.
+    for r in 0u64..8u64 {
+        for c in 0u64..8u64 {
+            let cx = 4200.0 + c.to_f64() * 850.0
+            let cy = 1000.0 + r.to_f64() * 1000.0
+            let cell_id = tree.add_child(
+                array_ic,
+                Aabb64.new(cx, cy, cx + 760.0, cy + 880.0),
+                38u32,
+                74u32,
+                .Hydrated,
+                0x6B1220FFu32,
+            )?
+            for g in 0u64..6u64 {
+                let gx = cx + 40.0 + (g % 3u64).to_f64() * 230.0
+                let gy = cy + 60.0 + (g / 3u64).to_f64() * 380.0
+                let gid = tree.add_child(
+                    cell_id,
+                    Aabb64.new(gx, gy, gx + 190.0, gy + 300.0),
+                    6u32,
+                    12u32,
+                    .Hydrated,
+                    0xB81D30FFu32,
+                )?
+                // PMOS pull-up and NMOS pull-down CMOS transistor networks.
+                let _ = tree.add_child(gid, Aabb64.new(gx + 15.0, gy + 20.0, gx + 175.0, gy + 130.0), 2u32, 4u32, .Hydrated, 0xF7091DFFu32)?
+                let _ = tree.add_child(gid, Aabb64.new(gx + 15.0, gy + 160.0, gx + 175.0, gy + 280.0), 2u32, 4u32, .Hydrated, 0xF7F2E8FFu32)?
+            }
+        }
+    }
+
+    // Inter-component board buses connecting Clock, Switch Bank, 64-Cell Silicon IC, and LED Matrix Display.
+    let _ = tree.add_bus(BusProxy { src_cluster: clock_node, dst_cluster: array_ic, wire_count: 1u32, signal_bits: 0x01u32, width_hint: 3.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: switch_node, dst_cluster: array_ic, wire_count: 65u32, signal_bits: 0xFFu32, width_hint: 5.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: array_ic, dst_cluster: led_screen, wire_count: 64u32, signal_bits: 0xFFu32, width_hint: 6.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: clock_node, dst_cluster: led_screen, wire_count: 1u32, signal_bits: 0x01u32, width_hint: 2.5f32 })
+
+    tree.finalize()
+    tree
+}
+
+/// Build the 4-level hierarchical `LodTree` for the Game of Life hardware circuit:
+/// System Board Components (depth 0) -> 64 Cell Subcircuits (depth 1) -> Logic Gates (depth 2) -> CMOS Transistors (depth 3).
+pub fn build_life_circuit_lod_tree() -> LodTree {
+    build_life_lod_inner() catch { LodError.InvalidParent => LodTree.new() }
+}

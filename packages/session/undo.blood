@@ -1,0 +1,107 @@
+namespace vein.session
+
+/// Atomic invertible graph edit operation suitable for multiplayer-safe local undo/redo.
+@derive(Copy, Eq, Show)
+pub enum UndoOp {
+    MoveNodes { item: u32, old_x: f64, old_y: f64, new_x: f64, new_y: f64 }
+    CreateNode { node: NodeId, x: f64, y: f64, w: f64, h: f64 }
+    DeleteNode { node: NodeId, x: f64, y: f64, w: f64, h: f64 }
+    ConnectPorts { net: NetId, src_port: PortId, dst_port: PortId }
+    DisconnectPorts { net: NetId, src_port: PortId, dst_port: PortId }
+    SetProp { node: NodeId, local_node_id: u32, prop_id: u32, had_old: bool, old_val: u64, has_new: bool, new_val: u64 }
+}
+
+/// Exact algebraic inverse of an `UndoOp` (`op.invert().invert() == op`).
+pub fn UndoOp.invert(op: UndoOp) -> UndoOp {
+    match op {
+        .MoveNodes { item, old_x, old_y, new_x, new_y } =>
+            .MoveNodes { item, old_x: new_x, old_y: new_y, new_x: old_x, new_y: old_y },
+        .CreateNode { node, x, y, w, h } => .DeleteNode { node, x, y, w, h },
+        .DeleteNode { node, x, y, w, h } => .CreateNode { node, x, y, w, h },
+        .ConnectPorts { net, src_port, dst_port } => .DisconnectPorts { net, src_port, dst_port },
+        .DisconnectPorts { net, src_port, dst_port } => .ConnectPorts { net, src_port, dst_port },
+        .SetProp { node, local_node_id, prop_id, had_old, old_val, has_new, new_val } =>
+            .SetProp { node, local_node_id, prop_id, had_old: has_new, old_val: new_val, has_new: had_old, new_val: old_val },
+    }
+}
+
+/// Grouped user gesture transaction containing ordered atomic `UndoOp`s.
+@derive(Eq, Show)
+pub struct UndoTransaction {
+    pub id: u64
+    pub author: u32
+    pub ops: Vec<UndoOp>
+}
+
+/// Produce the exact inverse transaction (reversed op order with each op inverted).
+pub fn UndoTransaction.invert(tx: UndoTransaction) -> UndoTransaction {
+    let n = tx.ops.len()
+    let inv: Vec<UndoOp> = Vec.with_capacity<UndoOp>(n)
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        inv.push(tx.ops[i].invert())
+    }
+    UndoTransaction { id: tx.id, author: tx.author, ops: inv }
+}
+
+/// Bounded local undo/redo transaction history with redo truncation on new edits.
+pub struct UndoHistory {
+    priv undo_stack: Vec<UndoTransaction>
+    priv redo_stack: Vec<UndoTransaction>
+    priv max_depth: u64
+}
+
+/// Create an empty `UndoHistory` bounded to `max_depth` transactions (clamped `>= 1`).
+pub fn UndoHistory.new(max_depth: u64) -> UndoHistory {
+    let cap = if max_depth == 0u64 { 1u64 } else { max_depth }
+    UndoHistory { undo_stack: [], redo_stack: [], max_depth: cap }
+}
+
+/// True if at least one transaction can be undone.
+pub fn UndoHistory.can_undo(h: UndoHistory) -> bool { !h.undo_stack.is_empty() }
+/// True if at least one transaction can be redone.
+pub fn UndoHistory.can_redo(h: UndoHistory) -> bool { !h.redo_stack.is_empty() }
+/// Number of transactions currently on the undo stack.
+pub fn UndoHistory.undo_len(h: UndoHistory) -> u64 { h.undo_stack.len() }
+/// Number of transactions currently on the redo stack.
+pub fn UndoHistory.redo_len(h: UndoHistory) -> u64 { h.redo_stack.len() }
+
+/// Clear both undo and redo stacks.
+pub fn UndoHistory.clear(mut h: UndoHistory) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+}
+
+/// Record a committed transaction, truncating redo history and enforcing `max_depth`.
+pub fn UndoHistory.push(mut h: UndoHistory, move tx: UndoTransaction) {
+    if tx.ops.is_empty() { return }
+    h.redo_stack.clear()
+    if h.undo_stack.len() >= h.max_depth {
+        let kept: Vec<UndoTransaction> = Vec.with_capacity<UndoTransaction>(h.max_depth)
+        let n = h.undo_stack.len()
+        for i in 1u64..n {
+            kept.push(h.undo_stack[i].clone())
+        }
+        h.undo_stack = kept
+    }
+    h.undo_stack.push(move tx)
+}
+
+/// Pop the latest transaction, push it to redo, and return its exact inverse to apply.
+pub fn UndoHistory.undo(mut h: UndoHistory) -> Option<UndoTransaction> {
+    let popped = try h.undo_stack.pop()
+    let .Ok(tx) = popped else { return .None }
+    let inv = tx.invert()
+    h.redo_stack.push(move tx)
+    .Some(move inv)
+}
+
+/// Pop the latest undone transaction, return it to undo, and return it to re-apply.
+pub fn UndoHistory.redo(mut h: UndoHistory) -> Option<UndoTransaction> {
+    let popped = try h.redo_stack.pop()
+    let .Ok(tx) = popped else { return .None }
+    let out = tx.clone()
+    h.undo_stack.push(move tx)
+    .Some(move out)
+}

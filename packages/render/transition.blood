@@ -1,0 +1,500 @@
+// Pure-Blood zero-allocation transition, analytical spring, van Wijk & Nuij (2003)
+// optimal camera-flight, arc-length polyline morphing, and display-list interpolation kernel.
+// Zero `unsafe`, `caps: []`, deterministic across native and wasm32.
+
+/// Manim-inspired easing curve discriminant for choreographed transitions.
+@derive(Copy, Eq, Hash, Show)
+pub enum RateFunc {
+    Linear
+    ManimSmooth
+    RushInto
+    RushFrom
+    ThereAndBack
+    DoubleSmooth
+}
+
+priv fn clamp_unit_f32(t: f32) -> f32 {
+    if !std.f32.is_finite(t) {
+        return 0.0f32
+    }
+    std.f32.clamp(t, 0.0f32, 1.0f32)
+}
+
+priv fn clamp_unit_f64(t: f64) -> f64 {
+    if !std.f64.is_finite(t) {
+        return 0.0f64
+    }
+    std.f64.clamp(t, 0.0f64, 1.0f64)
+}
+
+// Normalized logistic sigmoid matching Manim's `smooth(t, inflection=10.0)` with exact endpoints.
+priv fn manim_smooth_f64(u: f64) -> f64 {
+    if u <= 0.0f64 { return 0.0f64 }
+    if u >= 1.0f64 { return 1.0f64 }
+    let e0 = 1.0f64 / (1.0f64 + std.f64.exp(5.0f64))
+    let sig = 1.0f64 / (1.0f64 + std.f64.exp(-10.0f64 * (u - 0.5f64)))
+    std.f64.clamp((sig - e0) / (1.0f64 - 2.0f64 * e0), 0.0f64, 1.0f64)
+}
+
+/// Evaluate a Manim-style rate function on `t` (clamped to `[0, 1]`; non-finite maps to `0`).
+pub fn eval_rate_func(func: RateFunc, t: f32) -> f32 {
+    let u = clamp_unit_f32(t).to_f64()
+    let y = match func {
+        .Linear => u
+        .ManimSmooth => manim_smooth_f64(u)
+        .RushInto => {
+            if u <= 0.0f64 { 0.0f64 } else if u >= 1.0f64 { 1.0f64 } else { 2.0f64 * manim_smooth_f64(0.5f64 * u) }
+        }
+        .RushFrom => {
+            if u <= 0.0f64 { 0.0f64 } else if u >= 1.0f64 { 1.0f64 } else { 2.0f64 * manim_smooth_f64(0.5f64 * (u + 1.0f64)) - 1.0f64 }
+        }
+        .ThereAndBack => {
+            if u <= 0.0f64 || u >= 1.0f64 {
+                0.0f64
+            } else if u <= 0.5f64 {
+                manim_smooth_f64(2.0f64 * u)
+            } else {
+                manim_smooth_f64(2.0f64 * (1.0f64 - u))
+            }
+        }
+        .DoubleSmooth => {
+            if u <= 0.0f64 {
+                0.0f64
+            } else if u >= 1.0f64 {
+                1.0f64
+            } else if u < 0.5f64 {
+                0.5f64 * manim_smooth_f64(2.0f64 * u)
+            } else {
+                0.5f64 * (1.0f64 + manim_smooth_f64(2.0f64 * u - 1.0f64))
+            }
+        }
+    }
+    std.f32.clamp(y.to_f32(), 0.0f32, 1.0f32)
+}
+
+/// Compute staggered `[0, 1]` local progress for item `idx` of `count` with overlap in `[0, 1)`.
+pub fn staggered_t(t: f32, idx: u64, count: u64, overlap: f32) -> f32 {
+    let u = clamp_unit_f32(t)
+    if u <= 0.0f32 { return 0.0f32 }
+    if u >= 1.0f32 { return 1.0f32 }
+    if count <= 1u64 { return u }
+    let ov = if std.f32.is_finite(overlap) { std.f32.clamp(overlap, 0.0f32, 0.999f32) } else { 0.0f32 }
+    let i = if idx < count { idx } else { count - 1u64 }
+    let step_ratio = 1.0f64 - ov.to_f64()
+    let denom = 1.0f64 + (count - 1u64).to_f64() * step_ratio
+    let dur = 1.0f64 / denom
+    let start = i.to_f64() * dur * step_ratio
+    let local = (u.to_f64() - start) / dur
+    std.f32.clamp(local.to_f32(), 0.0f32, 1.0f32)
+}
+
+/// Critically-damped 1D analytical spring state (unconditionally stable, zero overshoot from rest).
+@derive(Copy, Eq, Show)
+pub struct Spring1D {
+    pub pos: f32
+    pub vel: f32
+}
+
+/// Construct a resting `Spring1D` at `pos` with zero velocity.
+pub fn Spring1D.new(pos: f32) -> Spring1D {
+    let p = if std.f32.is_finite(pos) { pos } else { 0.0f32 }
+    Spring1D { pos: p, vel: 0.0f32 }
+}
+
+/// Advance a critically-damped spring analytically by `dt` seconds at angular frequency `omega`.
+/// Unconditionally stable for any `dt > 0`; performs zero heap allocations.
+pub fn step_spring(mut s: Spring1D, target: f32, dt: f32, omega: f32) {
+    if !std.f32.is_finite(target) || !std.f32.is_finite(dt) || !std.f32.is_finite(omega) {
+        return
+    }
+    if dt <= 0.0f32 || omega <= 0.0f32 {
+        return
+    }
+    let w = omega.to_f64()
+    let h = dt.to_f64()
+    let wh = w * h
+    if wh >= 40.0f64 {
+        s.pos = target
+        s.vel = 0.0f32
+        return
+    }
+    let tgt = target.to_f64()
+    let d = s.pos.to_f64() - tgt
+    let v = s.vel.to_f64()
+    let decay = std.f64.exp(-wh)
+    let c = v + w * d
+    let next_pos = tgt + (d + c * h) * decay
+    let next_vel = (v - w * c * h) * decay
+    if std.f64.is_finite(next_pos) && std.f64.is_finite(next_vel) {
+        s.pos = next_pos.to_f32()
+        s.vel = next_vel.to_f32()
+    } else {
+        s.pos = target
+        s.vel = 0.0f32
+    }
+}
+
+/// World-space 2D camera view with `f64` precision for floating-origin `10^12x` zoom flights.
+@derive(Copy, Eq, Show)
+pub struct CameraView {
+    pub cx: f64
+    pub cy: f64
+    pub span_w: f64
+}
+
+/// Construct a sanitized `CameraView` (guarantees finite coordinates and strictly positive `span_w`).
+pub fn CameraView.new(cx: f64, cy: f64, span_w: f64) -> CameraView {
+    let x = if std.f64.is_finite(cx) { cx } else { 0.0f64 }
+    let y = if std.f64.is_finite(cy) { cy } else { 0.0f64 }
+    let w = if std.f64.is_finite(span_w) && span_w > 1.0e-12f64 { span_w } else { 1.0e-12f64 }
+    CameraView { cx: x, cy: y, span_w: w }
+}
+
+/// Geometric regime selected by `CameraFlight.plan`.
+@derive(Copy, Eq, Hash, Show)
+pub enum FlightKind {
+    PureZoom
+    PurePan
+    ZoomPan
+}
+
+/// Precomputed van Wijk & Nuij (2003) constant-visual-velocity hyperbolic zoom-and-pan flight.
+@derive(Eq, Show)
+pub struct CameraFlight {
+    pub from: CameraView
+    pub to: CameraView
+    pub kind: FlightKind
+    pub rho: f64
+    pub r0: f64
+    pub r1: f64
+    pub s_total: f64
+    pub dist: f64
+}
+
+priv fn sanitize_view(v: CameraView) -> CameraView {
+    CameraView.new(v.cx, v.cy, v.span_w)
+}
+
+// Overflow-safe inverse hyperbolic sine without negative-branch cancellation.
+priv fn asinh_f64(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let mag = if ax > 1.0e8f64 {
+        std.f64.ln(ax) + 0.6931471805599453f64
+    } else {
+        std.f64.ln(ax + std.f64.sqrt(ax * ax + 1.0f64))
+    }
+    if x < 0.0f64 { -mag } else { mag }
+}
+
+// Overflow-safe `cosh(r0) / cosh(theta)` valid for arbitrarily large `|r0|, |theta|`.
+priv fn cosh_ratio_f64(r0: f64, theta: f64) -> f64 {
+    let a0 = std.f64.abs(r0)
+    let at = std.f64.abs(theta)
+    let num = 1.0f64 + std.f64.exp(-2.0f64 * a0)
+    let den = 1.0f64 + std.f64.exp(-2.0f64 * at)
+    std.f64.exp(a0 - at) * (num / den)
+}
+
+// Overflow-safe `sinh(a) / cosh(b)` for `a >= 0`, avoiding catastrophic cancellation in `u(s)`.
+priv fn sinh_over_cosh_f64(a: f64, b: f64) -> f64 {
+    if a <= 0.0f64 { return 0.0f64 }
+    let ab = std.f64.abs(b)
+    let num = 1.0f64 - std.f64.exp(-2.0f64 * a)
+    let den = 1.0f64 + std.f64.exp(-2.0f64 * ab)
+    std.f64.exp(a - ab) * (num / den)
+}
+
+/// Plan an optimal van Wijk & Nuij (2003) camera flight between `from` and `to` with shape `rho`.
+/// Cleanly handles pure zoom (`dist < 1e-9`), pure pan (`|w1 - w0| < 1e-9`), and general zoom+pan.
+pub fn CameraFlight.plan(from: CameraView, to: CameraView, rho: f64) -> CameraFlight {
+    let a = sanitize_view(from)
+    let b = sanitize_view(to)
+    let r = if std.f64.is_finite(rho) && rho > 0.0f64 {
+        std.f64.clamp(rho, 0.1f64, 8.0f64)
+    } else {
+        1.42f64
+    }
+    let dx = b.cx - a.cx
+    let dy = b.cy - a.cy
+    let dist = std.f64.hypot(dx, dy)
+    let w0 = a.span_w
+    let w1 = b.span_w
+
+    // Regime 1: Pure zoom (or identical camera views).
+    if dist < 1.0e-9f64 {
+        let log_ratio = std.f64.ln(w1 / w0)
+        return CameraFlight {
+            from: a,
+            to: b,
+            kind: .PureZoom,
+            rho: r,
+            r0: 0.0f64,
+            r1: log_ratio,
+            s_total: std.f64.abs(log_ratio) / r,
+            dist,
+        }
+    }
+
+    let r2 = r * r
+    // Regime 2: Pure pan via symmetric hyperbolic arc (`r1 == -r0`).
+    let w_diff = std.f64.abs(w1 - w0)
+    if w_diff < 1.0e-9f64 || w_diff < 1.0e-12f64 * std.f64.max(w0, w1) {
+        let b0 = (r2 * dist) / (2.0f64 * w0)
+        let r0 = -asinh_f64(b0)
+        let r1 = -r0
+        return CameraFlight {
+            from: a,
+            to: b,
+            kind: .PurePan,
+            rho: r,
+            r0,
+            r1,
+            s_total: (r1 - r0) / r,
+            dist,
+        }
+    }
+
+    // Regime 3: General zoom+pan hyperbolic geodesic (scale-normalized to prevent w^2 overflow).
+    let scale = std.f64.max(std.f64.max(w0, w1), dist)
+    let nw0 = w0 / scale
+    let nw1 = w1 / scale
+    let nu = dist / scale
+    let r4 = r2 * r2
+    let dw2 = nw1 * nw1 - nw0 * nw0
+    let r4u2 = r4 * nu * nu
+    let b0 = (dw2 + r4u2) / (2.0f64 * nw0 * r2 * nu)
+    let b1 = (dw2 - r4u2) / (2.0f64 * nw1 * r2 * nu)
+    let r0 = -asinh_f64(b0)
+    let r1 = -asinh_f64(b1)
+    let s_total = (r1 - r0) / r
+    CameraFlight {
+        from: a,
+        to: b,
+        kind: .ZoomPan,
+        rho: r,
+        r0,
+        r1,
+        s_total: if s_total > 0.0f64 { s_total } else { 0.0f64 },
+        dist,
+    }
+}
+
+/// Evaluate a planned `CameraFlight` at normalized progress `t` in `[0, 1]` (zero heap allocations).
+/// Guarantees exact endpoints (`eval(0) == from`, `eval(1) == to`) and finite positive `span_w`.
+pub fn CameraFlight.eval(flight: CameraFlight, t: f64) -> CameraView {
+    let u = clamp_unit_f64(t)
+    if u <= 0.0f64 { return flight.from }
+    if u >= 1.0f64 { return flight.to }
+
+    match flight.kind {
+        .PureZoom => {
+            let cx = flight.from.cx + (flight.to.cx - flight.from.cx) * u
+            let cy = flight.from.cy + (flight.to.cy - flight.from.cy) * u
+            let w = flight.from.span_w * std.f64.exp(u * flight.r1)
+            CameraView.new(cx, cy, w)
+        }
+        .PurePan | .ZoomPan => {
+            if flight.s_total <= 1.0e-15f64 || flight.dist <= 1.0e-15f64 {
+                let cx = flight.from.cx + (flight.to.cx - flight.from.cx) * u
+                let cy = flight.from.cy + (flight.to.cy - flight.from.cy) * u
+                let w = flight.from.span_w * std.f64.exp(u * std.f64.ln(flight.to.span_w / flight.from.span_w))
+                return CameraView.new(cx, cy, w)
+            }
+            let rho_s = flight.rho * (u * flight.s_total)
+            let theta = flight.r0 + rho_s
+            let w = flight.from.span_w * cosh_ratio_f64(flight.r0, theta)
+            let r2 = flight.rho * flight.rho
+            let arc_u = (flight.from.span_w / r2) * sinh_over_cosh_f64(rho_s, theta)
+            let frac = std.f64.clamp(arc_u / flight.dist, 0.0f64, 1.0f64)
+            let cx = flight.from.cx + (flight.to.cx - flight.from.cx) * frac
+            let cy = flight.from.cy + (flight.to.cy - flight.from.cy) * frac
+            CameraView.new(cx, cy, w)
+        }
+    }
+}
+
+priv fn finite_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+/// Resample polyline `(src_xs, src_ys)` into `sample_count` uniform arc-length points in-place.
+/// Performs zero heap allocations when `out_xs` and `out_ys` have capacity `>= sample_count`.
+/// Returns the number of written points.
+pub fn resample_polyline_into(
+    src_xs: [f32],
+    src_ys: [f32],
+    sample_count: u64,
+    mut out_xs: Vec<f32>,
+    mut out_ys: Vec<f32>,
+) -> u64 {
+    out_xs.clear()
+    out_ys.clear()
+    let m = std.num.min(src_xs.len(), src_ys.len())
+    if m == 0u64 || sample_count == 0u64 {
+        return 0u64
+    }
+    let x0 = finite_f32(src_xs[0u64])
+    let y0 = finite_f32(src_ys[0u64])
+    if sample_count == 1u64 {
+        out_xs.push(x0)
+        out_ys.push(y0)
+        return 1u64
+    }
+
+    let total_len = 0.0f64
+    for i in 1u64..m {
+        let dx = finite_f32(src_xs[i]).to_f64() - finite_f32(src_xs[i - 1u64]).to_f64()
+        let dy = finite_f32(src_ys[i]).to_f64() - finite_f32(src_ys[i - 1u64]).to_f64()
+        total_len += std.f64.hypot(dx, dy)
+    }
+
+    if m == 1u64 || total_len <= 1.0e-9f64 {
+        for _ in 0u64..sample_count {
+            out_xs.push(x0)
+            out_ys.push(y0)
+        }
+        return sample_count
+    }
+
+    let last_x = finite_f32(src_xs[m - 1u64])
+    let last_y = finite_f32(src_ys[m - 1u64])
+    let seg_idx = 0u64
+    let seg_start = 0.0f64
+    let seg_len = std.f64.hypot(
+        finite_f32(src_xs[1u64]).to_f64() - x0.to_f64(),
+        finite_f32(src_ys[1u64]).to_f64() - y0.to_f64(),
+    )
+    let denom = (sample_count - 1u64).to_f64()
+
+    for k in 0u64..sample_count {
+        if k == 0u64 {
+            out_xs.push(x0)
+            out_ys.push(y0)
+        } else if k + 1u64 == sample_count {
+            out_xs.push(last_x)
+            out_ys.push(last_y)
+        } else {
+            let target_s = total_len * (k.to_f64() / denom)
+            while seg_idx + 2u64 < m && seg_start + seg_len < target_s {
+                seg_start += seg_len
+                seg_idx += 1u64
+                let ax = finite_f32(src_xs[seg_idx]).to_f64()
+                let ay = finite_f32(src_ys[seg_idx]).to_f64()
+                let bx = finite_f32(src_xs[seg_idx + 1u64]).to_f64()
+                let by = finite_f32(src_ys[seg_idx + 1u64]).to_f64()
+                seg_len = std.f64.hypot(bx - ax, by - ay)
+            }
+            let ax = finite_f32(src_xs[seg_idx]).to_f64()
+            let ay = finite_f32(src_ys[seg_idx]).to_f64()
+            let bx = finite_f32(src_xs[seg_idx + 1u64]).to_f64()
+            let by = finite_f32(src_ys[seg_idx + 1u64]).to_f64()
+            let local_t = if seg_len > 1.0e-12f64 {
+                std.f64.clamp((target_s - seg_start) / seg_len, 0.0f64, 1.0f64)
+            } else {
+                0.0f64
+            }
+            out_xs.push((ax + (bx - ax) * local_t).to_f32())
+            out_ys.push((ay + (by - ay) * local_t).to_f32())
+        }
+    }
+    sample_count
+}
+
+/// Linearly morph two equal-length resampled polylines into `(out_xs, out_ys)` at progress `t`.
+/// Performs zero heap allocations when `out_xs` and `out_ys` have sufficient capacity.
+pub fn morph_polylines_into(
+    a_xs: [f32],
+    a_ys: [f32],
+    b_xs: [f32],
+    b_ys: [f32],
+    t: f32,
+    mut out_xs: Vec<f32>,
+    mut out_ys: Vec<f32>,
+) -> u64 {
+    out_xs.clear()
+    out_ys.clear()
+    let na = std.num.min(a_xs.len(), a_ys.len())
+    let nb = std.num.min(b_xs.len(), b_ys.len())
+    let n = std.num.min(na, nb)
+    if n == 0u64 { return 0u64 }
+    let u = clamp_unit_f32(t)
+    if u <= 0.0f32 {
+        for i in 0u64..n {
+            out_xs.push(a_xs[i])
+            out_ys.push(a_ys[i])
+        }
+        return n
+    }
+    if u >= 1.0f32 {
+        for i in 0u64..n {
+            out_xs.push(b_xs[i])
+            out_ys.push(b_ys[i])
+        }
+        return n
+    }
+    for i in 0u64..n {
+        let ax = a_xs[i]
+        let ay = a_ys[i]
+        out_xs.push(ax + (b_xs[i] - ax) * u)
+        out_ys.push(ay + (b_ys[i] - ay) * u)
+    }
+    n
+}
+
+priv fn lerp_u8_channel(a: u32, b: u32, u: f32) -> u32 {
+    let af = a.to_f32()
+    let bf = b.to_f32()
+    let v = std.f32.round(af + (bf - af) * u)
+    std.f32.clamp(v, 0.0f32, 255.0f32).to_u32()
+}
+
+/// Interpolate two packed `0xRRGGBBAA` colors channel-by-channel with exact endpoints.
+pub fn lerp_rgba_u32(a: u32, b: u32, t: f32) -> u32 {
+    let u = clamp_unit_f32(t)
+    if u <= 0.0f32 { return a }
+    if u >= 1.0f32 { return b }
+    let r = lerp_u8_channel((a >> 24u32) & 0xFFu32, (b >> 24u32) & 0xFFu32, u)
+    let g = lerp_u8_channel((a >> 16u32) & 0xFFu32, (b >> 16u32) & 0xFFu32, u)
+    let bl = lerp_u8_channel((a >> 8u32) & 0xFFu32, (b >> 8u32) & 0xFFu32, u)
+    let al = lerp_u8_channel(a & 0xFFu32, b & 0xFFu32, u)
+    (r << 24u32) | (g << 16u32) | (bl << 8u32) | al
+}
+
+/// Zero-allocation interpolation of two GPU `NodeInstance` slabs across position, size, tilt,
+/// corner radius, alpha, and packed RGBA fill/border colors.
+pub fn lerp_node_instance(a: NodeInstance, b: NodeInstance, t: f32) -> NodeInstance {
+    let u = clamp_unit_f32(t)
+    if u <= 0.0f32 { return a }
+    if u >= 1.0f32 { return b }
+    NodeInstance {
+        x: a.x + (b.x - a.x) * u,
+        y: a.y + (b.y - a.y) * u,
+        w: a.w + (b.w - a.w) * u,
+        h: a.h + (b.h - a.h) * u,
+        z_elevation: a.z_elevation + (b.z_elevation - a.z_elevation) * u,
+        tilt_x: a.tilt_x + (b.tilt_x - a.tilt_x) * u,
+        tilt_y: a.tilt_y + (b.tilt_y - a.tilt_y) * u,
+        corner_radius: a.corner_radius + (b.corner_radius - a.corner_radius) * u,
+        fill_rgba: lerp_rgba_u32(a.fill_rgba, b.fill_rgba, u),
+        border_rgba: lerp_rgba_u32(a.border_rgba, b.border_rgba, u),
+        flags: if u < 0.5f32 { a.flags } else { b.flags },
+        lod_alpha: a.lod_alpha + (b.lod_alpha - a.lod_alpha) * u,
+        node_key: if u < 0.5f32 { a.node_key } else { b.node_key },
+    }
+}
+
+/// Interpolate paired `NodeInstance` streams into a pre-reserved `DrawList` with zero heap allocs.
+pub fn lerp_draw_list_into(
+    from_nodes: [NodeInstance],
+    to_nodes: [NodeInstance],
+    t: f32,
+    mut out: DrawList,
+) -> u64 {
+    out.clear()
+    let n = std.num.min(from_nodes.len(), to_nodes.len())
+    let u = clamp_unit_f32(t)
+    for i in 0u64..n {
+        out.push_node(lerp_node_instance(from_nodes[i], to_nodes[i], u))
+    }
+    n
+}

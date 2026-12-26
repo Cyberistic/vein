@@ -1,0 +1,560 @@
+namespace vein.exec
+
+// Failure-first and property fuzz tests for vein_exec:
+// 1. Push-pull glitch-free reactive engine (cycle rejection, diamond glitch-freedom,
+//    value-equality cutoff, differential fuzz parity vs fresh-scratch oracle, zero-alloc budget).
+// 2. 4-state IEEE-1364 dual-rail 64-lane logic algebra (exhaustive truth tables, bus contention).
+// 3. Levelized digital circuit simulator (combinational cycle rejection, atomic DFF clock tick,
+//    8-bit gate-level Ripple-Carry Adder + ALU + Register Accumulator + 64-lane parallel execution,
+//    zero-alloc budget).
+
+priv fn bit_from_idx(i: u64) -> LogicBit {
+    match i {
+        0 => .Zero
+        1 => .One
+        2 => .Z
+        _ => .X
+    }
+}
+
+priv fn ref_not(a: LogicBit) -> LogicBit {
+    match a {
+        .Zero => .One
+        .One => .Zero
+        .Z | .X => .X
+    }
+}
+
+priv fn ref_and(a: LogicBit, b: LogicBit) -> LogicBit {
+    if a == .Zero || b == .Zero { return .Zero }
+    if a == .One && b == .One { return .One }
+    .X
+}
+
+priv fn ref_or(a: LogicBit, b: LogicBit) -> LogicBit {
+    if a == .One || b == .One { return .One }
+    if a == .Zero && b == .Zero { return .Zero }
+    .X
+}
+
+priv fn ref_xor(a: LogicBit, b: LogicBit) -> LogicBit {
+    match (a, b) {
+        (.Zero, .Zero) | (.One, .One) => .Zero
+        (.Zero, .One) | (.One, .Zero) => .One
+        _ => .X
+    }
+}
+
+priv fn ref_mux2(sel: LogicBit, d0: LogicBit, d1: LogicBit) -> LogicBit {
+    match sel {
+        .Zero => d0
+        .One => d1
+        .Z | .X => {
+            if d0 == d1 && (d0 == .Zero || d0 == .One) { d0 } else { .X }
+        }
+    }
+}
+
+priv fn ref_tri_buf(data: LogicBit, en: LogicBit) -> LogicBit {
+    match en {
+        .Zero => .Z
+        .One => if data == .Z { .X } else { data }
+        .Z | .X => .X
+    }
+}
+
+priv fn ref_bus_resolve(a: LogicBit, b: LogicBit) -> LogicBit {
+    if a == .Z { return b }
+    if b == .Z { return a }
+    if a == .X || b == .X { return .X }
+    if a == b { a } else { .X }
+}
+
+// ============================================================================
+// ReactiveGraph failure-first & behavioral tests
+// ============================================================================
+
+test "reactive rejects uncompiled propagate, invalid handles, non-input writes, and cycles" {
+    let g = ReactiveGraph.new()
+    let x = g.add_input(1.0)?
+    let c = g.add_const(2.0)?
+    let sum = g.add_binary(.Add, x, c)?
+    let bogus = node_id(999, 1)
+
+    // Propagate before compile fails cleanly.
+    assert (try g.propagate()).err() == .Some(.NotCompiled)
+    // Invalid handles fail cleanly without trapping.
+    assert (try g.value(bogus)).err() == .Some(.InvalidNode(bogus))
+    assert (try g.set_input(bogus, 5.0)).err() == .Some(.InvalidNode(bogus))
+    assert (try g.set_input(c, 5.0)).err() == .Some(.NotAnInput(c))
+    assert (try g.set_input(sum, 5.0)).err() == .Some(.NotAnInput(sum))
+    assert (try g.add_binary(.Add, x, bogus)).err() == .Some(.InvalidNode(bogus))
+    assert (try g.add_binary(.Clamp, x, c)).err() == .Some(.ArityMismatch)
+    assert (try g.add_ternary(.Add, x, c, sum)).err() == .Some(.ArityMismatch)
+    assert (try g.rewire_input(sum, 2, x)).err() == .Some(.InvalidSlot(2))
+
+    // Empty graph compiles and propagates cleanly with 0 evaluations.
+    let empty = ReactiveGraph.new()
+    empty.compile()?
+    assert empty.propagate()? == 0
+
+    // Self-loop and 2-node cycle rejected cleanly at compile().
+    let a = g.add_binary(.Add, x, c)?
+    let b = g.add_binary(.Mul, a, c)?
+    g.rewire_input(a, 0, b)?
+    assert (try g.compile()).err() == .Some(.CycleDetected)
+}
+
+test "reactive diamond is strictly glitch-free and evaluates merge node exactly once" {
+    // Diamond:
+    //        x
+    //       / \
+    //   a=x+1  b=x*2
+    //       \ /
+    //    d = a + b  (always 3*x + 1)
+    let g = ReactiveGraph.new()
+    let x = g.add_input(10.0)?
+    let k1 = g.add_const(1.0)?
+    let k2 = g.add_const(2.0)?
+    let a = g.add_binary(.Add, x, k1)?
+    let b = g.add_binary(.Mul, x, k2)?
+    let d = g.add_binary(.Add, a, b)?
+    g.compile()?
+
+    assert g.value(d)? == 31.0
+
+    g.set_input(x, 20.0)?
+    let evals = g.propagate()?
+    assert g.value(a)? == 21.0
+    assert g.value(b)? == 40.0
+    assert g.value(d)? == 61.0
+    // Each node on the diamond evaluated strictly once (x, a, b, d = 4).
+    assert g.last_eval_count(x)? == 1
+    assert g.last_eval_count(a)? == 1
+    assert g.last_eval_count(b)? == 1
+    assert g.last_eval_count(d)? == 1
+    assert evals == 4
+}
+
+test "reactive value-equality cutoff prunes unchanged downstream branches" {
+    // x -> cmp = (x > 0) -> mul = cmp * 10 -> out = mul + 5
+    // Changing x from 5.0 to 9.0 keeps cmp == 1.0, so mul and out MUST NOT evaluate!
+    let g = ReactiveGraph.new()
+    let x = g.add_input(5.0)?
+    let zero = g.add_const(0.0)?
+    let ten = g.add_const(10.0)?
+    let five = g.add_const(5.0)?
+    let cmp = g.add_binary(.CompareGt, x, zero)?
+    let mul = g.add_binary(.Mul, cmp, ten)?
+    let out = g.add_binary(.Add, mul, five)?
+    g.compile()?
+    assert g.value(out)? == 15.0
+
+    // Same-side change: cutoff at cmp!
+    g.set_input(x, 9.0)?
+    let evals1 = g.propagate()?
+    assert g.value(out)? == 15.0
+    assert g.last_eval_count(x)? == 1
+    assert g.last_eval_count(cmp)? == 1
+    assert g.last_eval_count(mul)? == 0
+    assert g.last_eval_count(out)? == 0
+    assert evals1 == 2
+
+    // Batched revert back to same input value before propagate: cutoff at input itself!
+    g.set_input(x, -3.0)?
+    g.set_input(x, 9.0)?
+    let evals2 = g.propagate()?
+    assert g.last_eval_count(x)? == 1
+    assert g.last_eval_count(cmp)? == 0
+    assert evals2 == 1
+
+    // Crossing threshold propagates all the way down.
+    g.set_input(x, -1.0)?
+    let evals3 = g.propagate()?
+    assert g.value(out)? == 5.0
+    assert g.last_eval_count(mul)? == 1
+    assert g.last_eval_count(out)? == 1
+    assert evals3 == 4
+}
+
+test "reactive opcodes handle Clamp, Select, Div-by-zero, and WeightedSum safely" {
+    let g = ReactiveGraph.new()
+    let x = g.add_input(15.0)?
+    let lo = g.add_const(0.0)?
+    let hi = g.add_const(10.0)?
+    let cl = g.add_ternary(.Clamp, x, lo, hi)?
+    let z = g.add_const(0.0)?
+    let safe_div = g.add_binary(.Div, x, z)?
+    let cond = g.add_input(1.0)?
+    let sel = g.add_ternary(.Select, cond, cl, safe_div)?
+    let ws = g.add_binary(.WeightedSum { w0: 0.25, w1: 0.75 }, sel, hi)?
+    g.compile()?
+
+    assert g.value(cl)? == 10.0
+    assert g.value(safe_div)? == 0.0
+    assert g.value(sel)? == 10.0
+    assert g.value(ws)? == 10.0
+
+    g.set_input(cond, 0.0)?
+    let _e = g.propagate()?
+    assert g.value(sel)? == 0.0
+    assert g.value(ws)? == 7.5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reactive_tick(mut g: ReactiveGraph, x: NodeId, v: f64, out: NodeId) -> f64 fails { ExecError } {
+    g.set_input(x, v)?
+    let _evals = g.propagate()?
+    g.value(out)?
+}
+
+test "reactive steady-state propagate performs zero heap allocations" {
+    let g = ReactiveGraph.new()
+    let x = g.add_input(1.0)?
+    let k = g.add_const(3.0)?
+    let a = g.add_binary(.Add, x, k)?
+    let b = g.add_binary(.Mul, x, k)?
+    let out = g.add_binary(.Sub, b, a)?
+    g.compile()?
+
+    let r1 = zero_alloc_reactive_tick(mut g, x, 5.0, out)?
+    let r2 = zero_alloc_reactive_tick(mut g, x, 10.0, out)?
+    assert r1 == 7.0
+    assert r2 == 17.0
+}
+
+// Reference scratch evaluator for differential fuzzing of ReactiveGraph.
+@derive(Copy)
+priv struct RefNode {
+    priv op: ReactiveOp
+    priv in0: u64
+    priv in1: u64
+    priv in2: u64
+    priv val: f64
+}
+
+priv fn eval_ref_scratch(nodes: [RefNode]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(nodes.len())
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let v = match n.op {
+            .Const(c) => c
+            .Input => n.val
+            .Add => out[n.in0] + out[n.in1]
+            .Sub => out[n.in0] - out[n.in1]
+            .Mul => out[n.in0] * out[n.in1]
+            .Div => {
+                let d = out[n.in1]
+                if d == 0.0 { 0.0 } else { out[n.in0] / d }
+            }
+            .Clamp => {
+                let x = out[n.in0]
+                let a = out[n.in1]
+                let b = out[n.in2]
+                let lo = if a <= b { a } else { b }
+                let hi = if a <= b { b } else { a }
+                if x < lo { lo } else if x > hi { hi } else { x }
+            }
+            .Select => if out[n.in0] > 0.0 { out[n.in1] } else { out[n.in2] }
+            .CompareGt => if out[n.in0] > out[n.in1] { 1.0 } else { 0.0 }
+            .WeightedSum { w0, w1 } => out[n.in0] * w0 + out[n.in1] * w1
+        }
+        out.push(v)
+    }
+    out
+}
+
+test "fuzz reactive incremental propagation matches fresh scratch evaluation on random DAGs" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let g = ReactiveGraph.new()
+    let ids: Vec<NodeId> = []
+    let refs: Vec<RefNode> = []
+
+    let n_inputs = t.uint_span(2, 5)
+    for _ in 0..n_inputs {
+        let init = (t.uint_span(0, 20).to_i64() - 10).to_f64()
+        let id = g.add_input(init)?
+        ids.push(id)
+        refs.push(RefNode { op: .Input, in0: 0, in1: 0, in2: 0, val: init })
+    }
+
+    let n_extra = t.uint_span(4, 18)
+    for _ in 0..n_extra {
+        let cur = ids.len()
+        let a = t.uint_span(0, cur - 1)
+        let b = t.uint_span(0, cur - 1)
+        let c = t.uint_span(0, cur - 1)
+        let kind = t.pick(8)
+        let (id, rnode) = match kind {
+            0 => {
+                let cv = (t.uint_span(0, 10).to_i64() - 5).to_f64()
+                (g.add_const(cv)?, RefNode { op: .Const(cv), in0: 0, in1: 0, in2: 0, val: cv })
+            }
+            1 => (g.add_binary(.Add, ids[a], ids[b])?, RefNode { op: .Add, in0: a, in1: b, in2: 0, val: 0.0 })
+            2 => (g.add_binary(.Sub, ids[a], ids[b])?, RefNode { op: .Sub, in0: a, in1: b, in2: 0, val: 0.0 })
+            3 => (g.add_binary(.Mul, ids[a], ids[b])?, RefNode { op: .Mul, in0: a, in1: b, in2: 0, val: 0.0 })
+            4 => (g.add_binary(.Div, ids[a], ids[b])?, RefNode { op: .Div, in0: a, in1: b, in2: 0, val: 0.0 })
+            5 => (g.add_binary(.CompareGt, ids[a], ids[b])?, RefNode { op: .CompareGt, in0: a, in1: b, in2: 0, val: 0.0 })
+            6 => (g.add_ternary(.Select, ids[a], ids[b], ids[c])?, RefNode { op: .Select, in0: a, in1: b, in2: c, val: 0.0 })
+            _ => (g.add_ternary(.Clamp, ids[a], ids[b], ids[c])?, RefNode { op: .Clamp, in0: a, in1: b, in2: c, val: 0.0 })
+        }
+        ids.push(id)
+        refs.push(rnode)
+    }
+
+    g.compile()?
+
+    // Mutate random subsets of inputs across 8 ticks and verify exact bit-parity with scratch oracle.
+    for _ in 0..8 {
+        let muts = t.uint_span(1, n_inputs)
+        for _ in 0..muts {
+            let idx = t.uint_span(0, n_inputs - 1)
+            let nv = (t.uint_span(0, 20).to_i64() - 10).to_f64()
+            g.set_input(ids[idx], nv)?
+            refs[idx].val = nv
+        }
+        let _evals = g.propagate()?
+        let expected = eval_ref_scratch(refs)
+        for i in 0..ids.len() {
+            let got = g.value(ids[i])?
+            assert got.to_bits() == expected[i].to_bits()
+            // Glitch-freedom invariant: no node ever evaluates more than once per tick.
+            assert g.last_eval_count(ids[i])? <= 1
+        }
+    }
+}
+
+// ============================================================================
+// 4-State IEEE-1364 Logic Algebra tests
+// ============================================================================
+
+test "4-state Val64 truth tables match IEEE-1364 across all 16 and 64 combinations" {
+    // Exhaustive unary NOT (4 states).
+    for i in 0..4u64 {
+        let a = bit_from_idx(i)
+        assert Val64.not(Val64.splat(a)).lane(0) == ref_not(a)
+    }
+    // Exhaustive binary AND, OR, XOR, NAND, NOR, TriBuf, BusResolve (16 pairs).
+    for i in 0..4u64 {
+        for j in 0..4u64 {
+            let a = bit_from_idx(i)
+            let b = bit_from_idx(j)
+            let va = Val64.splat(a)
+            let vb = Val64.splat(b)
+            assert Val64.and(va, vb).lane(0) == ref_and(a, b)
+            assert Val64.or(va, vb).lane(0) == ref_or(a, b)
+            assert Val64.xor(va, vb).lane(0) == ref_xor(a, b)
+            assert Val64.nand(va, vb).lane(0) == ref_not(ref_and(a, b))
+            assert Val64.nor(va, vb).lane(0) == ref_not(ref_or(a, b))
+            assert Val64.tri_buf(va, vb).lane(0) == ref_tri_buf(a, b)
+            assert Val64.bus_resolve(va, vb).lane(0) == ref_bus_resolve(a, b)
+        }
+    }
+    // Exhaustive ternary MUX2 (64 triples).
+    for s in 0..4u64 {
+        for d0 in 0..4u64 {
+            for d1 in 0..4u64 {
+                let bs = bit_from_idx(s)
+                let b0 = bit_from_idx(d0)
+                let b1 = bit_from_idx(d1)
+                let got = Val64.mux2(Val64.splat(bs), Val64.splat(b0), Val64.splat(b1)).lane(0)
+                assert got == ref_mux2(bs, b0, b1)
+            }
+        }
+    }
+    // Spot-check key controlling-value & contention laws.
+    assert Val64.and(Val64.zero(), Val64.all_x()).lane(37) == .Zero
+    assert Val64.or(Val64.one(), Val64.all_x()).lane(63) == .One
+    assert Val64.bus_resolve(Val64.zero(), Val64.one()).lane(12) == .X
+    assert Val64.bus_resolve(Val64.all_z(), Val64.one()).lane(12) == .One
+}
+
+// ============================================================================
+// CircuitSim failure-first, sequential & 8-bit gate-level ALU tests
+// ============================================================================
+
+test "circuit sim rejects combinational cycles, invalid handles, and uncompiled ticks" {
+    let s = CircuitSim.new()
+    let a = s.add_input(Val64.zero())?
+    let n1 = s.add_not(a)?
+    let n2 = s.add_not(n1)?
+    let bogus = node_id(777, 1)
+
+    assert (try s.eval_comb()).err() == .Some(.NotCompiled)
+    assert (try s.tick_clock()).err() == .Some(.NotCompiled)
+    assert (try s.value(bogus)).err() == .Some(.InvalidNode(bogus))
+    assert (try s.set_input(n1, Val64.one())).err() == .Some(.NotAnInput(n1))
+
+    // Combinational inverter ring: n1 -> n2 -> n1 must fail cleanly with CombinationalCycle.
+    s.rewire_gate(n1, 0, n2)?
+    assert (try s.compile()).err() == .Some(.CombinationalCycle)
+}
+
+test "circuit sim models tri-state bus contention and atomic shift-register clock tick" {
+    let s = CircuitSim.new()
+    let d0 = s.add_input(Val64.zero())?
+    let en0 = s.add_input(Val64.zero())?
+    let d1 = s.add_input(Val64.one())?
+    let en1 = s.add_input(Val64.zero())?
+
+    let t0 = s.add_tri_buf(d0, en0)?
+    let t1 = s.add_tri_buf(d1, en1)?
+    let bus = s.add_bus_resolve(t0, t1)?
+
+    // 2-stage DFF shift register: q0 <- bus, q1 <- q0 (tests atomic DFF snapshot!)
+    let q0 = s.add_dff(bus, Val64.zero())?
+    let q1 = s.add_dff(q0, Val64.zero())?
+    s.compile()?
+
+    // Both disabled -> bus is Z.
+    assert s.value(bus)?.lane(0) == .Z
+
+    // Drive 1 from t1 -> bus is 1.
+    s.set_input(en1, Val64.one())?
+    s.eval_comb()?
+    assert s.value(bus)?.lane(0) == .One
+
+    // Tick 1: q0 latches 1, q1 MUST still latch OLD q0 (0) atomically!
+    s.tick_clock()?
+    assert s.cycle() == 1
+    assert s.value(q0)?.lane(0) == .One
+    assert s.value(q1)?.lane(0) == .Zero
+
+    // Drive both t0=0 and t1=1 simultaneously -> contention produces X!
+    s.set_input(en0, Val64.one())?
+    s.eval_comb()?
+    assert s.value(bus)?.lane(0) == .X
+
+    // Tick 2: q1 gets 1 (old q0), q0 latches X from contended bus.
+    s.tick_clock()?
+    assert s.value(q1)?.lane(0) == .One
+    assert s.value(q0)?.lane(0) == .X
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_circuit_tick(mut s: CircuitSim, inp: NodeId, v: Val64, out: NodeId) -> Val64 fails { ExecError } {
+    s.set_input(inp, v)?
+    s.tick_clock()?
+    s.value(out)?
+}
+
+test "circuit sim steady-state tick_clock performs zero heap allocations" {
+    let s = CircuitSim.new()
+    let alu = build_alu8_accumulator(mut s)?
+    s.compile()?
+    alu.set_ctrl(mut s, AluCtrl { load_en: true, reset: false })?
+    alu.set_op(mut s, 0u8)? // ADD
+    alu.set_b_u8(mut s, 1u8)?
+
+    // Flip bit 0 of operand_b via zero-alloc tick wrapper and check accumulator bit 0.
+    let _q1 = zero_alloc_circuit_tick(mut s, alu.operand_b[0], Val64.one(), alu.acc[0])?
+    let _q2 = zero_alloc_circuit_tick(mut s, alu.operand_b[0], Val64.one(), alu.acc[0])?
+    assert alu.read_acc_lane(s, 0)? == .Some(2u8)
+
+    // Back-to-back ticks without set_input exercise the `comb_dirty == false` fast path!
+    s.tick_clock()?
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(4u8)
+}
+
+test "8-bit gate-level ALU + Register Accumulator executes ADD, SUB, AND, XOR, reset, and 64 parallel lanes" {
+    let s = CircuitSim.new()
+    let alu = build_alu8_accumulator(mut s)?
+    s.compile()?
+    assert s.max_level() > 8
+
+    // Start at 0; load_en=true, reset=false.
+    assert alu.read_acc_lane(s, 0)? == .Some(0u8)
+    alu.set_ctrl(mut s, AluCtrl { load_en: true, reset: false })?
+
+    // 1. ADD 37 -> ACC = 37
+    alu.set_op(mut s, 0u8)?
+    alu.set_b_u8(mut s, 37u8)?
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(37u8)
+
+    // 2. ADD 230 -> 37 + 230 = 267 -> wraps to 11 with cout=1
+    alu.set_b_u8(mut s, 230u8)?
+    s.eval_comb()?
+    assert s.value(alu.cout)?.lane(0) == .One
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(11u8)
+
+    // 3. SUB 20 -> 11 - 20 = -9 = 247 (0xF7) mod 256
+    alu.set_op(mut s, 1u8)?
+    alu.set_b_u8(mut s, 20u8)?
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(247u8)
+
+    // 4. AND 0x0F -> 0xF7 & 0x0F = 0x07 (7)
+    alu.set_op(mut s, 2u8)?
+    alu.set_b_u8(mut s, 0x0Fu8)?
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(7u8)
+
+    // 5. XOR 0x07 -> 7 ^ 7 = 0 (zero_flag == 1!)
+    alu.set_op(mut s, 3u8)?
+    alu.set_b_u8(mut s, 7u8)?
+    s.eval_comb()?
+    assert s.value(alu.zero_flag)?.lane(0) == .One
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(0u8)
+
+    // 6. Bit-parallel proof: run 64 distinct operands (lane k adds k+1) in ONE clock tick!
+    alu.set_op(mut s, 0u8)?
+    for bit in 0..8u64 {
+        let mask: u64 = 0
+        for lane in 0..64u64 {
+            let val = lane + 1
+            if ((val >> bit) & 1u64) != 0 {
+                mask |= (1u64 << lane)
+            }
+        }
+        s.set_input(alu.operand_b[bit], Val64.from_bits(mask))?
+    }
+    s.tick_clock()?
+    for lane in 0..64u64 {
+        assert alu.read_acc_lane(s, lane)? == .Some((lane + 1).to_u8())
+    }
+
+    // 7. Synchronous reset clears all 64 lanes back to 0.
+    alu.set_ctrl(mut s, AluCtrl { load_en: false, reset: true })?
+    s.tick_clock()?
+    assert alu.read_acc_lane(s, 0)? == .Some(0u8)
+    assert alu.read_acc_lane(s, 63)? == .Some(0u8)
+}
+
+test "fuzz 8-bit gate-level ALU accumulator matches arithmetic model across random instruction streams" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let s = CircuitSim.new()
+    let alu = build_alu8_accumulator(mut s)?
+    s.compile()?
+
+    let ref_acc: u8 = 0
+    for _ in 0..24 {
+        let op = t.uint_span(0, 3).to_u8()
+        let b = t.uint_span(0, 255).to_u8()
+        let load_en = t.pick(5) != 0
+        let reset = t.pick(12) == 0
+
+        alu.set_op(mut s, op)?
+        alu.set_b_u8(mut s, b)?
+        alu.set_ctrl(mut s, AluCtrl { load_en, reset })?
+        s.tick_clock()?
+
+        let next_ref = if reset {
+            0u8
+        } else if !load_en {
+            ref_acc
+        } else {
+            match op {
+                0 => ref_acc.wrapping_add(b)
+                1 => ref_acc.wrapping_sub(b)
+                2 => ref_acc & b
+                _ => ref_acc ^ b
+            }
+        }
+        ref_acc = next_ref
+        assert alu.read_acc_lane(s, 0)? == .Some(ref_acc)
+    }
+}

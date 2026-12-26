@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "vein_wasm": {
+    "file": "js/wasm/dist/vein.wasm",
+    "profile": "full",
+    "raw_bytes": 359951,
+    "gzip_bytes": 162447,
+    "brotli_bytes": 130101,
+    "export_count": 30,
+    "total_exports": 35,
+    "host_imports": 0,
+    "custom_name_sections": 0,
+    "initial_wasm_memory_bytes": 1114112,
+    "lod_1m_wasm_memory_bytes": 7274496,
+    "lod_1m_clusters": 69905,
+    "lod_1m_cut_nodes": 511
+  },
+  "vein_core_wasm": {
+    "file": "js/wasm/dist/vein-core.wasm",
+    "profile": "core",
+    "raw_bytes": 157864,
+    "gzip_bytes": 70842,
+    "brotli_bytes": 57661,
+    "export_count": 9,
+    "total_exports": 14,
+    "host_imports": 0,
+    "custom_name_sections": 0,
+    "initial_wasm_memory_bytes": 1114112,
+    "lod_1m_wasm_memory_bytes": 7208960,
+    "lod_1m_clusters": 69905,
+    "lod_1m_cut_nodes": 511
+  }
+}

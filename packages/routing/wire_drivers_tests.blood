@@ -1,0 +1,234 @@
+// Failure-first, zero-allocation budget, and property fuzz tests for decoupled `wire_drivers.blood`.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bundle_step(mut b: WireTieBundle, dt: f32, grav: f32, iters: u32) {
+    b.step_all(dt, grav, iters)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_art_stroke_eval(
+    stroke: ArtStroke,
+    start: Vec2f,
+    end: Vec2f,
+    mut out_pts: Vec<StrokePoint>,
+) {
+    stroke.eval_into(start, end, mut out_pts)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_organic_eval(
+    start: Vec2f,
+    end: Vec2f,
+    seed: u64,
+    progress: f32,
+    curl: f32,
+    mut out_pts: Vec<StrokePoint>,
+) {
+    eval_organic_grow_into(start, end, seed, progress, curl, mut out_pts)
+}
+
+priv fn all_finite_coords(xs: [f32], ys: [f32]) -> bool {
+    if xs.len() != ys.len() { return false }
+    for i in 0u64..xs.len() {
+        if !std.f32.is_finite(xs[i]) || !std.f32.is_finite(ys[i]) { return false }
+    }
+    true
+}
+
+priv fn all_finite_stroke(pts: [StrokePoint]) -> bool {
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.width) || p.width <= 0.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+test "WireTieBundle gathers drooping ropes, moves collar, snips back to gravity fall, and steps with 0 allocs" {
+    let b = WireTieBundle.new()
+    // Reject bad tie_wires calls cleanly.
+    assert b.tie_wires(0.0f32, 0.0f32, -5.0f32) == TIE_NONE
+    assert b.tie_wires(std.f32.NAN, 0.0f32, 40.0f32) == TIE_NONE
+    assert !b.move_tie(0u32, 10.0f32, 10.0f32)
+    assert !b.snip_tie(0u32)
+
+    // Add 3 parallel horizontal wires at y = 0, 20, 40 spanning x = 0..300.
+    let w0 = b.add_wire(Vec2f.new(0.0f32, 0.0f32), Vec2f.new(300.0f32, 0.0f32), 12u32, 1.15f32)
+    let w1 = b.add_wire(Vec2f.new(0.0f32, 20.0f32), Vec2f.new(300.0f32, 20.0f32), 12u32, 1.15f32)
+    let w2 = b.add_wire(Vec2f.new(0.0f32, 40.0f32), Vec2f.new(300.0f32, 40.0f32), 12u32, 1.15f32)
+    assert b.wire_count() == 3u32 && w0 == 0u32 && w1 == 1u32 && w2 == 2u32
+
+    // Let gravity droop all 3 wires for 40 frames with zero heap allocations!
+    for _ in 0u32..40u32 {
+        zero_alloc_bundle_step(mut b, 0.016f32, 400.0f32, 8u32)
+    }
+    let mid_y0_droop = b.wire_ys(w0)[6]
+    assert mid_y0_droop > 15.0f32
+
+    // Tie all 3 drooping wires together around their midpoints.
+    let tie_id = b.tie_wires(150.0f32, mid_y0_droop + 20.0f32, 120.0f32)
+    assert tie_id != TIE_NONE
+    assert b.active_tie_count() == 1u32
+    assert b.tie_pin_count(tie_id) == 3u32
+
+    // Lift the zip-tie collar UP to (150, -30) and step: all 3 wires stay gathered at y = -30!
+    assert b.move_tie(tie_id, 150.0f32, -30.0f32)
+    for _ in 0u32..20u32 {
+        zero_alloc_bundle_step(mut b, 0.016f32, 400.0f32, 8u32)
+    }
+    assert b.collar(tie_id) == .Some(TieCollar { id: tie_id, x: 150.0f32, y: -30.0f32, active: true })
+    let lifted_y0 = b.wire_ys(w0)[6]
+    let lifted_y2 = b.wire_ys(w2)[6]
+    assert lifted_y0 < 0.0f32 && lifted_y2 < 0.0f32
+
+    // Snip the zip-tie collar: wires MUST release and drop back down under gravity!
+    assert b.snip_tie(tie_id)
+    assert !b.snip_tie(tie_id)
+    assert b.active_tie_count() == 0u32
+    for _ in 0u32..60u32 {
+        zero_alloc_bundle_step(mut b, 0.016f32, 400.0f32, 8u32)
+    }
+    assert b.wire_ys(w0)[6] > lifted_y0 + 25.0f32
+    assert b.wire_ys(w2)[6] > lifted_y2 + 25.0f32
+    assert all_finite_coords(b.wire_xs(w0), b.wire_ys(w0))
+    assert all_finite_coords(b.wire_xs(w2), b.wire_ys(w2))
+}
+
+test "ArtStroke preserves exact roundtrip, rotated/scaled offset ratios, degenerate chords, and 0-alloc eval" {
+    let s0 = Vec2f.new(10.0f32, 20.0f32)
+    let e0 = Vec2f.new(110.0f32, 20.0f32) // length = 100 along +X
+    let raw: [StrokePoint; 5] = [
+        StrokePoint.new(10.0f32, 20.0f32, 2.5f32),
+        StrokePoint.new(35.0f32, 45.0f32, 3.2f32), // u=0.25, v=+0.25
+        StrokePoint.new(60.0f32, 0.0f32, 4.0f32),  // u=0.50, v=-0.20
+        StrokePoint.new(85.0f32, 35.0f32, 2.8f32), // u=0.75, v=+0.15
+        StrokePoint.new(110.0f32, 20.0f32, 1.8f32),
+    ]
+    let stroke = ArtStroke.from_world_points(s0, e0, raw)
+    assert stroke.len() == 5u64
+    assert stroke.local_view().len() == 5u64
+
+    // 1. Exact roundtrip on original endpoints (<= 1e-4) with zero heap allocations!
+    let out: Vec<StrokePoint> = Vec.with_capacity<StrokePoint>(8u64)
+    zero_alloc_art_stroke_eval(stroke, s0, e0, mut out)
+    assert out.len() == 5u64
+    for i in 0u64..5u64 {
+        assert std.f32.abs(out[i].x - raw[i].x) < 1.0e-4f32
+        assert std.f32.abs(out[i].y - raw[i].y) < 1.0e-4f32
+        assert out[i].width == raw[i].width
+    }
+
+    // 2. Rotate 90 degrees CCW (+Y) and stretch 2x (length = 200):
+    //    (u=0.25, v=+0.25) -> tangent=(0,1), normal=(-1,0) -> (0 - 50, 0 + 50) = (-50, 50)!
+    zero_alloc_art_stroke_eval(stroke, Vec2f.new(0.0f32, 0.0f32), Vec2f.new(0.0f32, 200.0f32), mut out)
+    assert std.f32.abs(out[1].x - (-50.0f32)) < 1.0e-3f32
+    assert std.f32.abs(out[1].y - 50.0f32) < 1.0e-3f32
+    assert std.f32.abs(out[2].x - 40.0f32) < 1.0e-3f32
+    assert std.f32.abs(out[2].y - 100.0f32) < 1.0e-3f32
+
+    // 3. Degenerate zero-length endpoints (both encode and eval) MUST remain finite!
+    zero_alloc_art_stroke_eval(stroke, Vec2f.new(5.0f32, 7.0f32), Vec2f.new(5.0f32, 7.0f32), mut out)
+    assert all_finite_stroke(out.view_of())
+    assert out[2].x == 5.0f32 && out[2].y == 7.0f32
+
+    let deg = ArtStroke.from_world_points(Vec2f.new(3.0f32, 4.0f32), Vec2f.new(3.0f32, 4.0f32), raw)
+    zero_alloc_art_stroke_eval(deg, Vec2f.new(0.0f32, 0.0f32), Vec2f.new(100.0f32, 0.0f32), mut out)
+    assert all_finite_stroke(out.view_of())
+}
+
+test "OrganicGrowth locks smoothly onto end at progress 1.0 with 0 heap allocations" {
+    let start = Vec2f.new(20.0f32, 40.0f32)
+    let end = Vec2f.new(320.0f32, 180.0f32)
+    let out: Vec<StrokePoint> = Vec.with_capacity<StrokePoint>(32u64)
+
+    // Progress = 0 -> single start point.
+    zero_alloc_organic_eval(start, end, 42u64, 0.0f32, 1.0f32, mut out)
+    assert out.len() == 1u64 && out[0].x == start.x && out[0].y == start.y
+
+    // Progress = 0.5 -> grows partway with finite curve.
+    zero_alloc_organic_eval(start, end, 42u64, 0.5f32, 1.2f32, mut out)
+    assert out.len() > 4u64 && all_finite_stroke(out.view_of())
+    let mid_tip = out[out.len() - 1u64]
+    assert mid_tip.x > start.x && mid_tip.x < end.x
+
+    // Progress = 1.0 -> starts exactly at `start` and locks EXACTLY onto `end`!
+    zero_alloc_organic_eval(start, end, 42u64, 1.0f32, 1.2f32, mut out)
+    assert out.len() == 25u64 && all_finite_stroke(out.view_of())
+    assert out[0].x == start.x && out[0].y == start.y
+    let last = out[out.len() - 1u64]
+    assert last.x == end.x && last.y == end.y
+
+    // Enum coverage check (decoupled semantic WireStyle variants).
+    let styles: [WireStyle; 5] = [.Bezier, .RoundTaxi, .VerletRope, .OrganicGrow, .ArtStroke]
+    assert styles[0] != styles[4]
+}
+
+test "fuzz decoupled wire drivers stay finite across random drags, tie/move/snip, and stroke deformations" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let b = WireTieBundle.new()
+    let n_wires = t.uint_span(2, 5)
+    for _ in 0u64..n_wires {
+        let sx = t.int_span(-200, 0).to_f64().to_f32()
+        let sy = t.int_span(-100, 100).to_f64().to_f32()
+        let ex = t.int_span(10, 250).to_f64().to_f32()
+        let ey = t.int_span(-100, 100).to_f64().to_f32()
+        let segs = t.uint_span(4, 16).to_u32()
+        let slack = 1.0f32 + t.uint_span(0, 40).to_f64().to_f32() * 0.01f32
+        let _w = b.add_wire(Vec2f.new(sx, sy), Vec2f.new(ex, ey), segs, slack)
+    }
+
+    let steps = t.uint_span(4, 12)
+    for _ in 0u64..steps {
+        let act = t.pick(4)
+        if act == 0u64 {
+            let wi = t.pick(n_wires).to_u32()
+            let nx = t.int_span(-250, 250).to_f64().to_f32()
+            let ny = t.int_span(-250, 250).to_f64().to_f32()
+            let _ok = b.set_wire_endpoints(wi, Vec2f.new(nx, ny), Vec2f.new(nx + 180.0f32, ny + 40.0f32))
+        } else if act == 1u64 {
+            let tx = t.int_span(-100, 150).to_f64().to_f32()
+            let ty = t.int_span(-100, 150).to_f64().to_f32()
+            let _tid = b.tie_wires(tx, ty, 150.0f32)
+        } else if act == 2u64 && b.tie_count() > 0u32 {
+            let tid = t.pick(b.tie_count().to_u64()).to_u32()
+            let mx = t.int_span(-150, 150).to_f64().to_f32()
+            let my = t.int_span(-150, 150).to_f64().to_f32()
+            let _ok = b.move_tie(tid, mx, my)
+        } else if b.tie_count() > 0u32 {
+            let tid = t.pick(b.tie_count().to_u64()).to_u32()
+            let _ok = b.snip_tie(tid)
+        }
+        b.step_all(0.016f32, 240.0f32, 6u32)
+    }
+
+    for wi in 0u32..b.wire_count() {
+        assert all_finite_coords(b.wire_xs(wi), b.wire_ys(wi))
+    }
+
+    // Fuzz ArtStroke encode/deform & OrganicGrowth across arbitrary endpoints/progress/curl.
+    let s0 = Vec2f.new(t.int_span(-100, 100).to_f64().to_f32(), t.int_span(-100, 100).to_f64().to_f32())
+    let e0 = Vec2f.new(t.int_span(-100, 100).to_f64().to_f32(), t.int_span(-100, 100).to_f64().to_f32())
+    let raw: Vec<StrokePoint> = []
+    let m = t.uint_span(2, 8)
+    for _ in 0u64..m {
+        raw.push(StrokePoint.new(
+            t.int_span(-150, 150).to_f64().to_f32(),
+            t.int_span(-150, 150).to_f64().to_f32(),
+            1.0f32 + t.uint_span(0, 50).to_f64().to_f32() * 0.1f32,
+        ))
+    }
+    let stroke = ArtStroke.from_world_points(s0, e0, raw.view_of())
+    let out: Vec<StrokePoint> = Vec.with_capacity<StrokePoint>(32u64)
+    let s1 = Vec2f.new(t.int_span(-200, 200).to_f64().to_f32(), t.int_span(-200, 200).to_f64().to_f32())
+    let e1 = Vec2f.new(t.int_span(-200, 200).to_f64().to_f32(), t.int_span(-200, 200).to_f64().to_f32())
+    stroke.eval_into(s1, e1, mut out)
+    assert out.len() == m && all_finite_stroke(out.view_of())
+
+    let prog = t.uint_span(0, 100).to_f64().to_f32() * 0.01f32
+    let curl = (t.int_span(-200, 200).to_f64().to_f32()) * 0.01f32
+    eval_organic_grow_into(s1, e1, seed, prog, curl, mut out)
+    assert out.len() >= 1u64 && all_finite_stroke(out.view_of())
+}

@@ -1,0 +1,196 @@
+namespace vein.city
+
+/// Kind of building represented as a node in the Vein city graph.
+@derive(Copy, Eq, Hash, Show)
+pub enum BuildingKind {
+    House
+    Apartment
+    Skyscraper
+    PowerPlant
+    Substation
+    WaterTower
+    Factory
+    Park
+    RoadHub
+}
+
+/// Kind of utility/transport link represented as an edge in the Vein city graph.
+@derive(Copy, Eq, Hash, Show)
+pub enum InfraKind {
+    Road
+    PowerLine
+    WaterPipe
+}
+
+/// A single building node in the city graph.
+@derive(Copy, Eq, Show)
+pub struct CityNode {
+    pub id: u32
+    pub kind: BuildingKind
+    pub x: f32
+    pub y: f32
+    pub level: u8
+    pub powered: bool
+    pub watered: bool
+    pub road_connected: bool
+    pub population: u32
+    pub happiness: f32
+}
+
+/// A single road, power line, or water pipe edge joining two city nodes.
+@derive(Copy, Eq, Show)
+pub struct CityEdge {
+    pub src: u32
+    pub dst: u32
+    pub kind: InfraKind
+    pub load: f32
+    pub active: bool
+}
+
+/// Aggregate snapshot of city utilities, population, economy, and health.
+@derive(Copy, Eq, Show)
+pub struct CityStats {
+    pub tick: u64
+    pub population: u32
+    pub treasury: i64
+    pub power_supply_mw: f32
+    pub power_demand_mw: f32
+    pub water_supply: f32
+    pub water_demand: f32
+    pub happiness_pct: f32
+    pub node_count: u32
+    pub edge_count: u32
+    pub blackout_count: u32
+}
+
+/// Explicit typed failures for city construction, wiring, and upgrade operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum CityError {
+    InvalidNode
+    InvalidEdge
+    SelfLink
+    InsufficientFunds
+    CannotUpgrade
+    OverlapBuilding
+    InvalidCoord
+    DuplicateEdge
+}
+
+/// Treasury cost to construct a building of `kind`.
+pub fn building_cost(kind: BuildingKind) -> i64 {
+    match kind {
+        .RoadHub => 20i64
+        .Park => 40i64
+        .House => 50i64
+        .Substation => 80i64
+        .WaterTower => 120i64
+        .Factory => 140i64
+        .Apartment => 160i64
+        .PowerPlant => 250i64
+        .Skyscraper => 400i64
+    }
+}
+
+/// Physical half-extent radius used for spatial BVH footprint overlap checks.
+pub fn building_radius(kind: BuildingKind) -> f32 {
+    match kind {
+        .RoadHub => 1.2f32
+        .House => 1.6f32
+        .Substation => 1.8f32
+        .Park => 2.0f32
+        .WaterTower => 2.0f32
+        .Apartment => 2.2f32
+        .Factory => 2.6f32
+        .Skyscraper => 2.8f32
+        .PowerPlant => 3.0f32
+    }
+}
+
+/// Electrical generation capacity (MW) supplied by `kind`.
+pub fn power_supply_mw(kind: BuildingKind) -> f32 {
+    match kind {
+        .PowerPlant => 100.0f32
+        _ => 0.0f32
+    }
+}
+
+/// Electrical demand (MW) consumed by `kind`.
+pub fn power_demand_mw(kind: BuildingKind) -> f32 {
+    match kind {
+        .House => 5.0f32
+        .Apartment => 18.0f32
+        .Skyscraper => 45.0f32
+        .Factory => 25.0f32
+        .WaterTower => 8.0f32
+        .Park => 1.0f32
+        .RoadHub => 0.5f32
+        .PowerPlant | .Substation => 0.0f32
+    }
+}
+
+/// Water pumping capacity supplied by `kind`.
+pub fn water_supply(kind: BuildingKind) -> f32 {
+    match kind {
+        .WaterTower => 100.0f32
+        _ => 0.0f32
+    }
+}
+
+/// Water demand consumed by `kind`.
+pub fn water_demand(kind: BuildingKind) -> f32 {
+    match kind {
+        .House => 4.0f32
+        .Apartment => 15.0f32
+        .Skyscraper => 35.0f32
+        .Factory => 18.0f32
+        .PowerPlant => 10.0f32
+        .Park => 6.0f32
+        .Substation | .WaterTower | .RoadHub => 0.0f32
+    }
+}
+
+/// Maximum resident capacity for `kind` (`0` for non-residential buildings).
+pub fn max_population(kind: BuildingKind) -> u32 {
+    match kind {
+        .House => 20u32
+        .Apartment => 80u32
+        .Skyscraper => 240u32
+        _ => 0u32
+    }
+}
+
+/// Next residential tier when upgrading `kind`, or `.None` if non-upgradeable.
+pub fn upgrade_target(kind: BuildingKind) -> Option<BuildingKind> {
+    match kind {
+        .House => .Some(.Apartment)
+        .Apartment => .Some(.Skyscraper)
+        _ => .None
+    }
+}
+
+/// Treasury cost to upgrade `kind` to its next tier.
+pub fn upgrade_cost(kind: BuildingKind) -> Option<i64> {
+    match kind {
+        .House => .Some(120i64)
+        .Apartment => .Some(300i64)
+        _ => .None
+    }
+}
+
+/// Treasury cost to build one infrastructure edge of `kind`.
+pub fn infra_cost(kind: InfraKind) -> i64 {
+    match kind {
+        .Road => 10i64
+        .PowerLine => 8i64
+        .WaterPipe => 8i64
+    }
+}
+
+/// Initial building level (`1` = House/base, `2` = Apartment, `3` = Skyscraper).
+pub fn initial_level(kind: BuildingKind) -> u8 {
+    match kind {
+        .Apartment => 2u8
+        .Skyscraper => 3u8
+        _ => 1u8
+    }
+}

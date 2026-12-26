@@ -1,0 +1,242 @@
+namespace vein.sync
+
+// Viewport-scoped spatial subscription planner with pan hysteresis
+// and automatic coarser-level fallback under a hard cell budget.
+
+/// Maximum cells allowed even on fallback to the coarsest declared level.
+pub const MAX_FALLBACK_CELLS: u64 = 4096
+
+/// Typed errors returned by viewport planning and fail-closed VGP binary codecs.
+@derive(Copy, Eq, Hash, Show)
+pub enum SyncError {
+    EmptyLevels
+    InvalidBounds
+    BadMagic
+    UnsupportedVersion(u16)
+    Truncated
+    ChecksumMismatch { expected: u64, actual: u64 }
+    BoundsExceeded
+    InvalidTag(u8)
+}
+
+/// Spatial grid cell coordinate at a discrete quadtree precision level.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CellKey {
+    pub level: u8
+    pub x: i32
+    pub y: i32
+}
+
+/// Construct a `CellKey`.
+pub fn CellKey.new(level: u8, x: i32, y: i32) -> CellKey {
+    CellKey { level, x, y }
+}
+
+/// World-space side length of one grid cell at `level` (`2^(20 - level)` for `level <= 20`).
+pub fn cell_size(level: u8) -> f64 {
+    if level <= 20u8 {
+        let shift = (20u8 - level).to_u64()
+        (1u64 << shift).to_f64()
+    } else {
+        let extra = if level > 40u8 { 20u64 } else { (level - 20u8).to_u64() }
+        1.0 / (1u64 << extra).to_f64()
+    }
+}
+
+/// Compute the spatial `CellKey` containing world point `(x, y)` at `level`.
+pub fn cell_of(x: f64, y: f64, level: u8) -> CellKey {
+    let sz = cell_size(level)
+    let cx = std.f64.floor(x / sz).to_i32()
+    let cy = std.f64.floor(y / sz).to_i32()
+    CellKey { level, x: cx, y: cy }
+}
+
+/// Return the parent cell at `level - 1` (or `c` itself at level 0).
+pub fn CellKey.parent(c: CellKey) -> CellKey {
+    if c.level == 0u8 { return c }
+    CellKey { level: c.level - 1u8, x: c.x >> 1i32, y: c.y >> 1i32 }
+}
+
+/// Return the world-space `Aabb64` covered by cell `c`.
+pub fn CellKey.bounds(c: CellKey) -> Aabb64 {
+    let sz = cell_size(c.level)
+    let x0 = c.x.to_f64() * sz
+    let y0 = c.y.to_f64() * sz
+    Aabb64.new(x0, y0, x0 + sz, y0 + sz)
+}
+
+/// Committed spatial subscription coverage for a camera viewport.
+@derive(Eq, Show)
+pub struct ViewportCoverage {
+    pub level: u8
+    pub cells: Vec<CellKey>
+    pub key_hash: u64
+}
+
+/// True if `cell` is present in `cov.cells` (binary search over sorted cells).
+pub fn ViewportCoverage.contains_cell(cov: ViewportCoverage, cell: CellKey) -> bool {
+    if cov.level != cell.level || cov.cells.is_empty() { return false }
+    let lo: u64 = 0
+    let hi: u64 = cov.cells.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cur = cov.cells[mid]
+        if cur == cell { return true }
+        if cur < cell { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// True if `cov` already subscribes to every cell in `required` at the same level.
+pub fn ViewportCoverage.covers(cov: ViewportCoverage, required: ViewportCoverage) -> bool {
+    if cov.level != required.level { return false }
+    for i in 0..required.cells.len() {
+        if !cov.contains_cell(required.cells[i]) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct CellSpan {
+    priv min_x: i64
+    priv max_x: i64
+    priv min_y: i64
+    priv max_y: i64
+    priv count: u64
+}
+
+priv fn compute_cell_span(bounds: Aabb64, level: u8, ring: u32) -> CellSpan {
+    let sz = cell_size(level)
+    let r = ring.to_i64()
+    let min_x = std.f64.floor(bounds.min_x / sz).to_i64() - r
+    let max_x = std.f64.floor(bounds.max_x / sz).to_i64() + r
+    let min_y = std.f64.floor(bounds.min_y / sz).to_i64() - r
+    let max_y = std.f64.floor(bounds.max_y / sz).to_i64() + r
+    let nx = max_x - min_x + 1
+    let ny = max_y - min_y + 1
+    if nx <= 0 || ny <= 0 || nx > 100_000 || ny > 100_000 {
+        return CellSpan { min_x, max_x, min_y, max_y, count: std.u64.MAX }
+    }
+    CellSpan { min_x, max_x, min_y, max_y, count: (nx * ny).to_u64() }
+}
+
+priv fn sorted_levels_desc(levels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(levels.len())
+    for i in 0..levels.len() {
+        let lv = levels[i]
+        if !out.contains(lv) {
+            out.push(lv)
+        }
+    }
+    out.sort_by { a, b => b.cmp(a) }
+    out
+}
+
+priv fn level_for_zoom(desc_levels: [u8], zoom: f64) -> u8 {
+    for i in 0..desc_levels.len() {
+        if desc_levels[i].to_f64() <= zoom {
+            return desc_levels[i]
+        }
+    }
+    desc_levels[desc_levels.len() - 1]
+}
+
+@overflow(wrap)
+priv fn hash_coverage(level: u8, cells: [CellKey]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h ^= level.to_u64()
+    h *= 0x100000001b3u64
+    for i in 0..cells.len() {
+        let c = cells[i]
+        h ^= c.x.to_u64()
+        h *= 0x100000001b3u64
+        h ^= c.y.to_u64()
+        h *= 0x100000001b3u64
+    }
+    h
+}
+
+/// Plan the spatial cell coverage for `bounds` and `zoom` across declared stamped `levels`.
+/// Picks the finest declared level `<= zoom` fitting within `max_cells` (including `ring`),
+/// falling back to coarser declared levels when zoomed out or wide.
+pub fn plan_viewport(
+    bounds: Aabb64,
+    zoom: f64,
+    levels: [u8],
+    max_cells: u32,
+    ring: u32,
+) -> ViewportCoverage fails { SyncError } {
+    if levels.len() == 0 {
+        fail .EmptyLevels
+    }
+    let valid_b = !bounds.is_empty()
+        && std.f64.is_finite(bounds.min_x)
+        && std.f64.is_finite(bounds.min_y)
+        && std.f64.is_finite(bounds.max_x)
+        && std.f64.is_finite(bounds.max_y)
+        && std.f64.is_finite(zoom)
+    if !valid_b {
+        fail .InvalidBounds
+    }
+
+    let declared = sorted_levels_desc(levels)
+    let start = level_for_zoom(declared, zoom)
+    let cap = max_cells.to_u64()
+
+    let chosen_level = declared[declared.len() - 1]
+    let chosen_span = compute_cell_span(bounds, chosen_level, ring)
+    for i in 0..declared.len() {
+        let lv = declared[i]
+        if lv <= start {
+            let sp = compute_cell_span(bounds, lv, ring)
+            if sp.count <= cap {
+                chosen_level = lv
+                chosen_span = sp
+                break
+            }
+        }
+    }
+
+    if chosen_span.count > MAX_FALLBACK_CELLS {
+        fail .BoundsExceeded
+    }
+
+    // Materialize in ascending (x, y) order matching CellKey Ord.
+    let cells: Vec<CellKey> = Vec.with_capacity<CellKey>(chosen_span.count)
+    let x = chosen_span.min_x
+    while x <= chosen_span.max_x {
+        let y = chosen_span.min_y
+        while y <= chosen_span.max_y {
+            cells.push(CellKey { level: chosen_level, x: x.to_i32(), y: y.to_i32() })
+            y += 1
+        }
+        x += 1
+    }
+
+    let key_hash = hash_coverage(chosen_level, cells)
+    ViewportCoverage { level: chosen_level, cells, key_hash }
+}
+
+/// Settle viewport coverage with pan hysteresis: while the ring-0 required cells remain
+/// inside `prev` at the same level, returns `prev` unchanged to prevent subscription churn.
+pub fn settle_viewport(
+    prev: Option<ViewportCoverage>,
+    bounds: Aabb64,
+    zoom: f64,
+    levels: [u8],
+    max_cells: u32,
+    ring: u32,
+) -> ViewportCoverage fails { SyncError } {
+    let next = plan_viewport(bounds, zoom, levels, max_cells, ring)?
+    let .Some(committed) = prev else { return next }
+    if next.level != committed.level {
+        return next
+    }
+    let single_level: [u8; 1] = [committed.level]
+    let required = plan_viewport(bounds, zoom, single_level, std.u32.MAX, 0)?
+    if committed.covers(required) {
+        committed.clone()
+    } else {
+        next
+    }
+}

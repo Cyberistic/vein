@@ -1,0 +1,176 @@
+namespace vein.state
+
+// Discrete-time Markov chain engine: row-stochastic validation, exact stationary
+// distribution solver via damped power iteration, and zero-alloc Monte Carlo sampler.
+
+/// Maximum permitted deviation of each Markov row sum from `1.0`.
+pub const MARKOV_ROW_TOL: f64 = 1e-4
+
+priv const SEED_MIX: u64 = 0xD1B5_4A32_D192_ED03
+priv const INV_2_POW_53: f64 = 1.0 / 9007199254740992.0
+
+/// Validated discrete-time Markov chain with row-major transition matrix and precomputed row CDFs.
+pub struct MarkovChain {
+    priv n: u32
+    priv probs: Vec<f64>
+    priv cdf: Vec<f64>
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    (x - x) == 0.0
+}
+
+/// Construct and validate a row-stochastic `n x n` discrete-time Markov chain.
+pub fn MarkovChain.from_matrix(n: u32, probs: [f64]) -> MarkovChain fails { StateError } {
+    if n == 0u32 { fail .InvalidMatrixDim { states: 0u32 } }
+    let n64 = n.to_u64()
+    if probs.len() != n64 * n64 { fail .InvalidMatrixDim { states: n } }
+
+    let stored: Vec<f64> = Vec.with_capacity<f64>(probs.len())
+    let cdf: Vec<f64> = Vec.with_capacity<f64>(probs.len())
+
+    for row in 0u64..n64 {
+        let base = row * n64
+        let sum = 0.0
+        for col in 0u64..n64 {
+            let p = probs[base + col]
+            if !is_finite_f64(p) || p < 0.0 {
+                fail .InvalidProb { row: row.to_u32(), col: col.to_u32() }
+            }
+            sum += p
+        }
+        if !is_finite_f64(sum) || (sum - 1.0).abs() > MARKOV_ROW_TOL {
+            fail .ProbSumInvalid { row: row.to_u32() }
+        }
+        let inv_sum = 1.0 / sum
+        let acc = 0.0
+        for col in 0u64..n64 {
+            let p = probs[base + col] * inv_sum
+            stored.push(p)
+            acc += p
+            if col + 1u64 == n64 {
+                cdf.push(1.0)
+            } else {
+                cdf.push(acc)
+            }
+        }
+    }
+
+    MarkovChain { n, probs: stored, cdf }
+}
+
+/// Number of states in the Markov chain.
+pub fn MarkovChain.state_count(c: MarkovChain) -> u32 {
+    c.n
+}
+
+/// Transition probability `P(X_{t+1} = to | X_t = from)`.
+pub fn MarkovChain.prob(c: MarkovChain, from: u32, to: u32) -> f64 fails { StateError } {
+    if from >= c.n { fail .InvalidState { id: from } }
+    if to >= c.n { fail .InvalidState { id: to } }
+    c.probs[from.to_u64() * c.n.to_u64() + to.to_u64()]
+}
+
+/// Compute `||pi * P - pi||_1` residual for a candidate stationary distribution `pi`.
+pub fn stationary_residual_l1(chain: MarkovChain, pi: [f64]) -> f64 fails { StateError } {
+    let n = chain.n.to_u64()
+    if pi.len() != n { fail .InvalidMatrixDim { states: chain.n } }
+    let l1 = 0.0
+    for j in 0u64..n {
+        let acc = 0.0
+        for i in 0u64..n {
+            acc += pi[i] * chain.probs[i * n + j]
+        }
+        l1 += (acc - pi[j]).abs()
+    }
+    l1
+}
+
+/// Solve for stationary distribution `pi` satisfying `||pi * P - pi||_1 <= tol` via damped power iteration.
+pub fn solve_stationary(
+    chain: MarkovChain,
+    max_iters: u32,
+    tol: f64,
+) -> Vec<f64> fails { StateError } {
+    if max_iters == 0u32 { fail .NotConverged { iters: 0u32 } }
+    let n = chain.n.to_u64()
+    let init = 1.0 / n.to_f64()
+    let pi: Vec<f64> = Vec.with_capacity<f64>(n)
+    let next: Vec<f64> = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        pi.push(init)
+        next.push(0.0)
+    }
+
+    // Damping factor 0.85 preserves exact fixed points (pi * P == pi) while breaking periodicity.
+    let alpha = 0.85
+    let one_minus_alpha = 1.0 - alpha
+
+    for _ in 0u32..max_iters {
+        let err = 0.0
+        let sum = 0.0
+        for j in 0u64..n {
+            let prod = 0.0
+            for i in 0u64..n {
+                prod += pi[i] * chain.probs[i * n + j]
+            }
+            err += (prod - pi[j]).abs()
+            let damped = one_minus_alpha * pi[j] + alpha * prod
+            next[j] = damped
+            sum += damped
+        }
+        if err <= tol {
+            return pi
+        }
+        let inv_sum = 1.0 / sum
+        for j in 0u64..n {
+            pi[j] = next[j] * inv_sum
+        }
+    }
+    fail .NotConverged { iters: max_iters }
+}
+
+/// Zero-allocation Monte Carlo path sampler counting state visits over `steps` transitions.
+///
+/// Clears `visit_counts[0..n]` in place and increments `visit_counts[state]` after each step.
+pub fn sample_steps_into(
+    chain: MarkovChain,
+    start_state: u32,
+    steps: u64,
+    seed: u64,
+    mut visit_counts: Vec<u64>,
+) fails { StateError } {
+    let n = chain.n
+    if start_state >= n { fail .InvalidState { id: start_state } }
+    let n64 = n.to_u64()
+    if visit_counts.len() < n64 {
+        fail .BufferTooSmall { need: n, got: visit_counts.len().to_u32() }
+    }
+    for i in 0u64..n64 {
+        visit_counts[i] = 0u64
+    }
+
+    // Mix seed with two XorShift64 steps from `vein_core` so adjacent seeds decorrelate.
+    let rng = xorshift64_step(xorshift64_step(seed ^ SEED_MIX))
+    let cur = start_state.to_u64()
+
+    for _ in 0u64..steps {
+        rng = xorshift64_step(rng)
+        let u = (rng >> 11).to_f64() * INV_2_POW_53
+        let base = cur * n64
+
+        // Binary search for first index `j` where `cdf[base + j] > u` (skips 0-prob entries).
+        let lo: u64 = 0u64
+        let hi: u64 = n64 - 1u64
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if chain.cdf[base + mid] <= u {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        cur = lo
+        visit_counts[cur] += 1u64
+    }
+}

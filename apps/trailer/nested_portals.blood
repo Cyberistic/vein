@@ -1,0 +1,141 @@
+/// Vein — 3-Level Nested Portal Subgraphs (Zoom Inside Any Node, Edit Live, Ripple Out).
+/// Native Anomaly Bloodshot 1080p30 showcase: Level 0 Pipeline -> van Wijk dive into Level 1 RAG Retrieval
+/// -> van Wijk dive into Level 2 HNSW Vector Engine inside Vector Search -> live top_k edit -> ripple out to Level 0.
+namespace bloodshot.nested_portals
+
+priv const DURATION_MS: u64 = 9200
+
+priv const INK_WHITE: ui.Color = ui.Color.srgb(245u8, 247u8, 252u8, 1.0)
+priv const INK_CYAN: ui.Color = ui.Color.srgb(103u8, 232u8, 249u8, 1.0)
+priv const INK_PURPLE: ui.Color = ui.Color.srgb(196u8, 181u8, 253u8, 1.0)
+priv const INK_GOLD: ui.Color = ui.Color.srgb(252u8, 211u8, 77u8, 1.0)
+priv const GLASS_TINT: ui.Color = ui.Color.srgb(10u8, 14u8, 24u8, 0.88)
+
+priv fn smooth01(x: f32) -> f32 {
+    let u = ui.clamp01(x)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn window_alpha(t: f32, start: f32, end: f32, fade: f32) -> f32 {
+    if t < start || t >= end { return 0.0 }
+    let a_in = smooth01((t - start) / fade)
+    let a_out = smooth01((end - t) / fade)
+    if a_in < a_out { a_in } else { a_out }
+}
+
+priv struct PortalRig {
+    pub plate: bloodshot.VideoPlate
+}
+
+priv fn draw_pill(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    title: str,
+    metric: str,
+    metric_col: ui.Color,
+    alpha: f32,
+) {
+    if alpha <= 0.01 { return }
+    let title_st = bloodshot.TypeStyle.new(17.5, ui.FACE_SEMIBOLD, INK_WHITE).tracking(-0.01)
+    let metric_st = bloodshot.TypeStyle.new(10.5, ui.FACE_MEDIUM, metric_col).tracking(0.06)
+    let tw = title_st.width(title)
+    let mw = metric_st.width(metric)
+    let pad_x = 18.0
+    let gap = 14.0
+    let pill_w = pad_x * 2.0 + tw + gap + mw
+    let pill_h = 38.0
+    let x = 28.0
+    let y = stage.canvas.h - 24.0 - pill_h
+    let rect = ui.Rect.new(x, y, pill_w, pill_h)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: alpha, ty: (1.0 - alpha) * 8.0 })
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", rect, bloodshot.PanelSpec {
+        radius: 19.0, fill: ui.Color.srgb(6u8, 9u8, 15u8, 0.82)
+    })
+    stage.surface(rect, bloodshot.gpu.Surface.glass(19.0).tinted(GLASS_TINT).rimmed(1.2), 0.94)
+    stage.type_line(mut v, "${key}_t", title, x + pad_x, y + 9.0, title_st)
+    stage.type_line(mut v, "${key}_m", metric, x + pad_x + tw + gap, y + 13.5, metric_st)
+    stage.layer_end(v)
+}
+
+impl bloodshot.Painter for PortalRig {
+    fn draw(r: PortalRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        let vid_s = if t < 9.10 { t } else { 9.10 }
+        let vid_ns = (vid_s * 1000.0).to_u64() * 1000000u64
+
+        v.stack("nested_portals", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.03, bloom_threshold: 1.24, bloom_intensity: 0.06
+                bloom_radius_px: 18.0, vignette: 0.14
+            })
+            let fi = smooth01(t / 0.25)
+            let fo = smooth01((9.2 - t) / 0.25)
+            let va = if fi < fo { fi } else { fo }
+            stage.video(r.plate, vid_ns, ui.Rect.new(0.0, 0.0, stage.canvas.w, stage.canvas.h), va)
+
+            draw_pill(mut v, mut stage, "p1",
+                "Zoom inside any node.",
+                "LEVEL 0 → LEVEL 1 · LIVE SUBGRAPHS IN BORDERS",
+                INK_PURPLE, window_alpha(t, 0.15, 3.40, 0.28))
+
+            draw_pill(mut v, mut stage, "p2",
+                "Subgraphs inside subgraphs.",
+                "LEVEL 2 · INT8 → HNSW → SIMD → HEAP · LIVE TOP_K",
+                INK_CYAN, window_alpha(t, 3.50, 6.00, 0.28))
+
+            draw_pill(mut v, mut stage, "p3",
+                "Edit inside. Cascade everywhere.",
+                "REACTIVE PROPAGATION · VEIN.WASM",
+                INK_GOLD, window_alpha(t, 6.10, 9.05, 0.28))
+        }
+    }
+}
+
+priv fn build_audio() -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let track = audio.sfx.Track.new(bloodshot.ms(DURATION_MS), 48000u32)
+    track.add_anticipation_riser(1.55, 0.40, -22.0)
+    track.add_harmonic_tick(1.55, 440.0, 0.0, -17.0)
+    track.add_anticipation_riser(3.45, 0.45, -21.0)
+    track.add_harmonic_tick(3.45, 587.0, 0.15, -15.0)
+    track.add_harmonic_tick(4.75, 659.0, 0.0, -16.0)
+    track.add_anticipation_riser(5.90, 0.40, -21.0)
+    track.add_harmonic_tick(7.55, 494.0, -0.15, -17.0)
+    let path = "target/nested_portals.wav"
+    bloodshot.write_wav_i16(path, track.master_clean(-23.0, -3.0))?
+    path
+}
+
+priv fn build_scene(plate: bloodshot.VideoPlate) -> bloodshot.Scene<PortalRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Level0To1")
+    seq.seek(bloodshot.ms(3450))
+    let _ = seq.beat("Level2HNSW")
+    seq.seek(bloodshot.ms(5900))
+    let _ = seq.beat("CascadeOut")
+    seq.seek(bloodshot.ms(DURATION_MS))
+    let wav_path = build_audio()?
+    bloodshot.Scene<PortalRig> {
+        title: "Vein — 3-Level Nested Portal Subgraphs"
+        duration_ns: bloodshot.ms(DURATION_MS)
+        rig: PortalRig { plate }
+        geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let s1 = bloodshot.VideoSource.open("/private/tmp/vein-bloodshot-plates/p03_portal.mp4")?
+            defer s1.close()
+            let scene = build_scene(s1.plate())?
+            bloodshot.run_cli(scene)
+        } catch {
+            e => { std.sys.Stdio.eprintln("Nested Portals: ${e.detail}"); 1u8 }
+        }
+    }
+}

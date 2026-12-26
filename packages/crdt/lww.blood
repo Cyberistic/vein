@@ -1,0 +1,115 @@
+// Property-level Last-Writer-Wins (LWW) Register with tombstone non-resurrection.
+
+/// A property-level LWW register forming a join-semilattice under HLC total order.
+/// Tombstones (`deleted == true`) suppress older and equal-timestamp writes.
+@derive(Copy, Eq, Show)
+pub struct LwwReg<T> {
+    pub ts: Hlc
+    pub deleted: bool
+    pub value: Option<T>
+}
+
+/// Create a live LWW register entry at timestamp `ts`.
+pub fn LwwReg.set<T>(ts: Hlc, move value: T) -> LwwReg<T> {
+    LwwReg { ts, deleted: false, value: .Some(move value) }
+}
+
+/// Create a tombstoned (deleted) LWW register entry at timestamp `ts`.
+pub fn LwwReg.tombstone<T>(ts: Hlc) -> LwwReg<T> {
+    LwwReg { ts, deleted: true, value: .None }
+}
+
+/// Whether this register is currently tombstoned.
+pub fn LwwReg.is_deleted<T>(r: LwwReg<T>) -> bool {
+    r.deleted
+}
+
+/// Borrow the live value, or `.None` if tombstoned.
+pub fn LwwReg.get_view<T>(r: LwwReg<T>) -> Option<view T> {
+    if r.deleted {
+        .None
+    } else {
+        match r.value {
+            .Some(v) => .Some(v)
+            .None => .None
+        }
+    }
+}
+
+/// Clone the live value, or `.None` if tombstoned.
+pub fn LwwReg.get_cloned<T: std.Clone>(r: LwwReg<T>) -> Option<T> {
+    if r.deleted {
+        .None
+    } else {
+        match r.value {
+            .Some(v) => .Some(v.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn compare_opt<T: std.Ord>(a: Option<T>, b: Option<T>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal
+            .Some(_) => .Less
+        }
+        .Some(va) => match b {
+            .None => .Greater
+            .Some(vb) => std.Ord.cmp(va, vb)
+        }
+    }
+}
+
+/// Total order on LWW states: HLC timestamp, then tombstone-wins-ties, then value.
+pub fn compare_lww<T: std.Ord>(a: LwwReg<T>, b: LwwReg<T>) -> Ordering {
+    let ts_ord = compare_hlc(a.ts, b.ts)
+    if ts_ord != .Equal {
+        return ts_ord
+    }
+    if a.deleted != b.deleted {
+        return if a.deleted { .Greater } else { .Less }
+    }
+    if a.deleted {
+        .Equal
+    } else {
+        compare_opt(a.value, b.value)
+    }
+}
+
+/// Pure join-semilattice merge: associative, commutative, and idempotent on all inputs.
+pub fn LwwReg.merge<T: std.Ord + std.Clone>(a: LwwReg<T>, b: LwwReg<T>) -> LwwReg<T> {
+    if compare_lww(a, b) == .Less {
+        if b.deleted {
+            LwwReg.tombstone<T>(b.ts)
+        } else {
+            b.clone()
+        }
+    } else if a.deleted {
+        LwwReg.tombstone<T>(a.ts)
+    } else {
+        a.clone()
+    }
+}
+
+/// Merge `other` into `r` in place; returns `true` iff `r` changed.
+pub fn LwwReg.merge_in<T: std.Ord + std.Clone>(mut r: LwwReg<T>, other: LwwReg<T>) -> bool {
+    if compare_lww(r, other) == .Less {
+        r.ts = other.ts
+        r.deleted = other.deleted
+        r.value = if other.deleted { .None } else { other.value.clone() }
+        true
+    } else {
+        false
+    }
+}
+
+/// Convenience: apply a live write at `ts`, returning `true` iff it won.
+pub fn LwwReg.write<T: std.Ord + std.Clone>(mut r: LwwReg<T>, ts: Hlc, move value: T) -> bool {
+    r.merge_in(LwwReg.set(ts, move value))
+}
+
+/// Convenience: apply a tombstone at `ts`, returning `true` iff it won.
+pub fn LwwReg.delete<T: std.Ord + std.Clone>(mut r: LwwReg<T>, ts: Hlc) -> bool {
+    r.merge_in(LwwReg.tombstone<T>(ts))
+}

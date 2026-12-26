@@ -1,0 +1,25 @@
+{
+  "name": "@vein/sync",
+  "version": "0.1.0",
+  "description": "White-labeled, zero-dependency viewport-scoped realtime multiplayer SDK for Vein (BroadcastChannel, WebSocket, 32B binary presence, VGP2 framing, 1000-replica chaos hub)",
+  "type": "module",
+  "sideEffects": false,
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

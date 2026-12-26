@@ -1,0 +1,7 @@
+Package {
+    name: "vein_cnn"
+    caps: []
+    deps: [
+        Dep { name: "vein_core" }
+    ]
+}

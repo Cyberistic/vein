@@ -1,0 +1,245 @@
+// Globally unique stable EntityIds, causal Dots, and bounded VersionVector deduplication.
+
+/// Unique causal event identifier `(replica, seq)` used by OR-Set tags and VersionVector dedupe.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Dot {
+    pub replica: u32
+    pub seq: u64
+}
+
+/// Construct a causal `Dot`.
+pub fn Dot.new(replica: u32, seq: u64) -> Dot {
+    Dot { replica, seq }
+}
+
+/// Globally unique, collision-free entity identifier `(replica, seq)` packable into `u64`.
+/// Allows 1,000+ concurrent editors to mint node/edge IDs without server round-trips.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityId {
+    pub replica: u32
+    pub seq: u32
+}
+
+/// Construct an `EntityId` from `(replica, seq)`.
+pub fn EntityId.new(replica: u32, seq: u32) -> EntityId {
+    EntityId { replica, seq }
+}
+
+/// Pack an `EntityId` losslessly into a `u64` (`(replica << 32) | seq`).
+pub fn EntityId.pack_u64(id: EntityId) -> u64 {
+    (id.replica.to_u64() << 32u64) | id.seq.to_u64()
+}
+
+/// Unpack a `u64` back into an `EntityId`.
+pub fn EntityId.unpack_u64(packed: u64) -> EntityId {
+    EntityId {
+        replica: (packed >> 32u64).to_u32()
+        seq: (packed & 0xFFFF_FFFFu64).to_u32()
+    }
+}
+
+/// Lift a legacy single-namespace `u32` ID into `EntityId { replica: 0, seq: id }`.
+pub fn EntityId.from_legacy_u32(id: u32) -> EntityId {
+    EntityId { replica: 0u32, seq: id }
+}
+
+/// Per-replica monotonic allocator producing collision-free `EntityId`s locally.
+@derive(Copy, Eq, Show)
+pub struct EntityAllocator {
+    priv replica: u32
+    priv next_seq: u32
+}
+
+/// Create an allocator for `replica` starting at sequence `1`.
+pub fn EntityAllocator.new(replica: u32) -> EntityAllocator {
+    EntityAllocator { replica, next_seq: 1u32 }
+}
+
+/// Allocate the next globally unique `EntityId` for this replica.
+pub fn EntityAllocator.next_id(mut alloc: EntityAllocator) -> EntityId {
+    let seq = alloc.next_seq
+    if alloc.next_seq < std.u32.MAX {
+        alloc.next_seq += 1u32
+    }
+    EntityId { replica: alloc.replica, seq }
+}
+
+/// Current replica ID owning this allocator.
+pub fn EntityAllocator.replica(alloc: EntityAllocator) -> u32 {
+    alloc.replica
+}
+
+/// Maximum number of out-of-order sequence gaps retained per replica before oldest eviction.
+pub const MAX_OOO_PER_REPLICA: u64 = 256
+
+/// Entry pair `(replica, contiguous_seq)` exported in sorted replica order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VvEntry {
+    pub replica: u32
+    pub seq: u64
+}
+
+/// Causal version vector with bounded out-of-order coalescing.
+/// Contiguous prefixes collapse into one `u64` per replica, eliminating unbounded `seen_ops` growth.
+@derive(Eq, Show)
+pub struct VersionVector {
+    priv contiguous: Map<u32, u64>
+    priv ooo: Map<u32, Vec<u64>>
+}
+
+/// Create an empty `VersionVector`.
+pub fn VersionVector.new() -> VersionVector {
+    VersionVector {
+        contiguous: Map.new<u32, u64>()
+        ooo: Map.new<u32, Vec<u64>>()
+    }
+}
+
+/// Highest contiguous sequence number observed for `replica` (`0` if unseen).
+pub fn VersionVector.get(vv: VersionVector, replica: u32) -> u64 {
+    vv.contiguous.lookup(replica) ?? 0u64
+}
+
+/// Number of distinct replicas tracked in the contiguous frontier.
+pub fn VersionVector.replica_count(vv: VersionVector) -> u64 {
+    vv.contiguous.len()
+}
+
+/// Total number of pending out-of-order sequence entries awaiting gap fill.
+pub fn VersionVector.pending_ooo_count(vv: VersionVector) -> u64 {
+    let total: u64 = 0
+    let keys = vv.ooo.keys_view()
+    for i in 0..keys.len() {
+        if vv.ooo.get_view(keys[i]) is .Some(v) {
+            total += v.len()
+        }
+    }
+    total
+}
+
+/// Whether `dot` has already been observed (either in the contiguous prefix or pending OOO set).
+pub fn VersionVector.contains(vv: VersionVector, dot: Dot) -> bool {
+    if dot.seq == 0u64 {
+        return false
+    }
+    let cur = vv.get(dot.replica)
+    if dot.seq <= cur {
+        return true
+    }
+    if vv.ooo.get_view(dot.replica) is .Some(list) {
+        list.contains(dot.seq)
+    } else {
+        false
+    }
+}
+
+priv fn drain_contiguous(mut vv: VersionVector, replica: u32) {
+    let cur = vv.get(replica)
+    let .Some(list) = vv.ooo.remove(replica) else { return }
+    list.sort()
+    let keep: Vec<u64> = []
+    for i in 0..list.len() {
+        let s = list[i]
+        if s <= cur {
+            // Already subsumed by contiguous frontier.
+        } else if s == cur + 1u64 {
+            cur = s
+        } else if keep.is_empty() || keep[keep.len() - 1] != s {
+            keep.push(s)
+        }
+    }
+    vv.contiguous.insert(replica, cur)
+    if !keep.is_empty() {
+        // Bound per-replica OOO buffer to prevent unbounded memory on malicious gaps.
+        if keep.len() > MAX_OOO_PER_REPLICA {
+            let trimmed = keep.slice(keep.len() - MAX_OOO_PER_REPLICA, keep.len())
+            vv.ooo.insert(replica, move trimmed)
+        } else {
+            vv.ooo.insert(replica, move keep)
+        }
+    }
+}
+
+/// Observe `dot` idempotently. Returns `true` if newly seen, `false` if duplicate.
+/// Automatically coalesces contiguous prefixes into a single `u64` per replica.
+pub fn VersionVector.observe(mut vv: VersionVector, dot: Dot) -> bool {
+    if dot.seq == 0u64 {
+        return false
+    }
+    let cur = vv.get(dot.replica)
+    if dot.seq <= cur {
+        return false
+    }
+    if dot.seq == cur + 1u64 {
+        vv.contiguous.insert(dot.replica, dot.seq)
+        drain_contiguous(mut vv, dot.replica)
+        return true
+    }
+    let list = vv.ooo.remove(dot.replica) ?? []
+    if list.contains(dot.seq) {
+        vv.ooo.insert(dot.replica, move list)
+        return false
+    }
+    list.push(dot.seq)
+    vv.ooo.insert(dot.replica, move list)
+    drain_contiguous(mut vv, dot.replica)
+    true
+}
+
+/// Advance the contiguous frontier for `replica` directly to `max(cur, seq)` (e.g. snapshot restore).
+pub fn VersionVector.advance_to(mut vv: VersionVector, replica: u32, seq: u64) {
+    let cur = vv.get(replica)
+    if seq > cur {
+        vv.contiguous.insert(replica, seq)
+        drain_contiguous(mut vv, replica)
+    }
+}
+
+/// Join-semilattice merge of `other` into `vv` (associative, commutative, idempotent).
+pub fn VersionVector.merge_in(mut vv: VersionVector, other: VersionVector) {
+    let c_keys = other.contiguous.keys_view()
+    for i in 0..c_keys.len() {
+        let r = c_keys[i]
+        vv.advance_to(r, other.get(r))
+    }
+    let o_keys = other.ooo.keys_view()
+    for i in 0..o_keys.len() {
+        let r = o_keys[i]
+        if other.ooo.get_view(r) is .Some(list) {
+            for j in 0..list.len() {
+                let _ = vv.observe(Dot.new(r, list[j]))
+            }
+        }
+    }
+}
+
+/// True iff `vv` causally dominates `other` on every replica's contiguous frontier.
+pub fn VersionVector.dominates(vv: VersionVector, other: VersionVector) -> bool {
+    let keys = other.contiguous.keys_view()
+    for i in 0..keys.len() {
+        let r = keys[i]
+        if vv.get(r) < other.get(r) {
+            return false
+        }
+    }
+    true
+}
+
+/// Export sorted `(replica, contiguous_seq)` entries for deterministic hashing and serialization.
+pub fn VersionVector.sorted_entries(vv: VersionVector) -> Vec<VvEntry> {
+    let keys: Vec<u32> = []
+    let kv = vv.contiguous.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i])
+    }
+    keys.sort()
+    let out: Vec<VvEntry> = Vec.with_capacity<VvEntry>(keys.len())
+    for i in 0..keys.len() {
+        let r = keys[i]
+        let s = vv.get(r)
+        if s > 0u64 {
+            out.push(VvEntry { replica: r, seq: s })
+        }
+    }
+    out
+}

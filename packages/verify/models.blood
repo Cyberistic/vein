@@ -1,0 +1,521 @@
+namespace vein.verify
+
+// Bounded exhaustive finite-state model checks for Vein's core invariants:
+// 1. Generational HandleTable algebra (stale rejection, wrap retirement, no duplicate slots).
+// 2. GraphStore CSR epoch linearizability & atomic error handling.
+// 3. Kleppmann MoveTree exhaustive permutation convergence & acyclicity (24 & 120 orders).
+// 4. CircuitSim 4-state information-order monotonicity & ReactiveGraph diamond glitch-freedom.
+// 5. SpatialPageForest QBox16 conservative recall & routing endpoint invariants.
+
+/// Verdict produced by an exhaustive bounded finite-state model checker.
+@derive(Eq, Show)
+pub enum VerifyResult {
+    Proved { states_explored: u64, transitions: u64 }
+    Violated { step: u64, reason: str }
+}
+
+/// True iff the model check exhaustively verified all states with zero violations.
+pub fn VerifyResult.is_proved(r: VerifyResult) -> bool {
+    r is .Proved { .. }
+}
+
+// ============================================================================
+// Model 1: Exhaustive Generational HandleTable Algebra
+// ============================================================================
+
+priv fn replay_handle_trace(
+    ops: [u8],
+    max_slots: u32,
+    max_gen: u32,
+    inject_bug: bool,
+) -> Option<str> {
+    let t = HandleTable.with_gen_bounds(max_slots.to_u64(), 1u32, max_gen)
+    let live: Vec<Handle> = []
+    let stale: Vec<Handle> = []
+
+    for step in 0u64..ops.len() {
+        let act = ops[step]
+        if act == 0u8 {
+            // Allocate if below slot cap.
+            if live.len() < max_slots.to_u64() {
+                let .Ok(raw_h) = try t.allocate() else { return .Some("unexpected alloc failure") }
+                let h = if inject_bug && !stale.is_empty() { stale[0] } else { raw_h }
+                for e in live {
+                    if e.index == h.index { return .Some("duplicate live slot index") }
+                }
+                for old in stale {
+                    if old == h { return .Some("stale handle aliased") }
+                }
+                live.push(h)
+            }
+        } else if act == 1u8 || act == 2u8 {
+            // Free live slot 0 or 1.
+            let target_pos = (act - 1u8).to_u64()
+            if target_pos < live.len() {
+                let h = live[target_pos]
+                if !t.free(h) { return .Some("live free returned false") }
+                if t.free(h) { return .Some("double free returned true") }
+                stale.push(h)
+                let last = try { live.pop()? } catch { NotFound => h }
+                if target_pos < live.len() { live[target_pos] = last }
+            }
+        } else {
+            // Adversarial free on most recent stale handle & forged handles.
+            if !stale.is_empty() {
+                let old = stale[stale.len() - 1u64]
+                if t.free(old) { return .Some("stale free succeeded") }
+                if t.is_live(old) { return .Some("stale handle reported live") }
+            }
+            let forged_zero = Handle.new(0u32, 0u32)
+            let forged_ret = Handle.new(0u32, RETIRED_GEN)
+            if t.is_live(forged_zero) || t.is_live(forged_ret) {
+                return .Some("forged handle reported live")
+            }
+        }
+
+        // Check full shadow invariants after every transition.
+        if t.live_count() != live.len() { return .Some("live_count mismatch") }
+        for h in live {
+            if !t.is_live(h) { return .Some("live handle missing") }
+            if t.resolve(h) != .Some(h.index) { return .Some("resolve mismatch") }
+        }
+        for old in stale {
+            if t.is_live(old) || t.resolve(old) != .None {
+                return .Some("stale handle remained resolvable")
+            }
+        }
+    }
+    .None
+}
+
+/// Exhaustively explore all `4^depth` action traces on a bounded `HandleTable` (with wrap-retirement).
+pub fn verify_handle_table_exhaustive(max_slots: u32, max_gen: u32, max_depth: u32) -> VerifyResult {
+    let states: u64 = 0u64
+    let transitions: u64 = 0u64
+    let trace: Vec<u8> = []
+    let stack_depth: Vec<u32> = [0u32]
+    let stack_next: Vec<u8> = [0u8]
+
+    while !stack_depth.is_empty() {
+        let top = stack_depth.len() - 1u64
+        let d = stack_depth[top]
+        let act = stack_next[top]
+        if act >= 4u8 {
+            let .Ok(_) = try stack_depth.pop() else { return .Violated { step: transitions, reason: "stack underflow" } }
+            let .Ok(_) = try stack_next.pop() else { return .Violated { step: transitions, reason: "stack underflow" } }
+            if !trace.is_empty() {
+                let .Ok(_) = try trace.pop() else { return .Violated { step: transitions, reason: "trace underflow" } }
+            }
+            continue
+        }
+        stack_next[top] = act + 1u8
+        trace.push(act)
+        transitions += 1u64
+        states += 1u64
+
+        if replay_handle_trace(trace.view_of(), max_slots, max_gen, false) is .Some(msg) {
+            return .Violated { step: transitions, reason: msg }
+        }
+
+        if d + 1u32 < max_depth {
+            stack_depth.push(d + 1u32)
+            stack_next.push(0u8)
+        } else {
+            let .Ok(_) = try trace.pop() else { return .Violated { step: transitions, reason: "trace underflow" } }
+        }
+    }
+    .Proved { states_explored: states, transitions }
+}
+
+/// Anti-vacuous mutation gate: confirms our handle-table checker catches a planted alias bug.
+pub fn verify_handle_table_mutant_caught() -> bool {
+    replay_handle_trace([0u8, 1u8, 0u8], 2u32, 3u32, true) is .Some(_)
+}
+
+// ============================================================================
+// Model 2: Exhaustive GraphStore CSR Epoch Linearizability & Atomicity
+// ============================================================================
+
+priv fn snapshot_matches(csr: vein.graph.CsrSnapshot, expected_epoch: u64, expected_edges: u64) -> bool {
+    csr.epoch() == expected_epoch && csr.edge_count() == expected_edges
+}
+
+priv fn replay_graph_trace(ops: [u8]) -> Option<str> {
+    let store = vein.graph.GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let s0 = vein.schema.PortSpecId.new(0u32)
+
+    let .Ok(n0) = try store.add_node(Aabb64.new(0.0, 0.0, 10.0, 10.0), .None, k0, 0u32) else { return .Some("n0") }
+    let .Ok(n1) = try store.add_node(Aabb64.new(20.0, 0.0, 30.0, 10.0), .None, k0, 0u32) else { return .Some("n1") }
+    let .Ok(n2) = try store.add_node(Aabb64.new(40.0, 0.0, 50.0, 10.0), .None, k0, 0u32) else { return .Some("n2") }
+    let .Ok(p0) = try store.add_port(n0, s0, .Out) else { return .Some("p0") }
+    let .Ok(p1) = try store.add_port(n1, s0, .InOut) else { return .Some("p1") }
+    let .Ok(p2) = try store.add_port(n2, s0, .In) else { return .Some("p2") }
+
+    let pinned_csr = vein.graph.bake_csr(store)
+    let pinned_epoch = pinned_csr.epoch()
+    let pinned_edges = pinned_csr.edge_count()
+
+    let nets: Vec<NetId> = []
+    for step in 0u64..ops.len() {
+        let op = ops[step]
+        if op == 0u8 {
+            if (try store.connect_ports(p0, p1)) is .Ok(net) { nets.push(net) }
+        } else if op == 1u8 {
+            if (try store.connect_ports(p1, p2)) is .Ok(net) { nets.push(net) }
+        } else if op == 2u8 {
+            // Self-port connect MUST fail atomically without bumping epoch or leaking nets/pins!
+            let e_pre = store.epoch()
+            let nc_pre = store.net_count()
+            let pc_pre = store.pin_count()
+            if (try store.connect_ports(p1, p1)) is .Ok(_) {
+                return .Some("self-port connect succeeded")
+            }
+            if store.epoch() != e_pre || store.net_count() != nc_pre || store.pin_count() != pc_pre {
+                return .Some("self-port connect violated atomicity")
+            }
+        } else if op == 3u8 {
+            if !nets.is_empty() {
+                let net = try { nets.pop()? } catch { NotFound => net_id(0u32, 0u32) }
+                let _r = try store.remove_net(net)
+            }
+        } else {
+            // Bake new CSR and pin it as the latest snapshot.
+            let fresh = vein.graph.bake_csr(store)
+            if fresh.epoch() != store.epoch() { return .Some("fresh csr epoch mismatch") }
+            if fresh.live_node_count() != store.node_count() { return .Some("fresh csr node count mismatch") }
+            pinned_csr = move fresh
+            pinned_epoch = pinned_csr.epoch()
+            pinned_edges = pinned_csr.edge_count()
+        }
+
+        // Old pinned CSR snapshot MUST remain immutable across all subsequent mutations!
+        if !snapshot_matches(pinned_csr, pinned_epoch, pinned_edges) {
+            return .Some("pinned CSR mutated after subsequent ops")
+        }
+    }
+    .None
+}
+
+/// Exhaustively verify all `5^depth` op interleavings on `GraphStore` CSR epoch linearizability & atomicity.
+pub fn verify_graph_csr_linearizability(max_depth: u32) -> VerifyResult {
+    let states: u64 = 0u64
+    let transitions: u64 = 0u64
+    let trace: Vec<u8> = []
+    let stack_depth: Vec<u32> = [0u32]
+    let stack_next: Vec<u8> = [0u8]
+
+    while !stack_depth.is_empty() {
+        let top = stack_depth.len() - 1u64
+        let d = stack_depth[top]
+        let act = stack_next[top]
+        if act >= 5u8 {
+            let .Ok(_) = try stack_depth.pop() else { return .Violated { step: transitions, reason: "stack underflow" } }
+            let .Ok(_) = try stack_next.pop() else { return .Violated { step: transitions, reason: "stack underflow" } }
+            if !trace.is_empty() {
+                let .Ok(_) = try trace.pop() else { return .Violated { step: transitions, reason: "trace underflow" } }
+            }
+            continue
+        }
+        stack_next[top] = act + 1u8
+        trace.push(act)
+        transitions += 1u64
+        states += 1u64
+
+        if replay_graph_trace(trace.view_of()) is .Some(msg) {
+            return .Violated { step: transitions, reason: msg }
+        }
+
+        if d + 1u32 < max_depth {
+            stack_depth.push(d + 1u32)
+            stack_next.push(0u8)
+        } else {
+            let .Ok(_) = try trace.pop() else { return .Violated { step: transitions, reason: "trace underflow" } }
+        }
+    }
+    .Proved { states_explored: states, transitions }
+}
+
+// ============================================================================
+// Model 3: Exhaustive Kleppmann MoveTree Permutation Convergence (24 & 120)
+// ============================================================================
+
+priv fn check_move_perm(ops: [MoveOp], perm: [u64], canonical: MoveTree) -> Option<str> {
+    let tree = MoveTree.new()
+    for i in 0u64..perm.len() {
+        let _ok = tree.apply_op(ops[perm[i]])
+        if tree.has_cycle() { return .Some("intermediate cycle detected") }
+    }
+    if !MoveTree.eq_structure(tree, canonical) {
+        return .Some("permutation diverged from canonical sorted replay")
+    }
+    // Idempotence: replaying every op a second time must return false and preserve structure.
+    for i in 0u64..perm.len() {
+        if tree.apply_op(ops[perm[i]]) { return .Some("duplicate op was not idempotent") }
+    }
+    if !MoveTree.eq_structure(tree, canonical) {
+        return .Some("duplicate replay altered structure")
+    }
+    .None
+}
+
+/// Exhaustively verify ALL `n!` delivery permutations (`n = 4 -> 24`, `n = 5 -> 120`) of
+/// competing cyclic Kleppmann MoveTree reparenting operations converge to one cycle-free tree.
+pub fn verify_move_tree_all_permutations(op_count: u32) -> VerifyResult {
+    let n: u64 = if op_count <= 4u32 { 4u64 } else { 5u64 }
+    let ops: Vec<MoveOp> = [
+        MoveOp.new(Hlc.new(10u64, 0u32, 1u32), 1u32, 2u32, 101u64), // 1 under 2
+        MoveOp.new(Hlc.new(10u64, 0u32, 2u32), 2u32, 1u32, 102u64), // 2 under 1 (2-cycle race!)
+        MoveOp.new(Hlc.new(11u64, 0u32, 3u32), 3u32, 1u32, 103u64), // 3 under 1
+        MoveOp.new(Hlc.new(12u64, 0u32, 1u32), 1u32, 3u32, 104u64), // 1 under 3 (3-cycle race!)
+    ]
+    if n == 5u64 {
+        ops.push(MoveOp.new(Hlc.new(13u64, 0u32, 2u32), 2u32, 3u32, 105u64)) // 2 under 3
+    }
+
+    // Canonical ascending timestamp order.
+    let canonical = MoveTree.new()
+    for i in 0u64..n {
+        let _ok = canonical.apply_op(ops[i])
+    }
+    if canonical.has_cycle() {
+        return .Violated { step: 0u64, reason: "canonical move tree has cycle" }
+    }
+
+    // Iterative Heap's algorithm visiting EVERY single permutation (`n!` exact).
+    let perm: Vec<u64> = []
+    let c: Vec<u64> = []
+    for i in 0u64..n {
+        perm.push(i)
+        c.push(0u64)
+    }
+
+    let count: u64 = 1u64
+    if check_move_perm(ops.view_of(), perm.view_of(), canonical) is .Some(msg) {
+        return .Violated { step: count, reason: msg }
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        if c[i] < i {
+            let swap_a = if (i & 1u64) == 0u64 { 0u64 } else { c[i] }
+            let tmp = perm[swap_a]
+            perm[swap_a] = perm[i]
+            perm[i] = tmp
+            count += 1u64
+            if check_move_perm(ops.view_of(), perm.view_of(), canonical) is .Some(msg) {
+                return .Violated { step: count, reason: msg }
+            }
+            c[i] += 1u64
+            i = 0u64
+        } else {
+            c[i] = 0u64
+            i += 1u64
+        }
+    }
+    .Proved { states_explored: count, transitions: count * n }
+}
+
+// ============================================================================
+// Model 4: Exhaustive 4-State Circuit Monotonicity & Reactive Glitch-Freedom
+// ============================================================================
+
+priv fn bit_of(idx: u64) -> vein.exec.LogicBit {
+    match idx {
+        0u64 => .Zero
+        1u64 => .One
+        2u64 => .Z
+        _ => .X
+    }
+}
+
+/// Scott/Kleene information order: `X` is bottom (least known) below `Zero` and `One`.
+priv fn info_leq(a: vein.exec.LogicBit, b: vein.exec.LogicBit) -> bool {
+    if a == b { return true }
+    a == .X && (b == .Zero || b == .One || b == .Z)
+}
+
+/// Exhaustively verify 4-state information-order monotonicity across logic gates + compiled
+/// Full Adder in `CircuitSim`, and zero-glitch evaluation across a `ReactiveGraph` diamond DAG.
+pub fn verify_exec_monotonicity_and_glitch_freedom() -> VerifyResult {
+    let states: u64 = 0u64
+    let transitions: u64 = 0u64
+
+    // 1. Exhaustive monotonicity over all 4-state binary gate combinations (4^4 = 256 pairs).
+    for a in 0u64..4u64 {
+        let ba = bit_of(a)
+        let va = vein.exec.Val64.splat(ba)
+        for a2 in 0u64..4u64 {
+            let ba2 = bit_of(a2)
+            if !info_leq(ba, ba2) { continue }
+            let va2 = vein.exec.Val64.splat(ba2)
+            transitions += 1u64
+            if !info_leq(vein.exec.Val64.not(va).lane(0u64), vein.exec.Val64.not(va2).lane(0u64)) {
+                return .Violated { step: transitions, reason: "NOT violated 4-state monotonicity" }
+            }
+            for b in 0u64..4u64 {
+                let bb = bit_of(b)
+                let vb = vein.exec.Val64.splat(bb)
+                for b2 in 0u64..4u64 {
+                    let bb2 = bit_of(b2)
+                    if !info_leq(bb, bb2) { continue }
+                    let vb2 = vein.exec.Val64.splat(bb2)
+                    states += 1u64
+                    transitions += 5u64
+                    if !info_leq(vein.exec.Val64.and(va, vb).lane(0u64), vein.exec.Val64.and(va2, vb2).lane(0u64)) {
+                        return .Violated { step: transitions, reason: "AND violated monotonicity" }
+                    }
+                    if !info_leq(vein.exec.Val64.or(va, vb).lane(0u64), vein.exec.Val64.or(va2, vb2).lane(0u64)) {
+                        return .Violated { step: transitions, reason: "OR violated monotonicity" }
+                    }
+                    if !info_leq(vein.exec.Val64.xor(va, vb).lane(0u64), vein.exec.Val64.xor(va2, vb2).lane(0u64)) {
+                        return .Violated { step: transitions, reason: "XOR violated monotonicity" }
+                    }
+                    if !info_leq(vein.exec.Val64.nand(va, vb).lane(0u64), vein.exec.Val64.nand(va2, vb2).lane(0u64)) {
+                        return .Violated { step: transitions, reason: "NAND violated monotonicity" }
+                    }
+                    if !info_leq(vein.exec.Val64.nor(va, vb).lane(0u64), vein.exec.Val64.nor(va2, vb2).lane(0u64)) {
+                        return .Violated { step: transitions, reason: "NOR violated monotonicity" }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Exhaustive 64-input Full Adder monotonicity inside compiled CircuitSim.
+    let sim = vein.exec.CircuitSim.new()
+    let .Ok(in_a) = try sim.add_input(vein.exec.Val64.zero()) else { return .Violated { step: 0u64, reason: "sim a" } }
+    let .Ok(in_b) = try sim.add_input(vein.exec.Val64.zero()) else { return .Violated { step: 0u64, reason: "sim b" } }
+    let .Ok(in_c) = try sim.add_input(vein.exec.Val64.zero()) else { return .Violated { step: 0u64, reason: "sim c" } }
+    let .Ok(fa) = try vein.exec.build_full_adder(mut sim, in_a, in_b, in_c) else { return .Violated { step: 0u64, reason: "fa" } }
+    let .Ok(_) = try sim.compile() else { return .Violated { step: 0u64, reason: "compile" } }
+
+    let sums: Vec<vein.exec.LogicBit> = []
+    let couts: Vec<vein.exec.LogicBit> = []
+    for a in 0u64..4u64 {
+        for b in 0u64..4u64 {
+            for c in 0u64..4u64 {
+                let .Ok(_) = try sim.set_input(in_a, vein.exec.Val64.splat(bit_of(a))) else { return .Violated { step: transitions, reason: "set a" } }
+                let .Ok(_) = try sim.set_input(in_b, vein.exec.Val64.splat(bit_of(b))) else { return .Violated { step: transitions, reason: "set b" } }
+                let .Ok(_) = try sim.set_input(in_c, vein.exec.Val64.splat(bit_of(c))) else { return .Violated { step: transitions, reason: "set c" } }
+                let .Ok(_) = try sim.eval_comb() else { return .Violated { step: transitions, reason: "eval" } }
+                let .Ok(sv) = try sim.value(fa.sum) else { return .Violated { step: transitions, reason: "sum" } }
+                let .Ok(cv) = try sim.value(fa.cout) else { return .Violated { step: transitions, reason: "cout" } }
+                sums.push(sv.lane(0u64))
+                couts.push(cv.lane(0u64))
+                states += 1u64
+            }
+        }
+    }
+    for i in 0u64..64u64 {
+        let a1 = bit_of(i / 16u64)
+        let b1 = bit_of((i / 4u64) % 4u64)
+        let c1 = bit_of(i % 4u64)
+        for j in 0u64..64u64 {
+            let a2 = bit_of(j / 16u64)
+            let b2 = bit_of((j / 4u64) % 4u64)
+            let c2 = bit_of(j % 4u64)
+            if info_leq(a1, a2) && info_leq(b1, b2) && info_leq(c1, c2) {
+                transitions += 1u64
+                if !info_leq(sums[i], sums[j]) || !info_leq(couts[i], couts[j]) {
+                    return .Violated { step: transitions, reason: "FullAdder violated 4-state monotonicity" }
+                }
+            }
+        }
+    }
+
+    // 3. Exhaustive ReactiveGraph diamond DAG glitch-freedom & value-equality cutoff.
+    let rg = vein.exec.ReactiveGraph.new()
+    let .Ok(k2) = try rg.add_const(2.0) else { return .Violated { step: 0u64, reason: "k2" } }
+    let .Ok(k3) = try rg.add_const(3.0) else { return .Violated { step: 0u64, reason: "k3" } }
+    let .Ok(rx) = try rg.add_input(0.0) else { return .Violated { step: 0u64, reason: "rx" } }
+    let .Ok(left) = try rg.add_binary(.Add, rx, k2) else { return .Violated { step: 0u64, reason: "left" } }
+    let .Ok(right) = try rg.add_binary(.Mul, rx, k3) else { return .Violated { step: 0u64, reason: "right" } }
+    let .Ok(join) = try rg.add_binary(.Add, left, right) else { return .Violated { step: 0u64, reason: "join" } }
+    let .Ok(_) = try rg.compile() else { return .Violated { step: 0u64, reason: "rg compile" } }
+
+    for v1 in 0u64..4u64 {
+        for v2 in 0u64..4u64 {
+            let .Ok(_) = try rg.set_input(rx, v1.to_f64()) else { return .Violated { step: transitions, reason: "set v1" } }
+            let .Ok(_) = try rg.propagate() else { return .Violated { step: transitions, reason: "prop1" } }
+            let .Ok(_) = try rg.set_input(rx, v2.to_f64()) else { return .Violated { step: transitions, reason: "set v2" } }
+            let .Ok(evals) = try rg.propagate() else { return .Violated { step: transitions, reason: "prop" } }
+            let .Ok(j_evals) = try rg.last_eval_count(join) else { return .Violated { step: transitions, reason: "je" } }
+            let .Ok(j_val) = try rg.value(join) else { return .Violated { step: transitions, reason: "jv" } }
+            let want = (v2.to_f64() + 2.0) + (v2.to_f64() * 3.0)
+            states += 1u64
+            transitions += 1u64
+            if j_evals > 1u32 {
+                return .Violated { step: transitions, reason: "diamond glitch: join evaluated >1 times" }
+            }
+            if v1 == v2 && evals != 1u32 {
+                return .Violated { step: transitions, reason: "value-equality cutoff failed to prune unchanged diamond" }
+            }
+            if (j_val - want).abs() > 1e-9 {
+                return .Violated { step: transitions, reason: "diamond output mismatch" }
+            }
+        }
+    }
+
+    .Proved { states_explored: states, transitions }
+}
+
+// ============================================================================
+// Model 5: Exhaustive Spatial QBox16 Recall & Orthogonal Routing Endpoints
+// ============================================================================
+
+/// Exhaustively verify `SpatialPageForest` zero-false-negative recall & `route_manhattan_into`
+/// exact endpoint / orthogonality invariants over all 16 port-side combinations.
+pub fn verify_spatial_and_routing_exhaustive() -> VerifyResult {
+    let states: u64 = 0u64
+    let transitions: u64 = 0u64
+
+    let boxes: Vec<Box64> = [
+        Box64.new(0.0, 0.0, 10.0, 10.0),
+        Box64.new(10.0, 10.0, 20.0, 20.0),
+        Box64.new(-50.0, 30.0, -40.0, 40.0),
+        Box64.new(1_000_000.0, -1_000_000.0, 1_000_005.0, -999_995.0),
+    ]
+    let forest = SpatialPageForest.build(boxes.view_of(), 2u32)
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+
+    for i in 0u64..boxes.len() {
+        let q = boxes[i]
+        forest.query_rect_f64(q.min_x, q.min_y, q.max_x, q.max_y, mut out)
+        states += 1u64
+        for j in 0u64..boxes.len() {
+            transitions += 1u64
+            if Box64.overlaps(boxes[j], q) && !out.contains(j.to_u32()) {
+                return .Violated { step: transitions, reason: "QBox16 false negative" }
+            }
+        }
+    }
+
+    // All 4 x 4 = 16 PortSide pairs for pattern Manhattan routing.
+    let sides = [PortSide.East, PortSide.West, PortSide.North, PortSide.South]
+    let buf = PolylineBuffer.with_capacity(64u64)
+    let cfg = RouteConfig.default()
+    for si in 0u64..4u64 {
+        for di in 0u64..4u64 {
+            buf.clear()
+            let src = RouteAnchor.new(10.0f32, 20.0f32, sides[si])
+            let dst = RouteAnchor.new(120.0f32, 95.0f32, sides[di])
+            let route = route_manhattan_into(src, dst, cfg.stub_len, mut buf)
+            let xs = buf.route_xs(route)
+            let ys = buf.route_ys(route)
+            states += 1u64
+            transitions += 1u64
+            if xs.len() < 2u64 || xs[0] != src.x || ys[0] != src.y || xs[xs.len() - 1u64] != dst.x || ys[ys.len() - 1u64] != dst.y {
+                return .Violated { step: transitions, reason: "routing endpoints mismatch" }
+            }
+            for k in 0u64..(xs.len() - 1u64) {
+                let same_x = (xs[k + 1u64] - xs[k]).abs() <= 1e-4f32
+                let same_y = (ys[k + 1u64] - ys[k]).abs() <= 1e-4f32
+                if !same_x && !same_y {
+                    return .Violated { step: transitions, reason: "non-orthogonal segment" }
+                }
+            }
+        }
+    }
+    .Proved { states_explored: states, transitions }
+}

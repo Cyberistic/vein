@@ -1,0 +1,463 @@
+namespace vein.cnn
+
+// Live 8x8 digit-classifier Convolutional Neural Network:
+//   Input (8x8 = 64)
+//   -> Conv2d(1 -> 6, 3x3, ReLU)  [6 x 6 x 6 = 216]
+//   -> MaxPool2d(2x2)             [6 x 3 x 3 = 54]
+//   -> Dense(54 -> 16, ReLU)      [16]
+//   -> Dense(16 -> 10)            [10]
+//   -> Softmax(10)                [10]
+
+/// Number of inspectable layers in DigitCnn.
+pub const CNN_LAYER_COUNT: u8 = 5
+/// Expected flat pixel count of an 8x8 grayscale digit input.
+pub const CNN_INPUT_LEN: u64 = 64
+/// Conv2d output activation count (6 channels x 6 x 6).
+pub const CNN_CONV_LEN: u64 = 216
+/// MaxPool2d output activation count (6 channels x 3 x 3).
+pub const CNN_POOL_LEN: u64 = 54
+/// Hidden dense layer neuron count.
+pub const CNN_HIDDEN_LEN: u64 = 16
+/// Output digit class count (0..9).
+pub const CNN_OUTPUT_LEN: u64 = 10
+
+/// Structural metadata for one CNN layer (for 3D graph visualization).
+@derive(Eq, Show)
+pub struct LayerInfo {
+    pub index: u8
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub channels: u32
+    pub size: u32
+}
+
+/// Active weighted connection between two neurons across adjacent layers.
+@derive(Copy, Eq, Show)
+pub struct Synapse {
+    pub src_layer: u8
+    pub src_idx: u32
+    pub dst_layer: u8
+    pub dst_idx: u32
+    pub weight: f32
+    pub signal: f32
+}
+
+/// Pre-allocated intermediate activation buffers for zero-allocation steady-state inference.
+pub struct CnnScratch {
+    priv last_input: Vec<f32>
+    priv conv_out: Vec<f32>
+    priv pool_out: Vec<f32>
+    priv hidden_out: Vec<f32>
+    priv logits: Vec<f32>
+    priv probs: Vec<f32>
+}
+
+priv fn zero_vec(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0f32) }
+    v
+}
+
+/// Allocate reusable scratch buffers sized for `DigitCnn`.
+pub fn CnnScratch.new() -> CnnScratch {
+    CnnScratch {
+        last_input: zero_vec(CNN_INPUT_LEN)
+        conv_out: zero_vec(CNN_CONV_LEN)
+        pool_out: zero_vec(CNN_POOL_LEN)
+        hidden_out: zero_vec(CNN_HIDDEN_LEN)
+        logits: zero_vec(CNN_OUTPUT_LEN)
+        probs: zero_vec(CNN_OUTPUT_LEN)
+    }
+}
+
+/// Read-only view of the Conv2d activations (`6 x 6 x 6 = 216`).
+pub fn CnnScratch.conv_view(s: CnnScratch) -> [f32] { s.conv_out.view_of() }
+/// Read-only view of the MaxPool2d activations (`6 x 3 x 3 = 54`).
+pub fn CnnScratch.pool_view(s: CnnScratch) -> [f32] { s.pool_out.view_of() }
+/// Read-only view of the hidden Dense activations (`16`).
+pub fn CnnScratch.hidden_view(s: CnnScratch) -> [f32] { s.hidden_out.view_of() }
+/// Read-only view of the output Softmax probabilities (`10`).
+pub fn CnnScratch.probs_view(s: CnnScratch) -> [f32] { s.probs.view_of() }
+/// Read-only view of the pre-softmax class logits (`10`).
+pub fn CnnScratch.logits_view(s: CnnScratch) -> [f32] { s.logits.view_of() }
+
+/// Return the canonical 8x8 grayscale bitmap (`64` floats in `0.0..=1.0`) for digit `0..=9`.
+pub fn canonical_digit(d: u8) -> Vec<f32> fails { CnnError } {
+    if d >= 10u8 {
+        fail .InvalidDigit(d)
+    }
+    let rows: [u8; 8] = match d {
+        0 => [0x3Cu8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8]
+        1 => [0x18u8, 0x38u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x3Cu8]
+        2 => [0x3Cu8, 0x66u8, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x60u8, 0x7Eu8]
+        3 => [0x3Cu8, 0x66u8, 0x06u8, 0x1Cu8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8]
+        4 => [0x06u8, 0x0Eu8, 0x1Eu8, 0x36u8, 0x7Fu8, 0x06u8, 0x06u8, 0x06u8]
+        5 => [0x7Eu8, 0x60u8, 0x7Cu8, 0x06u8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8]
+        6 => [0x3Cu8, 0x60u8, 0x60u8, 0x7Cu8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8]
+        7 => [0x7Eu8, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x30u8, 0x30u8, 0x30u8]
+        8 => [0x3Cu8, 0x66u8, 0x66u8, 0x3Cu8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8]
+        _ => [0x3Cu8, 0x66u8, 0x66u8, 0x3Eu8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8]
+    }
+    let img: Vec<f32> = Vec.with_capacity<f32>(CNN_INPUT_LEN)
+    for y in 0..8u64 {
+        let bits = rows[y]
+        for x in 0..8u64 {
+            let mask = 1u8 << (7u8 - x.to_u8())
+            img.push(if (bits & mask) != 0u8 { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    img
+}
+
+/// Trained 5-layer Convolutional Neural Network for live 8x8 digit classification.
+pub struct DigitCnn {
+    priv conv_w: Vec<f32>
+    priv conv_b: Vec<f32>
+    priv fc1_w: Vec<f32>
+    priv fc1_b: Vec<f32>
+    priv fc2_w: Vec<f32>
+    priv fc2_b: Vec<f32>
+}
+
+priv fn build_conv_kernels() -> (Vec<f32>, Vec<f32>) {
+    // 6 interpretable 3x3 feature detectors:
+    //   0: horizontal bar   1: vertical stem    2: diagonal /
+    //   3: diagonal \       4: center-surround  5: loop/corner ring
+    let w: Vec<f32> = [
+        // Kernel 0: Horizontal bar
+        -0.5f32, -0.5f32, -0.5f32,
+         1.0f32,  1.0f32,  1.0f32,
+        -0.5f32, -0.5f32, -0.5f32,
+        // Kernel 1: Vertical stem
+        -0.5f32,  1.0f32, -0.5f32,
+        -0.5f32,  1.0f32, -0.5f32,
+        -0.5f32,  1.0f32, -0.5f32,
+        // Kernel 2: Diagonal /
+        -0.5f32, -0.5f32,  1.0f32,
+        -0.5f32,  1.0f32, -0.5f32,
+         1.0f32, -0.5f32, -0.5f32,
+        // Kernel 3: Diagonal \
+         1.0f32, -0.5f32, -0.5f32,
+        -0.5f32,  1.0f32, -0.5f32,
+        -0.5f32, -0.5f32,  1.0f32,
+        // Kernel 4: Center-surround blob
+        -0.25f32, -0.25f32, -0.25f32,
+        -0.25f32,  2.0f32,  -0.25f32,
+        -0.25f32, -0.25f32, -0.25f32,
+        // Kernel 5: Loop / corner ring
+         0.4f32,  0.4f32,  0.4f32,
+         0.4f32, -1.6f32,  0.4f32,
+         0.4f32,  0.4f32,  0.4f32,
+    ]
+    let b: Vec<f32> = [-0.2f32, -0.2f32, -0.2f32, -0.2f32, -0.1f32, -0.1f32]
+    (w, b)
+}
+
+priv fn extract_pooled_features(conv_w: [f32], conv_b: [f32], img: [f32]) -> Vec<f32> {
+    let conv_out = zero_vec(CNN_CONV_LEN)
+    let pool_out = zero_vec(CNN_POOL_LEN)
+    let conv_shape = Conv2dShape { in_c: 1, out_c: 6, in_h: 8, in_w: 8 }
+    let pool_shape = Pool2dShape { channels: 6, in_h: 6, in_w: 6 }
+    let _c = try conv2d_3x3_relu(img, conv_w, conv_b, conv_shape, mut conv_out.items.slice_mut(0, CNN_CONV_LEN))
+    let _p = try maxpool_2x2(conv_out, pool_shape, mut pool_out.items.slice_mut(0, CNN_POOL_LEN))
+    pool_out
+}
+
+/// Construct `DigitCnn` with 6 fixed 3x3 visual feature detectors and dense classifier weights
+/// calibrated via deterministic softmax cross-entropy backpropagation over all 10 digit templates.
+pub fn DigitCnn.new() -> DigitCnn {
+    DigitCnn.with_epochs(45u32)
+}
+
+/// Construct `DigitCnn` running `epochs` iterations of deterministic full-batch backpropagation.
+pub fn DigitCnn.with_epochs(epochs: u32) -> DigitCnn {
+    let (conv_w, conv_b) = build_conv_kernels()
+
+    // Extract 54-dim pooled conv features for all 10 canonical digits.
+    let feats: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(10)
+    let mean = zero_vec(CNN_POOL_LEN)
+    for d in 0..10u8 {
+        let img = (try canonical_digit(d)).unwrap_or(zero_vec(CNN_INPUT_LEN))
+        let f = extract_pooled_features(conv_w, conv_b, img)
+        for j in 0..CNN_POOL_LEN { mean[j] += f[j] * 0.1f32 }
+        feats.push(move f)
+    }
+
+    let fc1_w = zero_vec(CNN_HIDDEN_LEN * CNN_POOL_LEN)
+    let fc1_b = zero_vec(CNN_HIDDEN_LEN)
+    let fc2_w = zero_vec(CNN_OUTPUT_LEN * CNN_HIDDEN_LEN)
+    let fc2_b = zero_vec(CNN_OUTPUT_LEN)
+
+    // Prototype initialization: first 10 hidden units align with centered digit features;
+    // remaining 6 units capture contrast between visually close digit pairs.
+    let pairs: [(u64, u64); 6] = [(0, 8), (3, 8), (5, 6), (1, 7), (4, 9), (2, 3)]
+    for h in 0..CNN_HIDDEN_LEN {
+        let norm_sq: f32 = 1e-4f32
+        let row = h * CNN_POOL_LEN
+        for j in 0..CNN_POOL_LEN {
+            let v = if h < 10 {
+                feats[h][j] - mean[j]
+            } else {
+                let (a, b) = pairs[h - 10]
+                feats[a][j] - feats[b][j]
+            }
+            fc1_w[row + j] = v
+            norm_sq += v * v
+        }
+        let inv_n = 0.6f32 / std.f32.sqrt(norm_sq)
+        for j in 0..CNN_POOL_LEN {
+            fc1_w[row + j] *= inv_n
+        }
+        fc1_b[h] = 0.1f32
+    }
+    for d in 0..CNN_OUTPUT_LEN {
+        fc2_w[d * CNN_HIDDEN_LEN + d] = 1.0f32
+    }
+
+    // Deterministic full-batch softmax cross-entropy training with L2 decay (50 epochs).
+    let hid = zero_vec(CNN_HIDDEN_LEN)
+    let logits = zero_vec(CNN_OUTPUT_LEN)
+    let probs = zero_vec(CNN_OUTPUT_LEN)
+    let d_hid = zero_vec(CNN_HIDDEN_LEN)
+    let g_fc1_w = zero_vec(CNN_HIDDEN_LEN * CNN_POOL_LEN)
+    let g_fc1_b = zero_vec(CNN_HIDDEN_LEN)
+    let g_fc2_w = zero_vec(CNN_OUTPUT_LEN * CNN_HIDDEN_LEN)
+    let g_fc2_b = zero_vec(CNN_OUTPUT_LEN)
+
+    let fc1_shape = DenseShape { in_dim: 54, out_dim: 16 }
+    let fc2_shape = DenseShape { in_dim: 16, out_dim: 10 }
+    let lr: f32 = 0.35f32
+    let wd: f32 = 0.002f32
+
+    for _ in 0..epochs.to_u64() {
+        for elem in mut g_fc1_w { elem = 0.0f32 }
+        for elem in mut g_fc1_b { elem = 0.0f32 }
+        for elem in mut g_fc2_w { elem = 0.0f32 }
+        for elem in mut g_fc2_b { elem = 0.0f32 }
+
+        for d in 0..10u64 {
+            let x = feats[d].view_of()
+            let _r1 = try dense_relu(x, fc1_w, fc1_b, fc1_shape, mut hid.items.slice_mut(0, CNN_HIDDEN_LEN))
+            let _r2 = try dense_linear(hid, fc2_w, fc2_b, fc2_shape, mut logits.items.slice_mut(0, CNN_OUTPUT_LEN))
+            let _sm = try softmax(logits, mut probs.items.slice_mut(0, CNN_OUTPUT_LEN))
+
+            for elem in mut d_hid { elem = 0.0f32 }
+            for o in 0..CNN_OUTPUT_LEN {
+                let d_out = probs[o] - (if o == d { 1.0f32 } else { 0.0f32 })
+                g_fc2_b[o] += d_out
+                let row2 = o * CNN_HIDDEN_LEN
+                for h in 0..CNN_HIDDEN_LEN {
+                    g_fc2_w[row2 + h] += d_out * hid[h]
+                    d_hid[h] += d_out * fc2_w[row2 + h]
+                }
+            }
+            for h in 0..CNN_HIDDEN_LEN {
+                if hid[h] > 0.0f32 {
+                    let dh = d_hid[h]
+                    g_fc1_b[h] += dh
+                    let row1 = h * CNN_POOL_LEN
+                    for j in 0..CNN_POOL_LEN {
+                        g_fc1_w[row1 + j] += dh * x[j]
+                    }
+                }
+            }
+        }
+
+        let scale = lr * 0.1f32
+        for i in 0..fc2_w.len() { fc2_w[i] -= scale * g_fc2_w[i] + lr * wd * fc2_w[i] }
+        for i in 0..fc2_b.len() { fc2_b[i] -= scale * g_fc2_b[i] }
+        for i in 0..fc1_w.len() { fc1_w[i] -= scale * g_fc1_w[i] + lr * wd * fc1_w[i] }
+        for i in 0..fc1_b.len() { fc1_b[i] -= scale * g_fc1_b[i] }
+    }
+
+    DigitCnn { conv_w, conv_b, fc1_w, fc1_b, fc2_w, fc2_b }
+}
+
+/// Run full 5-layer CNN forward inference into `scratch`, returning the predicted digit `0..=9`.
+/// Performs zero heap allocations in steady state.
+pub fn DigitCnn.forward_into(
+    m: DigitCnn,
+    input: [f32],
+    mut scratch: CnnScratch,
+) -> u8 fails { CnnError } {
+    if input.len() != CNN_INPUT_LEN {
+        fail .InvalidInputLen { expected: CNN_INPUT_LEN, actual: input.len() }
+    }
+    validate_finite_f32(input)?
+    for i in 0..CNN_INPUT_LEN {
+        scratch.last_input[i] = input[i]
+    }
+
+    conv2d_3x3_relu(
+        input,
+        m.conv_w,
+        m.conv_b,
+        Conv2dShape { in_c: 1, out_c: 6, in_h: 8, in_w: 8 },
+        mut scratch.conv_out.items.slice_mut(0, CNN_CONV_LEN),
+    )?
+    maxpool_2x2(
+        scratch.conv_out,
+        Pool2dShape { channels: 6, in_h: 6, in_w: 6 },
+        mut scratch.pool_out.items.slice_mut(0, CNN_POOL_LEN),
+    )?
+    dense_relu(
+        scratch.pool_out,
+        m.fc1_w,
+        m.fc1_b,
+        DenseShape { in_dim: 54, out_dim: 16 },
+        mut scratch.hidden_out.items.slice_mut(0, CNN_HIDDEN_LEN),
+    )?
+    dense_linear(
+        scratch.hidden_out,
+        m.fc2_w,
+        m.fc2_b,
+        DenseShape { in_dim: 16, out_dim: 10 },
+        mut scratch.logits.items.slice_mut(0, CNN_OUTPUT_LEN),
+    )?
+    softmax(scratch.logits, mut scratch.probs.items.slice_mut(0, CNN_OUTPUT_LEN))?
+}
+
+/// Convenience one-shot digit classifier allocating temporary scratch.
+pub fn DigitCnn.predict(m: DigitCnn, input: [f32]) -> u8 fails { CnnError } {
+    let scratch = CnnScratch.new()
+    m.forward_into(input, mut scratch)?
+}
+
+/// Number of inspectable layers in the CNN graph (`5`).
+pub fn DigitCnn.layer_count(m: DigitCnn) -> u8 {
+    let _m = m.conv_b.len()
+    CNN_LAYER_COUNT
+}
+
+/// Inspect structural dimensions of layer `0..5`.
+pub fn DigitCnn.layer_info(m: DigitCnn, layer: u8) -> LayerInfo fails { CnnError } {
+    let _m = m.conv_b.len()
+    match layer {
+        0 => LayerInfo { index: 0, name: "input", width: 8, height: 8, channels: 1, size: 64 }
+        1 => LayerInfo { index: 1, name: "conv2d_relu", width: 6, height: 6, channels: 6, size: 216 }
+        2 => LayerInfo { index: 2, name: "maxpool_2x2", width: 3, height: 3, channels: 6, size: 54 }
+        3 => LayerInfo { index: 3, name: "dense_hidden", width: 4, height: 4, channels: 1, size: 16 }
+        4 => LayerInfo { index: 4, name: "softmax_digits", width: 10, height: 1, channels: 1, size: 10 }
+        bad => fail .InvalidLayer(bad)
+    }
+}
+
+/// Read the activation value at `(layer, index)` from the latest forward pass in `scratch`.
+pub fn DigitCnn.activation_at(
+    m: DigitCnn,
+    scratch: CnnScratch,
+    layer: u8,
+    index: u32,
+) -> f32 fails { CnnError } {
+    let _m = m.conv_b.len()
+    let idx = index.to_u64()
+    match layer {
+        0 => if idx < scratch.last_input.len() { scratch.last_input[idx] } else { fail .InvalidShape }
+        1 => if idx < scratch.conv_out.len() { scratch.conv_out[idx] } else { fail .InvalidShape }
+        2 => if idx < scratch.pool_out.len() { scratch.pool_out[idx] } else { fail .InvalidShape }
+        3 => if idx < scratch.hidden_out.len() { scratch.hidden_out[idx] } else { fail .InvalidShape }
+        4 => if idx < scratch.probs.len() { scratch.probs[idx] } else { fail .InvalidShape }
+        bad => fail .InvalidLayer(bad)
+    }
+}
+
+/// Normalized 2D layout position in `[-1.0, 1.0]^2` for neuron `(layer, index)` within its layer plane.
+pub fn DigitCnn.neuron_pos(m: DigitCnn, layer: u8, index: u32) -> Vec2f fails { CnnError } {
+    let info = m.layer_info(layer)?
+    if index >= info.size {
+        fail .InvalidShape
+    }
+    let plane = info.width * info.height
+    let ch = index / plane
+    let rem = index % plane
+    let y = rem / info.width
+    let x = rem % info.width
+
+    let nx = if info.width <= 1 { 0.0f32 } else { (x.to_f32() / (info.width - 1).to_f32()) * 2.0f32 - 1.0f32 }
+    let ny = if info.height <= 1 { 0.0f32 } else { (y.to_f32() / (info.height - 1).to_f32()) * 2.0f32 - 1.0f32 }
+    let ch_off = if info.channels <= 1 { 0.0f32 } else { (ch.to_f32() / (info.channels - 1).to_f32() - 0.5f32) * 2.2f32 }
+    Vec2f.new(nx + ch_off, ny)
+}
+
+/// Extract up to `max_count` strongest firing synapses feeding `dst_layer` (`1`, `3`, or `4`),
+/// sorted descending by `|src_activation * weight|`.
+pub fn DigitCnn.top_synapses(
+    m: DigitCnn,
+    scratch: CnnScratch,
+    dst_layer: u8,
+    max_count: u32,
+) -> Vec<Synapse> fails { CnnError } {
+    if max_count == 0 {
+        return []
+    }
+    let all: Vec<Synapse> = []
+    match dst_layer {
+        1 => {
+            // Center-pixel contribution from input 8x8 -> each conv feature map cell.
+            for oc in 0..6u64 {
+                let cw = m.conv_w[oc * 9 + 4]
+                for y in 0..6u64 {
+                    for x in 0..6u64 {
+                        let src_i = (y + 1) * 8 + (x + 1)
+                        let dst_i = oc * 36 + y * 6 + x
+                        let sig = scratch.last_input[src_i] * cw
+                        all.push(Synapse {
+                            src_layer: 0u8
+                            src_idx: src_i.to_u32()
+                            dst_layer: 1u8
+                            dst_idx: dst_i.to_u32()
+                            weight: cw
+                            signal: sig
+                        })
+                    }
+                }
+            }
+        }
+        3 => {
+            for h in 0..CNN_HIDDEN_LEN {
+                let row = h * CNN_POOL_LEN
+                for p in 0..CNN_POOL_LEN {
+                    let w = m.fc1_w[row + p]
+                    let sig = scratch.pool_out[p] * w
+                    all.push(Synapse {
+                        src_layer: 2u8
+                        src_idx: p.to_u32()
+                        dst_layer: 3u8
+                        dst_idx: h.to_u32()
+                        weight: w
+                        signal: sig
+                    })
+                }
+            }
+        }
+        4 => {
+            for o in 0..CNN_OUTPUT_LEN {
+                let row = o * CNN_HIDDEN_LEN
+                for h in 0..CNN_HIDDEN_LEN {
+                    let w = m.fc2_w[row + h]
+                    let sig = scratch.hidden_out[h] * w
+                    all.push(Synapse {
+                        src_layer: 3u8
+                        src_idx: h.to_u32()
+                        dst_layer: 4u8
+                        dst_idx: o.to_u32()
+                        weight: w
+                        signal: sig
+                    })
+                }
+            }
+        }
+        bad => fail .InvalidLayer(bad)
+    }
+
+    all.sort_by { a, b =>
+        let ma = std.f32.abs(a.signal)
+        let mb = std.f32.abs(b.signal)
+        if mb > ma { Ordering.Greater }
+        else if mb < ma { Ordering.Less }
+        else { a.dst_idx.cmp(b.dst_idx) }
+    }
+    let keep = if max_count.to_u64() < all.len() { max_count.to_u64() } else { all.len() }
+    all.slice(0, keep)
+}

@@ -1,0 +1,233 @@
+// Double- and single-precision 2D coordinate, AABB, and floating-origin math primitives.
+
+priv const F64_POS_INF_BITS: u64 = 0x7FF0_0000_0000_0000
+priv const F64_NEG_INF_BITS: u64 = 0xFFF0_0000_0000_0000
+priv const F32_POS_INF_BITS: u32 = 0x7F80_0000
+priv const F32_NEG_INF_BITS: u32 = 0xFF80_0000
+
+priv fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// 2D world-space vector in double precision (`f64`).
+@derive(Copy, Eq, Show)
+pub struct Vec2d {
+    pub x: f64
+    pub y: f64
+}
+
+/// Construct a `Vec2d`.
+pub fn Vec2d.new(x: f64, y: f64) -> Vec2d { Vec2d { x, y } }
+/// Zero `Vec2d`.
+pub fn Vec2d.zero() -> Vec2d { Vec2d { x: 0.0, y: 0.0 } }
+/// Component-wise addition of two `Vec2d` vectors.
+pub fn Vec2d.add(a: Vec2d, b: Vec2d) -> Vec2d { Vec2d { x: a.x + b.x, y: a.y + b.y } }
+/// Component-wise subtraction `a - b`.
+pub fn Vec2d.sub(a: Vec2d, b: Vec2d) -> Vec2d { Vec2d { x: a.x - b.x, y: a.y - b.y } }
+/// Scale a `Vec2d` by a scalar factor.
+pub fn Vec2d.scale(v: Vec2d, s: f64) -> Vec2d { Vec2d { x: v.x * s, y: v.y * s } }
+/// Dot product of two `Vec2d` vectors.
+pub fn Vec2d.dot(a: Vec2d, b: Vec2d) -> f64 { a.x * b.x + a.y * b.y }
+/// Squared Euclidean length of a `Vec2d`.
+pub fn Vec2d.len_sq(v: Vec2d) -> f64 { v.x * v.x + v.y * v.y }
+
+/// 2D camera-local / render-space vector in single precision (`f32`).
+@derive(Copy, Eq, Show)
+pub struct Vec2f {
+    pub x: f32
+    pub y: f32
+}
+
+/// Construct a `Vec2f`.
+pub fn Vec2f.new(x: f32, y: f32) -> Vec2f { Vec2f { x, y } }
+/// Zero `Vec2f`.
+pub fn Vec2f.zero() -> Vec2f { Vec2f { x: 0.0f32, y: 0.0f32 } }
+/// Component-wise addition of two `Vec2f` vectors.
+pub fn Vec2f.add(a: Vec2f, b: Vec2f) -> Vec2f { Vec2f { x: a.x + b.x, y: a.y + b.y } }
+/// Component-wise subtraction `a - b`.
+pub fn Vec2f.sub(a: Vec2f, b: Vec2f) -> Vec2f { Vec2f { x: a.x - b.x, y: a.y - b.y } }
+/// Scale a `Vec2f` by a scalar factor.
+pub fn Vec2f.scale(v: Vec2f, s: f32) -> Vec2f { Vec2f { x: v.x * s, y: v.y * s } }
+/// Dot product of two `Vec2f` vectors.
+pub fn Vec2f.dot(a: Vec2f, b: Vec2f) -> f32 { a.x * b.x + a.y * b.y }
+/// Squared Euclidean length of a `Vec2f`.
+pub fn Vec2f.len_sq(v: Vec2f) -> f32 { v.x * v.x + v.y * v.y }
+
+/// Axis-aligned bounding box in double precision (`f64`).
+@derive(Copy, Eq, Show)
+pub struct Aabb64 {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// Construct an `Aabb64` from explicit bounds.
+pub fn Aabb64.new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Aabb64 {
+    Aabb64 { min_x, min_y, max_x, max_y }
+}
+
+/// Construct a normalized `Aabb64` enclosing two points (empty if any coordinate is NaN).
+pub fn Aabb64.from_points(a: Vec2d, b: Vec2d) -> Aabb64 {
+    if !(a.x == a.x && a.y == a.y && b.x == b.x && b.y == b.y) { return Aabb64.empty() }
+    Aabb64 {
+        min_x: min_f64(a.x, b.x),
+        min_y: min_f64(a.y, b.y),
+        max_x: max_f64(a.x, b.x),
+        max_y: max_f64(a.y, b.y),
+    }
+}
+
+/// Empty identity `Aabb64` (`[+inf, -inf]` on both axes).
+pub fn Aabb64.empty() -> Aabb64 {
+    let pos_inf = std.f64.from_bits(F64_POS_INF_BITS)
+    let neg_inf = std.f64.from_bits(F64_NEG_INF_BITS)
+    Aabb64 { min_x: pos_inf, min_y: pos_inf, max_x: neg_inf, max_y: neg_inf }
+}
+
+/// True if the box is empty, inverted, or contains NaN bounds.
+pub fn Aabb64.is_empty(a: Aabb64) -> bool {
+    !(a.min_x <= a.max_x && a.min_y <= a.max_y)
+}
+
+/// Return the smallest `Aabb64` enclosing both `a` and `b`.
+pub fn Aabb64.union(a: Aabb64, b: Aabb64) -> Aabb64 {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Aabb64 {
+        min_x: min_f64(a.min_x, b.min_x),
+        min_y: min_f64(a.min_y, b.min_y),
+        max_x: max_f64(a.max_x, b.max_x),
+        max_y: max_f64(a.max_y, b.max_y),
+    }
+}
+
+/// True if two non-empty `Aabb64` boxes overlap (inclusive of shared boundaries).
+pub fn Aabb64.intersects(a: Aabb64, b: Aabb64) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// True if point `p` lies inside or on the boundary of `a`.
+pub fn Aabb64.contains_point(a: Aabb64, p: Vec2d) -> bool {
+    if a.is_empty() { return false }
+    p.x >= a.min_x && p.x <= a.max_x && p.y >= a.min_y && p.y <= a.max_y
+}
+
+/// True if non-empty box `b` is fully enclosed within non-empty box `a`.
+pub fn Aabb64.contains_aabb(a: Aabb64, b: Aabb64) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    b.min_x >= a.min_x && b.max_x <= a.max_x && b.min_y >= a.min_y && b.max_y <= a.max_y
+}
+
+/// Width of the box (`0.0` when empty).
+pub fn Aabb64.width(a: Aabb64) -> f64 { if a.is_empty() { 0.0 } else { a.max_x - a.min_x } }
+/// Height of the box (`0.0` when empty).
+pub fn Aabb64.height(a: Aabb64) -> f64 { if a.is_empty() { 0.0 } else { a.max_y - a.min_y } }
+/// Area of the box (`0.0` when empty).
+pub fn Aabb64.area(a: Aabb64) -> f64 { a.width() * a.height() }
+/// Center point of the box.
+pub fn Aabb64.center(a: Aabb64) -> Vec2d {
+    Vec2d {
+        x: a.min_x + (a.max_x - a.min_x) * 0.5,
+        y: a.min_y + (a.max_y - a.min_y) * 0.5,
+    }
+}
+
+/// Axis-aligned bounding box in single precision (`f32`).
+@derive(Copy, Eq, Show)
+pub struct Aabb32 {
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+}
+
+/// Construct an `Aabb32` from explicit bounds.
+pub fn Aabb32.new(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Aabb32 {
+    Aabb32 { min_x, min_y, max_x, max_y }
+}
+
+/// Construct a normalized `Aabb32` enclosing two points (empty if any coordinate is NaN).
+pub fn Aabb32.from_points(a: Vec2f, b: Vec2f) -> Aabb32 {
+    if !(a.x == a.x && a.y == a.y && b.x == b.x && b.y == b.y) { return Aabb32.empty() }
+    Aabb32 {
+        min_x: min_f32(a.x, b.x),
+        min_y: min_f32(a.y, b.y),
+        max_x: max_f32(a.x, b.x),
+        max_y: max_f32(a.y, b.y),
+    }
+}
+
+/// Empty identity `Aabb32` (`[+inf, -inf]` on both axes).
+pub fn Aabb32.empty() -> Aabb32 {
+    let pos_inf = std.f32.from_bits(F32_POS_INF_BITS)
+    let neg_inf = std.f32.from_bits(F32_NEG_INF_BITS)
+    Aabb32 { min_x: pos_inf, min_y: pos_inf, max_x: neg_inf, max_y: neg_inf }
+}
+
+/// True if the box is empty, inverted, or contains NaN bounds.
+pub fn Aabb32.is_empty(a: Aabb32) -> bool {
+    !(a.min_x <= a.max_x && a.min_y <= a.max_y)
+}
+
+/// Return the smallest `Aabb32` enclosing both `a` and `b`.
+pub fn Aabb32.union(a: Aabb32, b: Aabb32) -> Aabb32 {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Aabb32 {
+        min_x: min_f32(a.min_x, b.min_x),
+        min_y: min_f32(a.min_y, b.min_y),
+        max_x: max_f32(a.max_x, b.max_x),
+        max_y: max_f32(a.max_y, b.max_y),
+    }
+}
+
+/// True if two non-empty `Aabb32` boxes overlap (inclusive of shared boundaries).
+pub fn Aabb32.intersects(a: Aabb32, b: Aabb32) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// True if point `p` lies inside or on the boundary of `a`.
+pub fn Aabb32.contains_point(a: Aabb32, p: Vec2f) -> bool {
+    if a.is_empty() { return false }
+    p.x >= a.min_x && p.x <= a.max_x && p.y >= a.min_y && p.y <= a.max_y
+}
+
+/// True if non-empty box `b` is fully enclosed within non-empty box `a`.
+pub fn Aabb32.contains_aabb(a: Aabb32, b: Aabb32) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    b.min_x >= a.min_x && b.max_x <= a.max_x && b.min_y >= a.min_y && b.max_y <= a.max_y
+}
+
+/// Width of the box (`0.0f32` when empty).
+pub fn Aabb32.width(a: Aabb32) -> f32 { if a.is_empty() { 0.0f32 } else { a.max_x - a.min_x } }
+/// Height of the box (`0.0f32` when empty).
+pub fn Aabb32.height(a: Aabb32) -> f32 { if a.is_empty() { 0.0f32 } else { a.max_y - a.min_y } }
+/// Area of the box (`0.0f32` when empty).
+pub fn Aabb32.area(a: Aabb32) -> f32 { a.width() * a.height() }
+/// Center point of the box.
+pub fn Aabb32.center(a: Aabb32) -> Vec2f {
+    Vec2f {
+        x: a.min_x + (a.max_x - a.min_x) * 0.5f32,
+        y: a.min_y + (a.max_y - a.min_y) * 0.5f32,
+    }
+}
+
+/// Rebase an `f64` world point relative to `camera_origin` in `f64`, scale, and cast to `f32`.
+pub fn rebase_point(world: Vec2d, camera_origin: Vec2d, scale: f64) -> Vec2f {
+    Vec2f {
+        x: ((world.x - camera_origin.x) * scale).to_f32(),
+        y: ((world.y - camera_origin.y) * scale).to_f32(),
+    }
+}
+
+/// Rebase an `f64` world AABB relative to `camera_origin` in `f64`, scale, and cast to `Aabb32`.
+pub fn rebase_aabb(world: Aabb64, camera_origin: Vec2d, scale: f64) -> Aabb32 {
+    if world.is_empty() { return Aabb32.empty() }
+    let lo = rebase_point(Vec2d { x: world.min_x, y: world.min_y }, camera_origin, scale)
+    let hi = rebase_point(Vec2d { x: world.max_x, y: world.max_y }, camera_origin, scale)
+    Aabb32.from_points(lo, hi)
+}

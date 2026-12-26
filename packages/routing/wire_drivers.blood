@@ -1,0 +1,456 @@
+// Decoupled expressive connection drivers (Plan 022):
+// - `WireStyle`: semantic connection style decoupled from node types.
+// - `WireTieBundle`: multi-wire Verlet gravity physics with movable/snippable zip-tie collars.
+// - `ArtStroke`: chord-relative `(u, v, width)` freehand draw-to-connect deformer.
+// - `eval_organic_grow_into`: deterministic growing botanical tendril locking smoothly onto `end`.
+// Zero `unsafe`, zero steady-state heap allocations on all stepping/evaluation paths.
+
+/// Sentinel returned by `WireTieBundle.tie_wires` when no wire particles are captured or inputs are invalid.
+pub const TIE_NONE: u32 = 0xFFFF_FFFFu32
+
+priv const ORGANIC_MAX_STEPS: u32 = 24u32
+priv const PI_F32: f32 = 3.14159265f32
+
+/// Semantic wire driver style completely decoupled from graph node kinds.
+@derive(Copy, Eq, Hash, Show)
+pub enum WireStyle {
+    Bezier
+    RoundTaxi
+    VerletRope
+    OrganicGrow
+    ArtStroke
+}
+
+/// Movable zip-tie cinch collar pinning nearby rope particles to `(x, y)`.
+@derive(Copy, Eq, Show)
+pub struct TieCollar {
+    pub id: u32
+    pub x: f32
+    pub y: f32
+    pub active: bool
+}
+
+@derive(Copy)
+priv struct TiePin {
+    priv tie_id: u32
+    priv wire_idx: u32
+    priv node_idx: u64
+}
+
+/// Multi-wire Verlet gravity bundle supporting movable & snippable zip-tie collars.
+pub struct WireTieBundle {
+    priv wires: Vec<WireRope>
+    priv slacks: Vec<f32>
+    priv collars: Vec<TieCollar>
+    priv pins: Vec<TiePin>
+}
+
+/// Create an empty `WireTieBundle`.
+pub fn WireTieBundle.new() -> WireTieBundle {
+    WireTieBundle {
+        wires: [],
+        slacks: [],
+        collars: [],
+        pins: [],
+    }
+}
+
+/// Number of decoupled Verlet ropes in the bundle.
+pub fn WireTieBundle.wire_count(b: WireTieBundle) -> u32 {
+    b.wires.len().to_u32()
+}
+
+/// Total number of collars created (active and snipped).
+pub fn WireTieBundle.tie_count(b: WireTieBundle) -> u32 {
+    b.collars.len().to_u32()
+}
+
+/// Number of currently active (unsnipped) zip-tie collars.
+pub fn WireTieBundle.active_tie_count(b: WireTieBundle) -> u32 {
+    let n: u32 = 0u32
+    for c in b.collars {
+        if c.active { n += 1u32 }
+    }
+    n
+}
+
+/// Read collar metadata by `tie_id`, or `.None` if out of bounds.
+pub fn WireTieBundle.collar(b: WireTieBundle, tie_id: u32) -> Option<TieCollar> {
+    let i = tie_id.to_u64()
+    if i >= b.collars.len() { .None } else { .Some(b.collars[i]) }
+}
+
+/// Number of wire particles pinned to `tie_id` (0 if out of bounds or snipped).
+pub fn WireTieBundle.tie_pin_count(b: WireTieBundle, tie_id: u32) -> u32 {
+    let i = tie_id.to_u64()
+    if i >= b.collars.len() || !b.collars[i].active { return 0u32 }
+    let count: u32 = 0u32
+    for p in b.pins {
+        if p.tie_id == tie_id { count += 1u32 }
+    }
+    count
+}
+
+/// Read-only view of wire `idx`'s X particle coordinates (empty if out of bounds).
+pub fn WireTieBundle.wire_xs(b: WireTieBundle, idx: u32) -> [f32] {
+    let i = idx.to_u64()
+    if i >= b.wires.len() { b.slacks.view_of()[0u64..0u64] } else { b.wires[i].xs_view() }
+}
+
+/// Read-only view of wire `idx`'s Y particle coordinates (empty if out of bounds).
+pub fn WireTieBundle.wire_ys(b: WireTieBundle, idx: u32) -> [f32] {
+    let i = idx.to_u64()
+    if i >= b.wires.len() { b.slacks.view_of()[0u64..0u64] } else { b.wires[i].ys_view() }
+}
+
+/// Add a new Verlet rope wire between `start` and `end` and return its dense `u32` index.
+pub fn WireTieBundle.add_wire(
+    mut b: WireTieBundle,
+    start: Vec2f,
+    end: Vec2f,
+    segments: u32,
+    slack: f32,
+) -> u32 {
+    let segs = if segments < 2u32 { 2u32 } else if segments > 128u32 { 128u32 } else { segments }
+    let sl = std.f32.clamp(finite_or(slack, 1.08f32), 1.0f32, 2.5f32)
+    let cfg = RopeConfig {
+        segments: segs,
+        gravity: 180.0f32,
+        damping: 0.96f32,
+        stiffness_iters: 8u32,
+        slack_ratio: sl,
+        snap_angle_45: false,
+    }
+    let idx = b.wires.len().to_u32()
+    b.wires.push(WireRope.new(start.x, start.y, end.x, end.y, cfg))
+    b.slacks.push(sl)
+    idx
+}
+
+/// Update pinned endpoints of wire `idx` during live node drag (zero heap allocations).
+pub fn WireTieBundle.set_wire_endpoints(
+    mut b: WireTieBundle,
+    idx: u32,
+    start: Vec2f,
+    end: Vec2f,
+) -> bool {
+    let i = idx.to_u64()
+    if i >= b.wires.len()
+        || !std.f32.is_finite(start.x)
+        || !std.f32.is_finite(start.y)
+        || !std.f32.is_finite(end.x)
+        || !std.f32.is_finite(end.y)
+    {
+        return false
+    }
+    let sl = b.slacks[i]
+    b.wires[i].set_endpoints(start.x, start.y, end.x, end.y, sl)
+    true
+}
+
+/// Gather the nearest interior particle of every wire within `radius` of `(x, y)` into a shared
+/// movable zip-tie collar. Returns the new `tie_id`, or `TIE_NONE` if inputs are invalid or no wire matches.
+pub fn WireTieBundle.tie_wires(mut b: WireTieBundle, x: f32, y: f32, radius: f32) -> u32 {
+    if !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || !std.f32.is_finite(radius)
+        || radius <= 0.0f32
+    {
+        return TIE_NONE
+    }
+    let r2 = radius * radius
+    let tie_id = b.collars.len().to_u32()
+    let captured: u32 = 0u32
+
+    for wi in 0u64..b.wires.len() {
+        let n = b.wires[wi].point_count()
+        if n < 3u64 { continue }
+        let xs = b.wires[wi].xs_view()
+        let ys = b.wires[wi].ys_view()
+        let best_idx: u64 = 0u64
+        let best_d2: f32 = r2 + 1.0f32
+        for k in 1u64..(n - 1u64) {
+            let dx = xs[k] - x
+            let dy = ys[k] - y
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 && d2 < best_d2 {
+                best_d2 = d2
+                best_idx = k
+            }
+        }
+        if best_idx > 0u64 {
+            let _ok = b.wires[wi].pin_waypoint(best_idx, x, y)
+            b.pins.push(TiePin { tie_id, wire_idx: wi.to_u32(), node_idx: best_idx })
+            captured += 1u32
+        }
+    }
+
+    if captured == 0u32 {
+        return TIE_NONE
+    }
+    b.collars.push(TieCollar { id: tie_id, x, y, active: true })
+    tie_id
+}
+
+/// Drag an active zip-tie collar to `(x, y)`, pulling all pinned wire particles along (zero heap allocs).
+pub fn WireTieBundle.move_tie(mut b: WireTieBundle, tie_id: u32, x: f32, y: f32) -> bool {
+    let i = tie_id.to_u64()
+    if i >= b.collars.len()
+        || !b.collars[i].active
+        || !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+    {
+        return false
+    }
+    b.collars[i].x = x
+    b.collars[i].y = y
+    for p in b.pins {
+        if p.tie_id == tie_id {
+            let _ok = b.wires[p.wire_idx.to_u64()].pin_waypoint(p.node_idx, x, y)
+        }
+    }
+    true
+}
+
+/// Snip an active zip-tie collar so its pinned wire particles release and fall under gravity (zero heap allocs).
+pub fn WireTieBundle.snip_tie(mut b: WireTieBundle, tie_id: u32) -> bool {
+    let i = tie_id.to_u64()
+    if i >= b.collars.len() || !b.collars[i].active {
+        return false
+    }
+    b.collars[i].active = false
+    let pin_len = b.pins.len()
+    for pi in 0u64..pin_len {
+        let p = b.pins[pi]
+        if p.tie_id != tie_id { continue }
+        // Only unpin if no other still-active collar pins this exact particle.
+        let still_held = for qi in 0u64..pin_len {
+            let q = b.pins[qi]
+            if q.tie_id != tie_id
+                && q.wire_idx == p.wire_idx
+                && q.node_idx == p.node_idx
+                && b.collars[q.tie_id.to_u64()].active
+            {
+                break true
+            }
+        } else { false }
+        if !still_held {
+            let _ok = b.wires[p.wire_idx.to_u64()].unpin_waypoint(p.node_idx)
+        }
+    }
+    true
+}
+
+/// Step Verlet gravity & distance constraints for every wire in `b` (strictly zero heap allocations).
+pub fn WireTieBundle.step_all(mut b: WireTieBundle, dt: f32, gravity: f32, iterations: u32) {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        return
+    }
+    // Re-assert all active collar pin coordinates before integrating.
+    for pi in 0u64..b.pins.len() {
+        let p = b.pins[pi]
+        let c = b.collars[p.tie_id.to_u64()]
+        if c.active {
+            let _ok = b.wires[p.wire_idx.to_u64()].pin_waypoint(p.node_idx, c.x, c.y)
+        }
+    }
+    let cfg = RopeConfig {
+        segments: 12u32,
+        gravity: finite_or(gravity, 180.0f32),
+        damping: 0.96f32,
+        stiffness_iters: if iterations == 0u32 { 1u32 } else if iterations > 32u32 { 32u32 } else { iterations },
+        slack_ratio: 1.08f32,
+        snap_angle_45: false,
+    }
+    for w in mut b.wires {
+        step_rope(mut w, cfg, dt)
+    }
+}
+
+// ============================================================================
+// ArtStroke: Chord-Relative Freehand Draw-to-Connect Deformer
+// ============================================================================
+
+/// World-space calligraphic stroke vertex `(x, y, width)`.
+@derive(Copy, Eq, Show)
+pub struct StrokePoint {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+}
+
+/// Construct a `StrokePoint`.
+@inline(always)
+pub fn StrokePoint.new(x: f32, y: f32, width: f32) -> StrokePoint {
+    StrokePoint { x, y, width }
+}
+
+/// Chord-relative normalized stroke vertex (`u` along unit chord, `v` perpendicular left normal).
+@derive(Copy, Eq, Show)
+pub struct LocalStrokePoint {
+    pub u: f32
+    pub v: f32
+    pub width: f32
+}
+
+/// Decoupled artist-drawn freehand wire stored in chord-relative `(u, v, width)` coordinates.
+pub struct ArtStroke {
+    priv local_pts: Vec<LocalStrokePoint>
+}
+
+/// Encode world-space freehand points into chord-relative `(u, v, width)` frame between `start` and `end`.
+/// Degenerate zero-length chords or non-finite inputs never produce NaN/Inf.
+pub fn ArtStroke.from_world_points(start: Vec2f, end: Vec2f, pts: [StrokePoint]) -> ArtStroke {
+    let sx = finite_or(start.x, 0.0f32)
+    let sy = finite_or(start.y, 0.0f32)
+    let ex = finite_or(end.x, sx)
+    let ey = finite_or(end.y, sy)
+    let dx = ex - sx
+    let dy = ey - sy
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+
+    let n = pts.len()
+    let local_pts: Vec<LocalStrokePoint> = Vec.with_capacity<LocalStrokePoint>(n)
+    if len <= 1.0e-5f32 || !std.f32.is_finite(len) {
+        let denom = if n > 1u64 { (n - 1u64).to_f64().to_f32() } else { 1.0f32 }
+        for i in 0u64..n {
+            let w = std.f32.clamp(finite_or(pts[i].width, 2.0f32), 0.25f32, 64.0f32)
+            local_pts.push(LocalStrokePoint { u: i.to_f64().to_f32() / denom, v: 0.0f32, width: w })
+        }
+        return ArtStroke { local_pts }
+    }
+
+    let inv_len = 1.0f32 / len
+    let tx = dx * inv_len
+    let ty = dy * inv_len
+    let nx = -ty
+    let ny = tx
+    for i in 0u64..n {
+        let px = finite_or(pts[i].x, sx)
+        let py = finite_or(pts[i].y, sy)
+        let rx = px - sx
+        let ry = py - sy
+        let u = (rx * tx + ry * ty) * inv_len
+        let v = (rx * nx + ry * ny) * inv_len
+        let w = std.f32.clamp(finite_or(pts[i].width, 2.0f32), 0.25f32, 64.0f32)
+        local_pts.push(LocalStrokePoint { u, v, width: w })
+    }
+    ArtStroke { local_pts }
+}
+
+/// Number of encoded vertices in the `ArtStroke`.
+pub fn ArtStroke.len(stroke: ArtStroke) -> u64 {
+    stroke.local_pts.len()
+}
+
+/// Read-only view of chord-relative `(u, v, width)` vertices.
+pub fn ArtStroke.local_view(stroke: ArtStroke) -> [LocalStrokePoint] {
+    stroke.local_pts.view_of()
+}
+
+/// Evaluate deformed world-space stroke points between `new_start` and `new_end` into pre-reserved `out_pts`.
+/// Zero heap allocations when `out_pts` capacity >= `stroke.len()`. Degenerate zero-length endpoints never NaN/Inf.
+pub fn ArtStroke.eval_into(
+    stroke: ArtStroke,
+    new_start: Vec2f,
+    new_end: Vec2f,
+    mut out_pts: Vec<StrokePoint>,
+) {
+    out_pts.clear()
+    let sx = finite_or(new_start.x, 0.0f32)
+    let sy = finite_or(new_start.y, 0.0f32)
+    let ex = finite_or(new_end.x, sx)
+    let ey = finite_or(new_end.y, sy)
+    let dx = ex - sx
+    let dy = ey - sy
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    let pts = stroke.local_pts.view_of()
+
+    if len <= 1.0e-5f32 || !std.f32.is_finite(len) {
+        for i in 0u64..pts.len() {
+            out_pts.push(StrokePoint { x: sx, y: sy, width: pts[i].width })
+        }
+        return
+    }
+
+    let inv_len = 1.0f32 / len
+    let tx = dx * inv_len
+    let ty = dy * inv_len
+    let nx = -ty
+    let ny = tx
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        let x = sx + (p.u * tx + p.v * nx) * len
+        let y = sy + (p.u * ty + p.v * ny) * len
+        out_pts.push(StrokePoint { x, y, width: p.width })
+    }
+}
+
+// ============================================================================
+// OrganicGrowth: Deterministic Growing Botanical Tendril Evaluator
+// ============================================================================
+
+/// Evaluate a deterministic growing botanical/calligraphic tendril from `start` toward `end`
+/// at `progress_0_to_1 ∈ [0, 1]`, locking smoothly onto `end` at `progress = 1.0`.
+/// Zero heap allocations when `out_pts` capacity >= 25.
+pub fn eval_organic_grow_into(
+    start: Vec2f,
+    end: Vec2f,
+    seed: u64,
+    progress_0_to_1: f32,
+    curl: f32,
+    mut out_pts: Vec<StrokePoint>,
+) {
+    out_pts.clear()
+    let sx = finite_or(start.x, 0.0f32)
+    let sy = finite_or(start.y, 0.0f32)
+    let ex = finite_or(end.x, sx)
+    let ey = finite_or(end.y, sy)
+    let p = std.f32.clamp(finite_or(progress_0_to_1, 0.0f32), 0.0f32, 1.0f32)
+    let c = std.f32.clamp(finite_or(curl, 0.5f32), -4.0f32, 4.0f32)
+
+    if p <= 1.0e-5f32 {
+        out_pts.push(StrokePoint { x: sx, y: sy, width: 2.5f32 })
+        return
+    }
+
+    let dx = ex - sx
+    let dy = ey - sy
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    let inv_len = if len > 1.0e-5f32 { 1.0f32 / len } else { 0.0f32 }
+    let tx = dx * inv_len
+    let ty = dy * inv_len
+    let nx = -ty
+    let ny = tx
+
+    // Deterministic curl harmonics derived from `seed` via `vein_core.xorshift64_step`.
+    let h1 = xorshift64_step(seed ^ 0xA5A5_1337_5EED_CAFEu64)
+    let h2 = xorshift64_step(h1)
+    let dir_sign = if (h1 & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+    let freq = 1.5f32 + ((h1 >> 8) & 255u64).to_f64().to_f32() * (1.5f32 / 255.0f32)
+    let phase = ((h2 >> 8) & 255u64).to_f64().to_f32() * (2.0f32 * PI_F32 / 255.0f32)
+
+    let raw_steps = (p * ORGANIC_MAX_STEPS.to_f64().to_f32() + 0.5f32).to_u32()
+    let steps = if raw_steps < 1u32 { 1u32 } else if raw_steps > ORGANIC_MAX_STEPS { ORGANIC_MAX_STEPS } else { raw_steps }
+    let inv_steps = 1.0f32 / steps.to_f64().to_f32()
+    let tip_factor = 1.0f32 - p
+
+    for i in 0u32..(steps + 1u32) {
+        let s = i.to_f64().to_f32() * inv_steps
+        let u = s * p
+        // Envelope vanishes cleanly at u=0 and u=1 so start and locked end are exact!
+        let env = std.f32.sin(PI_F32 * u)
+        let sway = env * c * 0.14f32 * dir_sign * std.f32.sin(u * freq * PI_F32 + phase)
+        // Leading tendril tip curls while growing (`tip_factor > 0`) and uncurls smoothly onto `end` at `p = 1.0`.
+        let curl_angle = s * s * tip_factor * c * 2.2f32 * dir_sign
+        let tip_u_off = -tip_factor * s * s * 0.06f32 * (1.0f32 - std.f32.cos(curl_angle))
+        let tip_v_off = tip_factor * s * s * 0.12f32 * std.f32.sin(curl_angle)
+
+        let u_eff = u + tip_u_off
+        let v_eff = sway + tip_v_off
+        let x = if i == steps && p >= 1.0f32 { ex } else { sx + (u_eff * tx + v_eff * nx) * len }
+        let y = if i == steps && p >= 1.0f32 { ey } else { sy + (u_eff * ty + v_eff * ny) * len }
+        let w = std.f32.lerp(3.0f32, 1.0f32 + 1.2f32 * p, s)
+        out_pts.push(StrokePoint { x, y, width: w })
+    }
+}

@@ -1,0 +1,371 @@
+// Hybrid DOM Lease Scheduler (<= 32 default, hard clamped <= 64) with hysteresis and minimal diffs.
+
+/// Default concurrent live interactive DOM lease cap.
+pub const DEFAULT_MAX_LEASES: u32 = 32u32
+/// Absolute hard upper bound on concurrent live DOM leases (O(1) DOM guarantee).
+pub const MAX_LEASES_HARD_CAP: u32 = 64u32
+
+/// Lease priority flag: candidate is selected.
+pub const LEASE_FLAG_SELECTED: u32 = 1u32
+/// Lease priority flag: candidate is hovered.
+pub const LEASE_FLAG_HOVERED: u32 = 2u32
+/// Lease priority flag: candidate has keyboard focus.
+pub const LEASE_FLAG_FOCUSED: u32 = 4u32
+/// Lease priority flag: candidate has an active inline editor session.
+pub const LEASE_FLAG_EDITING: u32 = 8u32
+
+/// Configuration for the DOM lease pool.
+@derive(Copy, Eq, Show)
+pub struct LeaseConfig {
+    pub max_leases: u32
+    pub mount_px: f32
+    pub unmount_px: f32
+}
+
+/// Default lease configuration: 32 leases, 48px mount, 36px unmount hysteresis.
+pub fn LeaseConfig.default() -> LeaseConfig {
+    LeaseConfig {
+        max_leases: DEFAULT_MAX_LEASES,
+        mount_px: 48.0f32,
+        unmount_px: 36.0f32,
+    }
+}
+
+/// Visible candidate node eligible to hold an interactive DOM overlay lease.
+@derive(Copy, Eq, Show)
+pub struct LeaseCandidate {
+    pub node_key: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub screen_px: f32
+    pub flags: u32
+}
+
+/// Construct a LeaseCandidate.
+pub fn LeaseCandidate.new(
+    node_key: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    screen_px: f32,
+    flags: u32,
+) -> LeaseCandidate {
+    LeaseCandidate { node_key, x, y, w, h, screen_px, flags }
+}
+
+/// Minimal diff event kind emitted to the thin UI adapter.
+@derive(Copy, Eq, Show)
+pub enum LeaseEventKind {
+    Mount
+    Update
+    Unmount
+}
+
+/// Diff command telling the host UI adapter to mount, update, or unmount one leased DOM node.
+@derive(Copy, Eq, Show)
+pub struct LeaseEvent {
+    pub kind: LeaseEventKind
+    pub lease_id: u32
+    pub node_key: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub flags: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActiveLease {
+    priv lease_id: u32
+    priv node_key: u32
+    priv x: f32
+    priv y: f32
+    priv w: f32
+    priv h: f32
+    priv flags: u32
+}
+
+/// Capacity-bounded, hysteresis-stabilized DOM lease scheduler.
+pub struct DomLeasePool {
+    priv cfg: LeaseConfig
+    priv active: Vec<ActiveLease>
+    priv next_lease_id: u32
+}
+
+/// Construct a new DomLeasePool with `max_leases` hard-clamped to `MAX_LEASES_HARD_CAP`.
+pub fn DomLeasePool.new(cfg: LeaseConfig) -> DomLeasePool {
+    let clamped_cap = if cfg.max_leases > MAX_LEASES_HARD_CAP {
+        MAX_LEASES_HARD_CAP
+    } else {
+        cfg.max_leases
+    }
+    let mount = if std.f32.is_finite(cfg.mount_px) && cfg.mount_px > 0.0f32 { cfg.mount_px } else { 0.0f32 }
+    let raw_unmount = if std.f32.is_finite(cfg.unmount_px) && cfg.unmount_px > 0.0f32 { cfg.unmount_px } else { 0.0f32 }
+    let unmount = std.f32.min(raw_unmount, mount)
+    DomLeasePool {
+        cfg: LeaseConfig { max_leases: clamped_cap, mount_px: mount, unmount_px: unmount },
+        active: Vec.with_capacity(MAX_LEASES_HARD_CAP.to_u64()),
+        next_lease_id: 1u32,
+    }
+}
+
+/// Number of currently live DOM leases (guaranteed `<= min(cfg.max_leases, 64)`).
+pub fn DomLeasePool.active_count(pool: DomLeasePool) -> u32 {
+    pool.active.len().to_u32()
+}
+
+/// Effective clamped lease cap for this pool.
+pub fn DomLeasePool.max_leases(pool: DomLeasePool) -> u32 {
+    pool.cfg.max_leases
+}
+
+/// Whether `node_key` currently holds an active DOM lease.
+pub fn DomLeasePool.is_leased(pool: DomLeasePool, node_key: u32) -> bool {
+    for a in pool.active {
+        if a.node_key == node_key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_active_idx(active: [ActiveLease], node_key: u32) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].node_key == node_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn priority_tier(flags: u32, was_active: bool) -> u8 {
+    if (flags & LEASE_FLAG_EDITING) != 0u32 {
+        5u8
+    } else if (flags & LEASE_FLAG_FOCUSED) != 0u32 {
+        4u8
+    } else if (flags & LEASE_FLAG_HOVERED) != 0u32 {
+        3u8
+    } else if (flags & LEASE_FLAG_SELECTED) != 0u32 {
+        2u8
+    } else if was_active {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn beats(tier_a: u8, px_a: f32, key_a: u32, tier_b: u8, px_b: f32, key_b: u32) -> bool {
+    if tier_a != tier_b {
+        return tier_a > tier_b
+    }
+    if px_a != px_b {
+        return px_a > px_b
+    }
+    key_a < key_b
+}
+
+/// Update active DOM leases from current visible candidates and interaction targets.
+/// Writes minimal `Mount`/`Update`/`Unmount` diff events into `out_events` with zero heap allocs
+/// when `out_events` has capacity `>= 128`.
+pub fn DomLeasePool.update(
+    mut pool: DomLeasePool,
+    candidates: [LeaseCandidate],
+    focused: Option<u32>,
+    hovered: Option<u32>,
+    mut out_events: Vec<LeaseEvent>,
+) {
+    out_events.clear()
+    let cap = pool.cfg.max_leases.to_u64()
+    if cap == 0u64 {
+        for a in pool.active {
+            out_events.push(LeaseEvent {
+                kind: .Unmount,
+                lease_id: a.lease_id,
+                node_key: a.node_key,
+                x: a.x,
+                y: a.y,
+                w: a.w,
+                h: a.h,
+                flags: a.flags,
+            })
+        }
+        pool.active.clear()
+        return
+    }
+
+    provide { std.mem.Arena } {
+        let sel_cand = std.slice.new<LeaseCandidate>(cap, LeaseCandidate.new(0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32))
+        let sel_tier = std.slice.new<u8>(cap, 0u8)
+        let sel_len: u64 = 0u64
+
+        for raw in candidates {
+            let eff_flags = raw.flags
+            if focused is .Some(fk) {
+                if fk == raw.node_key { eff_flags = eff_flags | LEASE_FLAG_FOCUSED }
+            }
+            if hovered is .Some(hk) {
+                if hk == raw.node_key { eff_flags = eff_flags | LEASE_FLAG_HOVERED }
+            }
+            let was_active = find_active_idx(pool.active.view_of(), raw.node_key) is .Some(_)
+            let is_sticky = (eff_flags & (LEASE_FLAG_EDITING | LEASE_FLAG_FOCUSED)) != 0u32
+            let eligible = if is_sticky {
+                true
+            } else if was_active {
+                raw.screen_px >= pool.cfg.unmount_px
+            } else if (eff_flags & LEASE_FLAG_HOVERED) != 0u32 {
+                raw.screen_px >= pool.cfg.unmount_px
+            } else {
+                raw.screen_px >= pool.cfg.mount_px
+            }
+            if !eligible { continue }
+
+            let tier = priority_tier(eff_flags, was_active)
+            let cand = LeaseCandidate { flags: eff_flags, ..raw }
+
+            // Check if this node_key is already selected (dedup duplicate candidates).
+            let dup_idx: u64 = cap
+            for i in 0..sel_len {
+                if sel_cand[i].node_key == cand.node_key {
+                    dup_idx = i
+                    break
+                }
+            }
+            if dup_idx < cap {
+                if beats(tier, cand.screen_px, cand.node_key, sel_tier[dup_idx], sel_cand[dup_idx].screen_px, sel_cand[dup_idx].node_key) {
+                    sel_cand[dup_idx] = cand
+                    sel_tier[dup_idx] = tier
+                    // Bubble left while better than predecessor.
+                    let j = dup_idx
+                    while j > 0u64 && beats(sel_tier[j], sel_cand[j].screen_px, sel_cand[j].node_key, sel_tier[j - 1], sel_cand[j - 1].screen_px, sel_cand[j - 1].node_key) {
+                        let tc = sel_cand[j - 1]
+                        let tt = sel_tier[j - 1]
+                        sel_cand[j - 1] = sel_cand[j]
+                        sel_tier[j - 1] = sel_tier[j]
+                        sel_cand[j] = tc
+                        sel_tier[j] = tt
+                        j -= 1u64
+                    }
+                }
+                continue
+            }
+
+            // Insert into sorted top-`cap` buffer if room or beats current worst entry.
+            if sel_len < cap {
+                let pos = sel_len
+                sel_cand[pos] = cand
+                sel_tier[pos] = tier
+                sel_len += 1u64
+                while pos > 0u64 && beats(sel_tier[pos], sel_cand[pos].screen_px, sel_cand[pos].node_key, sel_tier[pos - 1], sel_cand[pos - 1].screen_px, sel_cand[pos - 1].node_key) {
+                    let tc = sel_cand[pos - 1]
+                    let tt = sel_tier[pos - 1]
+                    sel_cand[pos - 1] = sel_cand[pos]
+                    sel_tier[pos - 1] = sel_tier[pos]
+                    sel_cand[pos] = tc
+                    sel_tier[pos] = tt
+                    pos -= 1u64
+                }
+            } else {
+                let last = cap - 1u64
+                if beats(tier, cand.screen_px, cand.node_key, sel_tier[last], sel_cand[last].screen_px, sel_cand[last].node_key) {
+                    sel_cand[last] = cand
+                    sel_tier[last] = tier
+                    let pos = last
+                    while pos > 0u64 && beats(sel_tier[pos], sel_cand[pos].screen_px, sel_cand[pos].node_key, sel_tier[pos - 1], sel_cand[pos - 1].screen_px, sel_cand[pos - 1].node_key) {
+                        let tc = sel_cand[pos - 1]
+                        let tt = sel_tier[pos - 1]
+                        sel_cand[pos - 1] = sel_cand[pos]
+                        sel_tier[pos - 1] = sel_tier[pos]
+                        sel_cand[pos] = tc
+                        sel_tier[pos] = tt
+                        pos -= 1u64
+                    }
+                }
+            }
+        }
+
+        // Emit Unmount for any previously active lease not retained in `sel_cand[0..sel_len]`.
+        for prev in pool.active {
+            let kept = for i in 0..sel_len {
+                if sel_cand[i].node_key == prev.node_key {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !kept {
+                out_events.push(LeaseEvent {
+                    kind: .Unmount,
+                    lease_id: prev.lease_id,
+                    node_key: prev.node_key,
+                    x: prev.x,
+                    y: prev.y,
+                    w: prev.w,
+                    h: prev.h,
+                    flags: prev.flags,
+                })
+            }
+        }
+
+        // Build next active list in arena first, emitting Mount or dirty Update events.
+        let next_active = std.slice.new<ActiveLease>(cap, ActiveLease { lease_id: 0u32, node_key: 0u32, x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32, flags: 0u32 })
+        for i in 0..sel_len {
+            let c = sel_cand[i]
+            if find_active_idx(pool.active.view_of(), c.node_key) is .Some(prev_i) {
+                let p = pool.active[prev_i]
+                next_active[i] = ActiveLease {
+                    lease_id: p.lease_id,
+                    node_key: c.node_key,
+                    x: c.x,
+                    y: c.y,
+                    w: c.w,
+                    h: c.h,
+                    flags: c.flags,
+                }
+                let dirty = p.x != c.x || p.y != c.y || p.w != c.w || p.h != c.h || p.flags != c.flags
+                if dirty {
+                    out_events.push(LeaseEvent {
+                        kind: .Update,
+                        lease_id: p.lease_id,
+                        node_key: c.node_key,
+                        x: c.x,
+                        y: c.y,
+                        w: c.w,
+                        h: c.h,
+                        flags: c.flags,
+                    })
+                }
+            } else {
+                let lid = pool.next_lease_id
+                pool.next_lease_id = if lid == std.u32.MAX { 1u32 } else { lid + 1u32 }
+                next_active[i] = ActiveLease {
+                    lease_id: lid,
+                    node_key: c.node_key,
+                    x: c.x,
+                    y: c.y,
+                    w: c.w,
+                    h: c.h,
+                    flags: c.flags,
+                }
+                out_events.push(LeaseEvent {
+                    kind: .Mount,
+                    lease_id: lid,
+                    node_key: c.node_key,
+                    x: c.x,
+                    y: c.y,
+                    w: c.w,
+                    h: c.h,
+                    flags: c.flags,
+                })
+            }
+        }
+
+        // Copy `next_active[0..sel_len]` back into pre-reserved `pool.active`.
+        pool.active.clear()
+        for i in 0..sel_len {
+            pool.active.push(next_active[i])
+        }
+    }
+}

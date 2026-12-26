@@ -1,0 +1,194 @@
+namespace vein.schema
+
+// Compact universal schema types for typed port-graphs.
+// Pure, zero-unsafe, domain-agnostic core vocabulary.
+
+/// Sentinel max_links value representing an unbounded number of incident links.
+pub const UNBOUNDED_LINKS: u16 = std.u16.MAX
+
+/// Compact interned identifier for a registered ValueKind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TypeId {
+    pub raw: u32
+}
+
+pub fn TypeId.new(raw: u32) -> TypeId { TypeId { raw } }
+
+/// Compact identifier for a registered NodeKindSpec.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeKindId {
+    pub raw: u32
+}
+
+pub fn NodeKindId.new(raw: u32) -> NodeKindId { NodeKindId { raw } }
+
+/// Compact identifier for a registered PortSpec.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PortSpecId {
+    pub raw: u32
+}
+
+pub fn PortSpecId.new(raw: u32) -> PortSpecId { PortSpecId { raw } }
+
+/// Compact identifier for a domain profile.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DomainId {
+    pub raw: u32
+}
+
+pub fn DomainId.new(raw: u32) -> DomainId { DomainId { raw } }
+
+/// Directionality of a port pin.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PortDir {
+    In
+    Out
+    InOut
+    BiDir
+}
+
+/// Universal value classification carried across ports.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ValueKind {
+    Signal
+    BitVec(u16)
+    ScalarF64
+    VecF32(u8)
+    Json
+    Stream
+    StateEvent
+    Probability
+    Any
+    Custom(u32)
+}
+
+/// Render-agnostic default shape hint for a node kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShapeHint {
+    Rect
+    RoundedRect
+    Circle
+    Diamond
+    Pill
+    Frame
+    Gate
+    Pin
+    State
+    Custom(u16)
+}
+
+/// Static declaration of a typed port pin.
+@derive(Eq, Show)
+pub struct PortSpec {
+    pub name: str
+    pub dir: PortDir
+    pub value_kind: ValueKind
+    pub min_links: u16 = 0
+    pub max_links: u16 = UNBOUNDED_LINKS
+    pub required: bool = false
+}
+
+/// Static declaration of a node kind and its boundary ports.
+@derive(Eq, Show)
+pub struct NodeKindSpec {
+    pub name: str
+    pub ports: Vec<PortSpecId>
+    pub allows_children: bool = false
+    pub is_subgraph_def: bool = false
+    pub shape_hint: ShapeHint = .Rect
+}
+
+/// Data-driven value conversion rule between two ValueKinds.
+@derive(Copy, Eq, Hash, Show)
+pub struct CoercionRule {
+    pub from_kind: ValueKind
+    pub to_kind: ValueKind
+    pub cost: u16
+    pub implicit: bool
+}
+
+/// Closed structural and semantic constraint algebra.
+@derive(Copy, Eq, Hash, Show)
+pub enum Constraint {
+    Acyclic
+    SingleParent
+    MaxFanIn(u16)
+    MaxFanOut(u16)
+    TypeCompatible
+    BitWidthExact
+    OutgoingProbSumOne
+}
+
+/// Explicit reason a port-to-port connection was rejected.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectError {
+    MissingSourcePort(PortSpecId)
+    MissingTargetPort(PortSpecId)
+    DirectionMismatch { src: PortDir, dst: PortDir }
+    SourceFanOutExceeded { current: u16, max: u16 }
+    TargetFanInExceeded { current: u16, max: u16 }
+    BitWidthMismatch { src_bits: u16, dst_bits: u16 }
+    IncompatibleTypes { src: ValueKind, dst: ValueKind }
+    ExplicitCoercionRequired { rule_idx: u32 }
+}
+
+/// Result of validating a candidate connection between two ports.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectVerdict {
+    Allowed
+    Coerced(u32)
+    Rejected(ConnectError)
+}
+
+/// Explicit reason a parent-child containment relation was rejected.
+@derive(Copy, Eq, Hash, Show)
+pub enum HierarchyError {
+    MissingParentKind(NodeKindId)
+    MissingChildKind(NodeKindId)
+    ParentDisallowsChildren(NodeKindId)
+    MultipleParentsNotAllowed
+    CycleDetected
+}
+
+/// Context describing a candidate child's current hierarchy state.
+@derive(Copy, Eq, Hash, Show)
+pub struct ContainContext {
+    pub child_has_parent: bool = false
+    pub creates_cycle: bool = false
+}
+
+/// Result of validating a parent-child containment relation.
+@derive(Copy, Eq, Hash, Show)
+pub enum HierarchyVerdict {
+    Allowed
+    Rejected(HierarchyError)
+}
+
+/// Explicit error for realized link-count validation on a port.
+@derive(Copy, Eq, Hash, Show)
+pub enum PortLinkError {
+    MissingPort(PortSpecId)
+    RequiredPortUnconnected(PortSpecId)
+    TooFewLinks { current: u16, min: u16 }
+    TooManyLinks { current: u16, max: u16 }
+}
+
+/// Explicit error for outgoing transition probability validation.
+@derive(Copy, Eq, Show)
+pub enum ProbError {
+    InvalidWeight { index: u64 }
+    SumMismatch { sum: f64 }
+}
+
+/// Explicit error for registry self-consistency checks.
+@derive(Copy, Eq, Hash, Show)
+pub enum SchemaError {
+    EmptyDomainName
+    EmptyPortName(PortSpecId)
+    InvalidPortBounds(PortSpecId)
+    EmptyNodeKindName(NodeKindId)
+    DuplicateNodeKindName(NodeKindId)
+    DanglingPortRef { node_kind: NodeKindId, port: PortSpecId }
+    SelfCoercion { rule_idx: u32 }
+    DuplicateCoercion { rule_idx: u32 }
+}

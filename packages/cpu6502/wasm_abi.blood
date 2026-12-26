@@ -1,0 +1,344 @@
+namespace vein.cpu6502
+
+// Freestanding zero-import WebAssembly & C-ABI exports for `vein-cpu6502.wasm`.
+// Uses Blood's `std.hot` generational handles (`u64`) and built-in `blood_alloc`/`blood_free`.
+
+pub const CPU6502_OK: i32 = 0i32
+pub const CPU6502_E_HANDLE: i32 = -1i32
+pub const CPU6502_E_ARG: i32 = -2i32
+pub const CPU6502_E_CAPACITY: i32 = -3i32
+pub const CPU6502_E_EXEC: i32 = -4i32
+
+pub const SUMMARY_BYTES: u64 = 64u64
+pub const LANES_BYTES: u64 = 1024u64
+pub const SITE_STRIDE_BYTES: u64 = 20u64
+pub const SITES_BYTES: u64 = 1280u64
+pub const MAX_STEP_CYCLES: i32 = 10_000i32
+
+pub fn main() -> u8 {
+    0u8
+}
+
+priv fn logic_bit_code(b: vein.exec.LogicBit) -> u8 {
+    match b {
+        .Zero => 0u8
+        .One => 1u8
+        .Z => 2u8
+        .X => 3u8
+    }
+}
+
+/// Create a 64-lane gate-level 6502 CPU fault lab loaded with `program_id` (`0..=2`).
+/// Returns a non-zero generational handle on success, or `0` on invalid argument.
+@export("vein_cpu6502_create")
+pub fn vein_cpu6502_create(program_id: i32) -> u64 {
+    if program_id < 0i32 || program_id > 2i32 {
+        return 0u64
+    }
+    let .Ok(lab) = try Cpu6502FaultLab.new(program_id.to_u8()) else {
+        return 0u64
+    }
+    match std.hot.try_box_new(move lab) {
+        .Ok(h) => h
+        .Err(_l) => 0u64
+    }
+}
+
+/// Destroy a 6502 fault lab handle.
+@export("vein_cpu6502_destroy")
+pub fn vein_cpu6502_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Cpu6502FaultLab>(handle) { CPU6502_OK } else { CPU6502_E_HANDLE }
+}
+
+/// Reset CPU state, clear all faults, and load `program_id` (`0..=2`).
+@export("vein_cpu6502_reset")
+pub fn vein_cpu6502_reset(handle: u64, program_id: i32) -> i32 {
+    if program_id < 0i32 || program_id > 2i32 {
+        return CPU6502_E_ARG
+    }
+    std.hot.try_with_box_mut<Cpu6502FaultLab, i32>(handle) { mut lab =>
+        let r = try lab.reset(program_id.to_u8())
+        if r.is_ok() { CPU6502_OK } else { CPU6502_E_EXEC }
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Inject a fault on `lane` (`1..=63`) at probe `site_idx` (`0..64`) with `kind` (`0..=3`).
+@export("vein_cpu6502_inject_fault")
+pub fn vein_cpu6502_inject_fault(handle: u64, lane: i32, site_idx: i32, kind: i32) -> i32 {
+    if lane < 1i32 || lane >= 64i32 || site_idx < 0i32 || site_idx >= 64i32 || kind < 0i32 || kind > 3i32 {
+        return CPU6502_E_ARG
+    }
+    std.hot.try_with_box_mut<Cpu6502FaultLab, i32>(handle) { mut lab =>
+        let r = try lab.inject_fault(lane.to_u8(), site_idx.to_u16(), kind.to_u8())
+        if r.is_ok() { CPU6502_OK } else { CPU6502_E_EXEC }
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Inject 63 distinct faults across Lanes 1..63 covering all 5 CPU blocks (SA0/SA1/X).
+@export("vein_cpu6502_inject_63_preset")
+pub fn vein_cpu6502_inject_63_preset(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<Cpu6502FaultLab, i32>(handle) { mut lab =>
+        let r = try lab.inject_63_preset()
+        if r.is_ok() { CPU6502_OK } else { CPU6502_E_EXEC }
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Clear all active faults across Lanes 1..63.
+@export("vein_cpu6502_clear_faults")
+pub fn vein_cpu6502_clear_faults(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<Cpu6502FaultLab, i32>(handle) { mut lab =>
+        let r = try lab.clear_faults()
+        if r.is_ok() { CPU6502_OK } else { CPU6502_E_EXEC }
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Advance all 64 parallel CPU fault universes by `cycles` (`0..=10000`) rising clock edges.
+@export("vein_cpu6502_step")
+pub fn vein_cpu6502_step(handle: u64, cycles: i32) -> i32 {
+    if cycles < 0i32 || cycles > MAX_STEP_CYCLES {
+        return CPU6502_E_ARG
+    }
+    std.hot.try_with_box_mut<Cpu6502FaultLab, i32>(handle) { mut lab =>
+        for _ in 0u64..cycles.to_u64() {
+            let r = try lab.step_cycle()
+            if r.is_err() {
+                return CPU6502_E_EXEC
+            }
+        }
+        CPU6502_OK
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Return total logic gates + flip-flops in the synthesized CPU (`0` on bad handle).
+@export("vein_cpu6502_gate_count")
+pub fn vein_cpu6502_gate_count(handle: u64) -> u32 {
+    std.hot.try_with_box<Cpu6502FaultLab, u32>(handle) { lab => lab.gate_count() } ?? 0u32
+}
+
+/// Return total fault-injectable datapath probe sites (`64`, or `0` on bad handle).
+@export("vein_cpu6502_site_count")
+pub fn vein_cpu6502_site_count(handle: u64) -> u32 {
+    std.hot.try_with_box<Cpu6502FaultLab, u32>(handle) { lab => lab.site_count() } ?? 0u32
+}
+
+/// Write packed 64-byte summary telemetry into `out` and return `64` (or negative error code).
+@export("vein_cpu6502_read_summary")
+pub fn vein_cpu6502_read_summary(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < SUMMARY_BYTES {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<Cpu6502FaultLab, i32>(handle) { lab =>
+        let cyc = lab.cycle()
+        let det = lab.detected_mask()
+        let sil = lab.silent_mask()
+        let xmk = lab.x_corrupted_mask()
+        for b in 0u64..8u64 {
+            let sh = b * 8u64
+            out[b] = ((cyc >> sh) & 0xFFu64).to_u8()
+            out[8u64 + b] = ((det >> sh) & 0xFFu64).to_u8()
+            out[16u64 + b] = ((sil >> sh) & 0xFFu64).to_u8()
+            out[24u64 + b] = ((xmk >> sh) & 0xFFu64).to_u8()
+        }
+        let gc = lab.gate_count()
+        let sc = lab.site_count()
+        let ml = lab.max_level()
+        for b in 0u64..4u64 {
+            let sh = (b * 8u64).to_u32()
+            out[32u64 + b] = ((gc >> sh) & 0xFFu32).to_u8()
+            out[36u64 + b] = ((sc >> sh) & 0xFFu32).to_u8()
+            out[40u64 + b] = ((ml >> sh) & 0xFFu32).to_u8()
+        }
+        let g = lab.lane_snapshot(0u64)
+        let pc_idx = (g.pc & 0x3Fu8).to_u64()
+        let pc1_idx = ((g.pc.to_u64() + 1u64) & 0x3Fu64)
+        out[44] = lab.program_id()
+        out[45] = g.a
+        out[46] = g.x
+        out[47] = g.y
+        out[48] = g.pc
+        out[49] = g.flags
+        out[50] = lab.rom_byte(pc_idx)
+        out[51] = lab.rom_byte(pc1_idx)
+        for r in 0u64..8u64 {
+            out[52u64 + r] = lab.lane_zp_row(0u64, r)
+        }
+        out[60] = lab.active_fault_count()
+        out[61] = lab.detected_count()
+        out[62] = lab.x_corrupted_count()
+        out[63] = 0u8
+        SUMMARY_BYTES.to_i32()
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Write packed 1,024-byte (64 lanes x 16 bytes) per-universe state into `out`.
+@export("vein_cpu6502_read_lanes")
+pub fn vein_cpu6502_read_lanes(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < LANES_BYTES {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<Cpu6502FaultLab, i32>(handle) { lab =>
+        for lane in 0u64..64u64 {
+            let base = lane * 16u64
+            let snap = lab.lane_snapshot(lane)
+            out[base] = snap.a
+            out[base + 1u64] = snap.x
+            out[base + 2u64] = snap.y
+            out[base + 3u64] = snap.pc
+            out[base + 4u64] = snap.flags
+            out[base + 5u64] = snap.status
+            out[base + 6u64] = snap.fault_site
+            out[base + 7u64] = snap.fault_kind
+            for r in 0u64..8u64 {
+                out[base + 8u64 + r] = lab.lane_zp_row(lane, r)
+            }
+        }
+        LANES_BYTES.to_i32()
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Write packed 1,280-byte (64 sites x 20 bytes) live 4-state probe telemetry into `out`.
+@export("vein_cpu6502_read_sites")
+pub fn vein_cpu6502_read_sites(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < SITES_BYTES {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<Cpu6502FaultLab, i32>(handle) { lab =>
+        for s in 0u64..64u64 {
+            let base = s * SITE_STRIDE_BYTES
+            let .Ok(v) = try lab.site_value(s) else {
+                return CPU6502_E_EXEC
+            }
+            out[base] = lab.site_block(s)
+            out[base + 1u64] = lab.site_bit_index(s)
+            out[base + 2u64] = logic_bit_code(v.lane(0u64))
+            out[base + 3u64] = lab.site_faulted_lanes(s)
+            for b in 0u64..8u64 {
+                let sh = b * 8u64
+                out[base + 4u64 + b] = ((v.val >> sh) & 0xFFu64).to_u8()
+                out[base + 12u64 + b] = ((v.unk >> sh) & 0xFFu64).to_u8()
+            }
+        }
+        SITES_BYTES.to_i32()
+    } ?? CPU6502_E_HANDLE
+}
+
+/// Return instruction byte length (`1`, `2`, or `3`) for a 6502 opcode byte (for UI disassembly).
+@export("vein_cpu6502_opcode_len")
+pub fn vein_cpu6502_opcode_len(op: i32) -> i32 {
+    if op < 0i32 || op > 255i32 {
+        return CPU6502_E_ARG
+    }
+    opcode_len(op.to_u8()).to_i32()
+}
+
+/// Run a live cycle-for-cycle Lane 0 gate CPU vs behavioral Oracle6502 parity audit.
+/// Returns `0` (`CPU6502_OK`) if every register, flag, and all 16 ZP bytes match on every cycle.
+@export("vein_cpu6502_verify_oracle")
+pub fn vein_cpu6502_verify_oracle(program_id: i32, cycles: i32) -> i32 {
+    if program_id < 0i32 || program_id > 2i32 || cycles < 0i32 || cycles > MAX_STEP_CYCLES {
+        return CPU6502_E_ARG
+    }
+    let .Ok(rom) = try demo_rom(program_id.to_u8()) else { return CPU6502_E_ARG }
+    let .Ok(lab) = try Cpu6502FaultLab.from_rom(rom) else { return CPU6502_E_EXEC }
+    let oracle = Oracle6502.new(rom)
+    for _ in 0u64..cycles.to_u64() {
+        let s = lab.lane_snapshot(0u64)
+        if s.a != oracle.a || s.x != oracle.x || s.y != oracle.y
+            || s.pc != oracle.pc || s.flags != oracle.flags_byte()
+        {
+            return CPU6502_E_EXEC
+        }
+        for addr in 0u64..16u64 {
+            let .Ok(zv) = try lab.read_lane_zp(0u64, addr) else { return CPU6502_E_EXEC }
+            let .Some(b) = zv else { return CPU6502_E_EXEC }
+            if b != oracle.zp[addr] {
+                return CPU6502_E_EXEC
+            }
+        }
+        if (try lab.step_cycle()).is_err() {
+            return CPU6502_E_EXEC
+        }
+        oracle.step()
+    }
+    CPU6502_OK
+}
+
+/// Copy the active 64-byte ROM into `out` and return `64` (for live UI disassembly).
+@export("vein_cpu6502_read_rom")
+pub fn vein_cpu6502_read_rom(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < ROM_SIZE {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<Cpu6502FaultLab, i32>(handle) { lab =>
+        for i in 0u64..ROM_SIZE {
+            out[i] = lab.rom_byte(i)
+        }
+        ROM_SIZE.to_i32()
+    } ?? CPU6502_E_HANDLE
+}
+
+// ============================================================================
+// Pure-Blood DOOM Raycaster CPU + Gate-Level ALU + CMOS Transistor Exports
+// ============================================================================
+
+@export("vein_cpu6502_doom_create")
+pub fn vein_cpu6502_doom_create() -> u64 {
+    let cpu = DoomCpu.new()
+    match std.hot.try_box_new(move cpu) {
+        .Ok(h) => h
+        .Err(_c) => 0u64
+    }
+}
+
+@export("vein_cpu6502_doom_destroy")
+pub fn vein_cpu6502_doom_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<DoomCpu>(handle) { CPU6502_OK } else { CPU6502_E_HANDLE }
+}
+
+@export("vein_cpu6502_doom_step")
+pub fn vein_cpu6502_doom_step(handle: u64, input_mask: i32, fault_mode: i32) -> i32 {
+    if fault_mode < 0i32 || fault_mode > 3i32 { return CPU6502_E_ARG }
+    std.hot.try_with_box_mut<DoomCpu, i32>(handle) { mut cpu =>
+        cpu.step_frame(input_mask.to_u32(), fault_mode.to_u8())
+        CPU6502_OK
+    } ?? CPU6502_E_HANDLE
+}
+
+@export("vein_cpu6502_doom_read_vram")
+pub fn vein_cpu6502_doom_read_vram(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < DOOM_VRAM_BYTES {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<DoomCpu, i32>(handle) { cpu =>
+        for i in 0u64..DOOM_VRAM_BYTES {
+            out[i] = cpu.vram_byte(i)
+        }
+        DOOM_VRAM_BYTES.to_i32()
+    } ?? CPU6502_E_HANDLE
+}
+
+@export("vein_cpu6502_doom_read_badapple")
+pub fn vein_cpu6502_doom_read_badapple(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < BADAPPLE_VRAM_BYTES {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<DoomCpu, i32>(handle) { cpu =>
+        for i in 0u64..BADAPPLE_VRAM_BYTES {
+            out[i] = cpu.badapple_byte(i)
+        }
+        BADAPPLE_VRAM_BYTES.to_i32()
+    } ?? CPU6502_E_HANDLE
+}
+
+@export("vein_cpu6502_doom_read_telemetry")
+pub fn vein_cpu6502_doom_read_telemetry(handle: u64, mut out: [u8]) -> i32 {
+    if out.len() < DOOM_TELEMETRY_BYTES {
+        return CPU6502_E_CAPACITY
+    }
+    std.hot.try_with_box<DoomCpu, i32>(handle) { cpu =>
+        for i in 0u64..DOOM_TELEMETRY_BYTES {
+            out[i] = cpu.telemetry_byte(i)
+        }
+        DOOM_TELEMETRY_BYTES.to_i32()
+    } ?? CPU6502_E_HANDLE
+}

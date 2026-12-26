@@ -1,0 +1,767 @@
+// View-dependent fractal LOD cut solver with f64 frustum culling, floating-origin
+// f64 -> f32 rebasing, continuous crossfade alpha, hydration requests, and hard budgets.
+
+/// Double-precision world camera with physical pixel viewport dimensions.
+@derive(Copy, Eq, Show)
+pub struct Camera64 {
+    pub cx: f64
+    pub cy: f64
+    pub zoom: f64
+    pub viewport_w: f32
+    pub viewport_h: f32
+}
+
+/// Construct a `Camera64`.
+pub fn Camera64.new(cx: f64, cy: f64, zoom: f64, viewport_w: f32, viewport_h: f32) -> Camera64 {
+    Camera64 { cx, cy, zoom, viewport_w, viewport_h }
+}
+
+/// Exact world-space `Aabb64` covered by the camera viewport (empty if camera parameters are invalid).
+pub fn Camera64.frustum(cam: Camera64) -> Aabb64 {
+    if !std.f64.is_finite(cam.cx)
+        || !std.f64.is_finite(cam.cy)
+        || !std.f64.is_finite(cam.zoom)
+        || cam.zoom <= 0.0
+        || !std.f32.is_finite(cam.viewport_w)
+        || !std.f32.is_finite(cam.viewport_h)
+        || cam.viewport_w <= 0.0f32
+        || cam.viewport_h <= 0.0f32
+    {
+        return Aabb64.empty()
+    }
+    let half_w = (cam.viewport_w.to_f64() * 0.5) / cam.zoom
+    let half_h = (cam.viewport_h.to_f64() * 0.5) / cam.zoom
+    Aabb64.new(cam.cx - half_w, cam.cy - half_h, cam.cx + half_w, cam.cy + half_h)
+}
+
+/// Screen-space LOD expansion, crossfade, and primitive budget parameters.
+@derive(Copy, Eq, Show)
+pub struct LodPolicy {
+    pub expand_px: f32
+    pub fade_band_px: f32
+    pub max_primitives: u32
+}
+
+/// Construct a `LodPolicy`.
+pub fn LodPolicy.new(expand_px: f32, fade_band_px: f32, max_primitives: u32) -> LodPolicy {
+    LodPolicy { expand_px, fade_band_px, max_primitives }
+}
+
+/// Camera-local renderable item emitted by `compute_lod_cut`.
+@derive(Copy, Eq, Show)
+pub struct LodRenderItem {
+    pub cluster_id: u32
+    pub local_bounds: Aabb32
+    pub screen_px: f32
+    pub alpha: f32
+    pub total_nodes: u32
+    pub total_edges: u32
+    pub proxy_color: u32
+    pub depth: u16
+    pub is_proxy: bool
+}
+
+/// Convert a camera-local `LodRenderItem` bounds into a `SpatialBox` for screen-space picking.
+@inline(always)
+pub fn LodRenderItem.as_spatial_box(item: LodRenderItem) -> SpatialBox {
+    SpatialBox.new(
+        item.local_bounds.min_x,
+        item.local_bounds.min_y,
+        item.local_bounds.max_x,
+        item.local_bounds.max_y,
+    )
+}
+
+/// Camera-local aggregated bus edge item emitted by `compute_lod_cut`.
+@derive(Copy, Eq, Show)
+pub struct LodBusItem {
+    pub src_cluster: u32
+    pub dst_cluster: u32
+    pub src_pos: Vec2f
+    pub dst_pos: Vec2f
+    pub wire_count: u32
+    pub signal_bits: u32
+    pub width_hint: f32
+    pub alpha: f32
+}
+
+@inline(always)
+priv fn projected_px(b: Aabb64, zoom: f64) -> f64 {
+    let w = b.width() * zoom
+    let h = b.height() * zoom
+    if w > h { w } else { h }
+}
+
+@inline(always)
+priv fn heap_higher(err_a: f64, id_a: u32, err_b: f64, id_b: u32) -> bool {
+    err_a > err_b || (err_a == err_b && id_a < id_b)
+}
+
+@inline(always)
+priv fn heap_push(mut ids: [u32], mut errs: [f64], len: u64, id: u32, err: f64) -> u64 {
+    let i = len
+    ids[i] = id
+    errs[i] = err
+    while i > 0u64 {
+        let p = (i - 1u64) >> 1u64
+        if heap_higher(errs[i], ids[i], errs[p], ids[p]) {
+            let tid = ids[p]
+            let te = errs[p]
+            ids[p] = ids[i]
+            errs[p] = errs[i]
+            ids[i] = tid
+            errs[i] = te
+            i = p
+        } else {
+            break
+        }
+    }
+    len + 1u64
+}
+
+@inline(always)
+priv fn heap_pop(mut ids: [u32], mut errs: [f64], len: u64) -> (u32, f64, u64) {
+    let top_id = ids[0]
+    let top_err = errs[0]
+    let n = len - 1u64
+    if n == 0u64 {
+        return (top_id, top_err, 0u64)
+    }
+    ids[0] = ids[n]
+    errs[0] = errs[n]
+    let i: u64 = 0u64
+    while true {
+        let l = (i << 1u64) + 1u64
+        if l >= n {
+            break
+        }
+        let r = l + 1u64
+        let best = if r < n && heap_higher(errs[r], ids[r], errs[l], ids[l]) { r } else { l }
+        if heap_higher(errs[best], ids[best], errs[i], ids[i]) {
+            let tid = ids[i]
+            let te = errs[i]
+            ids[i] = ids[best]
+            errs[i] = errs[best]
+            ids[best] = tid
+            errs[best] = te
+            i = best
+        } else {
+            break
+        }
+    }
+    (top_id, top_err, n)
+}
+
+@inline(always)
+priv fn heap_push_a(
+    mut ids: [u32],
+    mut errs: [f64],
+    mut alphas: [f32],
+    len: u64,
+    id: u32,
+    err: f64,
+    a: f32,
+) -> u64 {
+    let i = len
+    ids[i] = id
+    errs[i] = err
+    alphas[i] = a
+    while i > 0u64 {
+        let p = (i - 1u64) >> 1u64
+        if heap_higher(errs[i], ids[i], errs[p], ids[p]) {
+            let tid = ids[p]
+            let te = errs[p]
+            let ta = alphas[p]
+            ids[p] = ids[i]
+            errs[p] = errs[i]
+            alphas[p] = alphas[i]
+            ids[i] = tid
+            errs[i] = te
+            alphas[i] = ta
+            i = p
+        } else {
+            break
+        }
+    }
+    len + 1u64
+}
+
+@inline(always)
+priv fn heap_pop_a(
+    mut ids: [u32],
+    mut errs: [f64],
+    mut alphas: [f32],
+    len: u64,
+) -> (u32, f64, f32, u64) {
+    let top_id = ids[0]
+    let top_err = errs[0]
+    let top_a = alphas[0]
+    let n = len - 1u64
+    if n == 0u64 {
+        return (top_id, top_err, top_a, 0u64)
+    }
+    ids[0] = ids[n]
+    errs[0] = errs[n]
+    alphas[0] = alphas[n]
+    let i: u64 = 0u64
+    while true {
+        let l = (i << 1u64) + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let best = if r < n && heap_higher(errs[r], ids[r], errs[l], ids[l]) { r } else { l }
+        if heap_higher(errs[best], ids[best], errs[i], ids[i]) {
+            let tid = ids[i]
+            let te = errs[i]
+            let ta = alphas[i]
+            ids[i] = ids[best]
+            errs[i] = errs[best]
+            alphas[i] = alphas[best]
+            ids[best] = tid
+            errs[best] = te
+            alphas[best] = ta
+            i = best
+        } else {
+            break
+        }
+    }
+    (top_id, top_err, top_a, n)
+}
+
+priv fn sift_down_done(mut ids: [u32], mut alphas: [f32], start: u64, count: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < count {
+        let child = root * 2u64 + 1u64
+        let best = root
+        if ids[best] < ids[child] { best = child }
+        if child + 1u64 < count && ids[best] < ids[child + 1u64] { best = child + 1u64 }
+        if best == root { return }
+        let tid = ids[root]
+        let ta = alphas[root]
+        ids[root] = ids[best]
+        alphas[root] = alphas[best]
+        ids[best] = tid
+        alphas[best] = ta
+        root = best
+    }
+}
+
+/// Zero-alloc in-place heapsort by `cluster_id` ascending on `0..count` (`O(budget log budget)`).
+priv fn sort_done_by_id(mut ids: [u32], mut alphas: [f32], count: u64) {
+    if count <= 1u64 { return }
+    let start = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_done(mut ids, mut alphas, start, count)
+    }
+    let end = count
+    while end > 1u64 {
+        end -= 1u64
+        let tid = ids[end]
+        let ta = alphas[end]
+        ids[end] = ids[0]
+        alphas[end] = alphas[0]
+        ids[0] = tid
+        alphas[0] = ta
+        sift_down_done(mut ids, mut alphas, 0u64, end)
+    }
+}
+
+/// Solve the view-dependent fractal LOD cut into caller-owned pre-reserved buffers.
+/// Uses O(budget) Arena scratch & O(visited) emit when `buses` is empty (avoiding O(N) scans at 1M+ nodes),
+/// preserving exact f64 frustum culling, floating-origin f64 -> f32 rebasing, continuous crossfade,
+/// largest-error-first `max_primitives` budgeting, hydration requests, and 0 steady-state heap allocations.
+pub fn compute_lod_cut(
+    tree: LodTree,
+    cam: Camera64,
+    policy: LodPolicy,
+    mut out_items: Vec<LodRenderItem>,
+    mut out_buses: Vec<LodBusItem>,
+    mut out_hydrate: Vec<u32>,
+) {
+    out_items.clear()
+    out_buses.clear()
+    out_hydrate.clear()
+
+    let n = tree.clusters.bounds.len()
+    let frustum = cam.frustum()
+    if n == 0u64 || policy.max_primitives == 0u32 || frustum.is_empty() {
+        return
+    }
+
+    let bounds_col: [Aabb64] = tree.clusters.bounds.view_of()
+    let first_col: [u32] = tree.clusters.first_child.view_of()
+    let count_col: [u32] = tree.clusters.child_count.view_of()
+    let nodes_col: [u32] = tree.clusters.total_nodes.view_of()
+    let edges_col: [u32] = tree.clusters.total_edges.view_of()
+    let color_col: [u32] = tree.clusters.proxy_color.view_of()
+    let depth_col: [u16] = tree.clusters.depth.view_of()
+    let hyd_col: [HydrationState] = tree.clusters.hydration.view_of()
+    let children: [u32] = tree.child_ids.view_of()
+    let roots: [u32] = tree.roots.view_of()
+    let buses: [BusProxy] = tree.buses.view_of()
+
+    let expand_px64 = if policy.expand_px > 0.0f32 { policy.expand_px.to_f64() } else { 0.0 }
+    let fade_band64 = if policy.fade_band_px > 0.0f32 { policy.fade_band_px.to_f64() } else { 0.0 }
+    let origin = Vec2d.new(cam.cx, cam.cy)
+    let budget64 = policy.max_primitives.to_u64()
+
+    // Fast O(budget) Arena path when no cross-cluster bus proxies require per-cluster state lookup.
+    if buses.is_empty() {
+        provide { std.mem.Arena } {
+            let heap_ids: [u32] = std.slice.new<u32>(budget64, 0u32)
+            let heap_err: [f64] = std.slice.new<f64>(budget64, 0.0)
+            let heap_alpha: [f32] = std.slice.new<f32>(budget64, 0.0f32)
+            let heap_len: u64 = 0u64
+
+            let done_ids: [u32] = std.slice.new<u32>(budget64, 0u32)
+            let done_alpha: [f32] = std.slice.new<f32>(budget64, 0.0f32)
+            let done_len: u64 = 0u64
+
+            let r_ids: [u32] = std.slice.new<u32>(roots.len(), 0u32)
+            let r_err: [f64] = std.slice.new<f64>(roots.len(), 0.0)
+            let r_len: u64 = 0u64
+            for ri in 0u64..roots.len() {
+                let rid = roots[ri]
+                let b = bounds_col[rid.to_u64()]
+                if frustum.intersects(b) {
+                    r_len = heap_push(mut r_ids, mut r_err, r_len, rid, projected_px(b, cam.zoom))
+                }
+            }
+
+            let active_count: u32 = 0u32
+            while r_len > 0u64 && active_count < policy.max_primitives {
+                let (rid, px, next_r) = heap_pop(mut r_ids, mut r_err, r_len)
+                r_len = next_r
+                active_count += 1u32
+                let ri = rid.to_u64()
+                if count_col[ri] > 0u32 && px > expand_px64 {
+                    heap_len = heap_push_a(mut heap_ids, mut heap_err, mut heap_alpha, heap_len, rid, px, 1.0f32)
+                } else {
+                    done_ids[done_len] = rid
+                    done_alpha[done_len] = 1.0f32
+                    done_len += 1u64
+                }
+            }
+
+            while heap_len > 0u64 {
+                let (cid, px, parent_alpha, next_len) = heap_pop_a(mut heap_ids, mut heap_err, mut heap_alpha, heap_len)
+                heap_len = next_len
+                let ci = cid.to_u64()
+
+                if hyd_col[ci] != HydrationState.Hydrated {
+                    out_hydrate.push(cid)
+                    done_ids[done_len] = cid
+                    done_alpha[done_len] = parent_alpha
+                    done_len += 1u64
+                    continue
+                }
+
+                let t: f32 = if fade_band64 > 0.0 {
+                    std.f32.clamp(((px - expand_px64) / fade_band64).to_f32(), 0.0f32, 1.0f32)
+                } else {
+                    1.0f32
+                }
+                if fade_band64 > 0.0 && t <= 0.0f32 {
+                    done_ids[done_len] = cid
+                    done_alpha[done_len] = parent_alpha
+                    done_len += 1u64
+                    continue
+                }
+
+                let fc = first_col[ci].to_u64()
+                let cc = count_col[ci].to_u64()
+                let vis_children: u32 = 0u32
+                for k in 0u64..cc {
+                    let ch = children[fc + k]
+                    if frustum.intersects(bounds_col[ch.to_u64()]) {
+                        vis_children += 1u32
+                    }
+                }
+
+                let fade_parent_alpha = (1.0f32 - t) * parent_alpha
+                let fade_child_alpha = t * parent_alpha
+                let want_crossfade = fade_band64 > 0.0
+                    && t < 1.0f32
+                    && fade_parent_alpha > 0.0f32
+                    && fade_child_alpha > 0.0f32
+                    && vis_children > 0u32
+                    && active_count + vis_children <= policy.max_primitives
+                let can_replace = active_count - 1u32 + vis_children <= policy.max_primitives
+                if !want_crossfade && !can_replace {
+                    done_ids[done_len] = cid
+                    done_alpha[done_len] = parent_alpha
+                    done_len += 1u64
+                    continue
+                }
+
+                let child_alpha: f32 = if want_crossfade {
+                    done_ids[done_len] = cid
+                    done_alpha[done_len] = fade_parent_alpha
+                    done_len += 1u64
+                    active_count += vis_children
+                    fade_child_alpha
+                } else {
+                    active_count = active_count - 1u32 + vis_children
+                    parent_alpha
+                }
+
+                for k in 0u64..cc {
+                    let ch = children[fc + k]
+                    let chi = ch.to_u64()
+                    let cb = bounds_col[chi]
+                    if !frustum.intersects(cb) {
+                        continue
+                    }
+                    let cpx = projected_px(cb, cam.zoom)
+                    if count_col[chi] > 0u32 && cpx > expand_px64 {
+                        heap_len = heap_push_a(mut heap_ids, mut heap_err, mut heap_alpha, heap_len, ch, cpx, child_alpha)
+                    } else {
+                        done_ids[done_len] = ch
+                        done_alpha[done_len] = child_alpha
+                        done_len += 1u64
+                    }
+                }
+            }
+
+            // Preserve deterministic cluster-id ascending output order in O(budget log budget).
+            sort_done_by_id(mut done_ids, mut done_alpha, done_len)
+            for k in 0u64..done_len {
+                let id = done_ids[k]
+                let i = id.to_u64()
+                let b = bounds_col[i]
+                out_items.push(LodRenderItem {
+                    cluster_id: id,
+                    local_bounds: rebase_aabb(b, origin, cam.zoom),
+                    screen_px: projected_px(b, cam.zoom).to_f32(),
+                    alpha: done_alpha[k],
+                    total_nodes: nodes_col[i],
+                    total_edges: edges_col[i],
+                    proxy_color: color_col[i],
+                    depth: depth_col[i],
+                    is_proxy: count_col[i] > 0u32,
+                })
+            }
+        }
+        return
+    }
+
+    // Full path with cross-cluster bus proxies (still bounds heap arrays to O(budget)).
+    provide { std.mem.Arena } {
+        // state: 0=inactive, 1=active cut item, 2=fading-out proxy, 3=expanded & retired
+        let state: [u8] = std.slice.new<u8>(n, 0u8)
+        let alpha: [f32] = std.slice.new<f32>(n, 0.0f32)
+        let heap_ids: [u32] = std.slice.new<u32>(budget64, 0u32)
+        let heap_err: [f64] = std.slice.new<f64>(budget64, 0.0)
+        let heap_len: u64 = 0u64
+
+        let r_ids: [u32] = std.slice.new<u32>(roots.len(), 0u32)
+        let r_err: [f64] = std.slice.new<f64>(roots.len(), 0.0)
+        let r_len: u64 = 0u64
+        for ri in 0u64..roots.len() {
+            let rid = roots[ri]
+            let b = bounds_col[rid.to_u64()]
+            if frustum.intersects(b) {
+                r_len = heap_push(mut r_ids, mut r_err, r_len, rid, projected_px(b, cam.zoom))
+            }
+        }
+
+        let active_count: u32 = 0u32
+        while r_len > 0u64 && active_count < policy.max_primitives {
+            let (rid, px, next_r) = heap_pop(mut r_ids, mut r_err, r_len)
+            r_len = next_r
+            let ri = rid.to_u64()
+            state[ri] = 1u8
+            alpha[ri] = 1.0f32
+            active_count += 1u32
+            if count_col[ri] > 0u32 && px > expand_px64 {
+                heap_len = heap_push(mut heap_ids, mut heap_err, heap_len, rid, px)
+            }
+        }
+
+        while heap_len > 0u64 {
+            let (cid, px, next_len) = heap_pop(mut heap_ids, mut heap_err, heap_len)
+            heap_len = next_len
+            let ci = cid.to_u64()
+
+            if hyd_col[ci] != HydrationState.Hydrated {
+                out_hydrate.push(cid)
+                continue
+            }
+
+            let t: f32 = if fade_band64 > 0.0 {
+                std.f32.clamp(((px - expand_px64) / fade_band64).to_f32(), 0.0f32, 1.0f32)
+            } else {
+                1.0f32
+            }
+            if fade_band64 > 0.0 && t <= 0.0f32 {
+                continue
+            }
+
+            let fc = first_col[ci].to_u64()
+            let cc = count_col[ci].to_u64()
+            let vis_children: u32 = 0u32
+            for k in 0u64..cc {
+                let ch = children[fc + k]
+                if frustum.intersects(bounds_col[ch.to_u64()]) {
+                    vis_children += 1u32
+                }
+            }
+
+            let parent_alpha = alpha[ci]
+            let fade_parent_alpha = (1.0f32 - t) * parent_alpha
+            let fade_child_alpha = t * parent_alpha
+            let want_crossfade = fade_band64 > 0.0
+                && t < 1.0f32
+                && fade_parent_alpha > 0.0f32
+                && fade_child_alpha > 0.0f32
+                && vis_children > 0u32
+                && active_count + vis_children <= policy.max_primitives
+            let can_replace = active_count - 1u32 + vis_children <= policy.max_primitives
+            if !want_crossfade && !can_replace {
+                continue
+            }
+
+            let child_alpha: f32 = if want_crossfade {
+                state[ci] = 2u8
+                alpha[ci] = fade_parent_alpha
+                active_count += vis_children
+                fade_child_alpha
+            } else {
+                state[ci] = 3u8
+                alpha[ci] = 0.0f32
+                active_count = active_count - 1u32 + vis_children
+                parent_alpha
+            }
+
+            for k in 0u64..cc {
+                let ch = children[fc + k]
+                let chi = ch.to_u64()
+                let cb = bounds_col[chi]
+                if !frustum.intersects(cb) {
+                    continue
+                }
+                state[chi] = 1u8
+                alpha[chi] = child_alpha
+                let cpx = projected_px(cb, cam.zoom)
+                if count_col[chi] > 0u32 && cpx > expand_px64 {
+                    heap_len = heap_push(mut heap_ids, mut heap_err, heap_len, ch, cpx)
+                }
+            }
+        }
+
+        for i in 0u64..n {
+            if state[i] == 1u8 || state[i] == 2u8 {
+                let b = bounds_col[i]
+                out_items.push(LodRenderItem {
+                    cluster_id: i.to_u32(),
+                    local_bounds: rebase_aabb(b, origin, cam.zoom),
+                    screen_px: projected_px(b, cam.zoom).to_f32(),
+                    alpha: alpha[i],
+                    total_nodes: nodes_col[i],
+                    total_edges: edges_col[i],
+                    proxy_color: color_col[i],
+                    depth: depth_col[i],
+                    is_proxy: count_col[i] > 0u32,
+                })
+            }
+        }
+
+        for bi in 0u64..buses.len() {
+            let bus = buses[bi]
+            let si = bus.src_cluster.to_u64()
+            let di = bus.dst_cluster.to_u64()
+            let a_src = alpha[si]
+            let a_dst = alpha[di]
+            if a_src <= 0.0f32 && a_dst <= 0.0f32 {
+                continue
+            }
+            let sb = bounds_col[si]
+            let db = bounds_col[di]
+            let sc = sb.center()
+            let dc = db.center()
+            let bus_alpha: f32 = if a_src > 0.0f32 && a_dst > 0.0f32 {
+                std.f32.min(a_src, a_dst)
+            } else if a_src > 0.0f32 && state[di] == 0u8 && !frustum.intersects(db) && frustum.intersects(Aabb64.from_points(sc, dc)) {
+                a_src
+            } else if a_dst > 0.0f32 && state[si] == 0u8 && !frustum.intersects(sb) && frustum.intersects(Aabb64.from_points(sc, dc)) {
+                a_dst
+            } else {
+                0.0f32
+            }
+            if bus_alpha > 0.0f32 {
+                out_buses.push(LodBusItem {
+                    src_cluster: bus.src_cluster,
+                    dst_cluster: bus.dst_cluster,
+                    src_pos: rebase_point(sc, origin, cam.zoom),
+                    dst_pos: rebase_point(dc, origin, cam.zoom),
+                    wire_count: bus.wire_count,
+                    signal_bits: bus.signal_bits,
+                    width_hint: bus.width_hint,
+                    alpha: bus_alpha,
+                })
+            }
+        }
+    }
+}
+
+/// Telemetry returned by `compute_lod_cut_monotone` proving early-out subtree pruning.
+@derive(Copy, Eq, Show)
+pub struct MonotoneCutStats {
+    pub visited_clusters: u32
+    pub pruned_subtrees: u32
+    pub emitted_items: u32
+}
+
+/// Monotone-error LOD cut using `subtree_max_error` early-out pruning in O(visited) time & Arena space
+/// (never scans or allocates O(total_clusters) arrays!). Zero heap allocations when outputs are pre-reserved.
+pub fn compute_lod_cut_monotone(
+    tree: LodTree,
+    cam: Camera64,
+    policy: LodPolicy,
+    mut out_items: Vec<LodRenderItem>,
+    mut out_hydrate: Vec<u32>,
+) -> MonotoneCutStats {
+    out_items.clear()
+    out_hydrate.clear()
+
+    let n = tree.clusters.bounds.len()
+    let frustum = cam.frustum()
+    if n == 0u64 || policy.max_primitives == 0u32 || frustum.is_empty() {
+        return MonotoneCutStats { visited_clusters: 0u32, pruned_subtrees: 0u32, emitted_items: 0u32 }
+    }
+
+    let bounds_col: [Aabb64] = tree.clusters.bounds.view_of()
+    let first_col: [u32] = tree.clusters.first_child.view_of()
+    let count_col: [u32] = tree.clusters.child_count.view_of()
+    let nodes_col: [u32] = tree.clusters.total_nodes.view_of()
+    let edges_col: [u32] = tree.clusters.total_edges.view_of()
+    let color_col: [u32] = tree.clusters.proxy_color.view_of()
+    let depth_col: [u16] = tree.clusters.depth.view_of()
+    let hyd_col: [HydrationState] = tree.clusters.hydration.view_of()
+    let sub_err_col: [f64] = tree.subtree_max_error.view_of()
+    let children: [u32] = tree.child_ids.view_of()
+    let roots: [u32] = tree.roots.view_of()
+
+    let expand_px64 = if policy.expand_px > 0.0f32 { policy.expand_px.to_f64() } else { 0.0 }
+    let origin = Vec2d.new(cam.cx, cam.cy)
+    let budget = policy.max_primitives
+    let cap = budget.to_u64()
+    let visited: u32 = 0u32
+    let pruned: u32 = 0u32
+
+    provide { std.mem.Arena } {
+        // Bounded heap over active expandable cut nodes (capacity == budget, NOT total N!).
+        let heap_ids: [u32] = std.slice.new<u32>(cap, 0u32)
+        let heap_err: [f64] = std.slice.new<f64>(cap, 0.0)
+        let heap_len: u64 = 0u64
+
+        // Finalized cut items that will not expand further (pruned subtrees, leaves, unloaded proxies, budget stop).
+        let done_ids: [u32] = std.slice.new<u32>(cap, 0u32)
+        let done_len: u64 = 0u64
+
+        // Seed visible roots, prioritizing largest subtree_max_error if roots exceed budget.
+        let r_ids: [u32] = std.slice.new<u32>(roots.len(), 0u32)
+        let r_err: [f64] = std.slice.new<f64>(roots.len(), 0.0)
+        let r_len: u64 = 0u64
+        for ri in 0u64..roots.len() {
+            let rid = roots[ri]
+            visited += 1u32
+            let b = bounds_col[rid.to_u64()]
+            if !frustum.intersects(b) {
+                pruned += 1u32
+                continue
+            }
+            let screen_err = sub_err_col[rid.to_u64()] * cam.zoom
+            r_len = heap_push(mut r_ids, mut r_err, r_len, rid, screen_err)
+        }
+
+        let active_count: u32 = 0u32
+        while r_len > 0u64 && active_count < budget {
+            let (rid, serr, next_r) = heap_pop(mut r_ids, mut r_err, r_len)
+            r_len = next_r
+            active_count += 1u32
+            let ri = rid.to_u64()
+            // Monotone early-out: if subtree_max_error * zoom <= expand_px, no descendant can exceed threshold!
+            if count_col[ri] == 0u32 || serr <= expand_px64 {
+                if count_col[ri] > 0u32 { pruned += 1u32 }
+                done_ids[done_len] = rid
+                done_len += 1u64
+            } else {
+                heap_len = heap_push(mut heap_ids, mut heap_err, heap_len, rid, serr)
+            }
+        }
+
+        // Expand highest screen-space monotone error nodes first while within budget.
+        while heap_len > 0u64 {
+            let (cid, _serr, next_len) = heap_pop(mut heap_ids, mut heap_err, heap_len)
+            heap_len = next_len
+            let ci = cid.to_u64()
+
+            if hyd_col[ci] != HydrationState.Hydrated {
+                out_hydrate.push(cid)
+                done_ids[done_len] = cid
+                done_len += 1u64
+                continue
+            }
+
+            let fc = first_col[ci].to_u64()
+            let cc = count_col[ci].to_u64()
+            let vis_children: u32 = 0u32
+            for k in 0u64..cc {
+                let ch = children[fc + k]
+                if frustum.intersects(bounds_col[ch.to_u64()]) {
+                    vis_children += 1u32
+                }
+            }
+
+            if active_count - 1u32 + vis_children > budget {
+                done_ids[done_len] = cid
+                done_len += 1u64
+                continue
+            }
+
+            active_count = active_count - 1u32 + vis_children
+            for k in 0u64..cc {
+                let ch = children[fc + k]
+                let chi = ch.to_u64()
+                visited += 1u32
+                if !frustum.intersects(bounds_col[chi]) {
+                    pruned += 1u32
+                    continue
+                }
+                let c_serr = sub_err_col[chi] * cam.zoom
+                if count_col[chi] == 0u32 || c_serr <= expand_px64 {
+                    if count_col[chi] > 0u32 { pruned += 1u32 }
+                    done_ids[done_len] = ch
+                    done_len += 1u64
+                } else {
+                    heap_len = heap_push(mut heap_ids, mut heap_err, heap_len, ch, c_serr)
+                }
+            }
+        }
+
+        // Emit directly from `done_ids` (O(budget), never scans all N clusters!).
+        for k in 0u64..done_len {
+            let id = done_ids[k]
+            let i = id.to_u64()
+            let b = bounds_col[i]
+            out_items.push(LodRenderItem {
+                cluster_id: id,
+                local_bounds: rebase_aabb(b, origin, cam.zoom),
+                screen_px: projected_px(b, cam.zoom).to_f32(),
+                alpha: 1.0f32,
+                total_nodes: nodes_col[i],
+                total_edges: edges_col[i],
+                proxy_color: color_col[i],
+                depth: depth_col[i],
+                is_proxy: count_col[i] > 0u32,
+            })
+        }
+    }
+
+    MonotoneCutStats {
+        visited_clusters: visited,
+        pruned_subtrees: pruned,
+        emitted_items: out_items.len().to_u32(),
+    }
+}

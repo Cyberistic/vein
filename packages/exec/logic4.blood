@@ -1,0 +1,148 @@
+namespace vein.exec
+
+// IEEE-1364 4-state (0, 1, Z, X) dual-rail 64-lane bit-parallel logic algebra.
+// Encoding per bit lane:
+//   0 (Zero): unk = 0, val = 0
+//   1 (One):  unk = 0, val = 1
+//   Z (Hi-Z): unk = 1, val = 0
+//   X (Unk):  unk = 1, val = 1
+
+/// Single-lane 4-state digital logic value.
+@derive(Copy, Eq, Hash, Show)
+pub enum LogicBit {
+    Zero
+    One
+    Z
+    X
+}
+
+/// 64 parallel lanes of IEEE-1364 4-state digital logic.
+@derive(Copy, Eq, Hash, Show)
+pub struct Val64 {
+    pub val: u64
+    pub unk: u64
+}
+
+/// All 64 lanes driven to logic 0.
+pub fn Val64.zero() -> Val64 { Val64 { val: 0, unk: 0 } }
+
+/// All 64 lanes driven to logic 1.
+pub fn Val64.one() -> Val64 { Val64 { val: std.u64.MAX, unk: 0 } }
+
+/// All 64 lanes floating at high-impedance Z.
+pub fn Val64.all_z() -> Val64 { Val64 { val: 0, unk: std.u64.MAX } }
+
+/// All 64 lanes at unknown X.
+pub fn Val64.all_x() -> Val64 { Val64 { val: std.u64.MAX, unk: std.u64.MAX } }
+
+/// Construct 64 known 0/1 lanes from a raw bitmask.
+pub fn Val64.from_bits(bits: u64) -> Val64 { Val64 { val: bits, unk: 0 } }
+
+/// Replicate a single 4-state LogicBit across all 64 lanes.
+pub fn Val64.splat(bit: LogicBit) -> Val64 {
+    match bit {
+        .Zero => Val64.zero()
+        .One => Val64.one()
+        .Z => Val64.all_z()
+        .X => Val64.all_x()
+    }
+}
+
+/// Read the 4-state LogicBit at a specific lane (`0..64`).
+pub fn Val64.lane(v: Val64, lane: u64) -> LogicBit requires lane < 64 {
+    let b_val = ((v.val >> lane) & 1u64) != 0
+    let b_unk = ((v.unk >> lane) & 1u64) != 0
+    if !b_unk && !b_val { .Zero }
+    else if !b_unk && b_val { .One }
+    else if b_unk && !b_val { .Z }
+    else { .X }
+}
+
+/// Return a copy of `v` with a single lane (`0..64`) updated to `bit`.
+pub fn Val64.with_lane(v: Val64, lane: u64, bit: LogicBit) -> Val64 requires lane < 64 {
+    let mask = 1u64 << lane
+    let keep = ~mask
+    match bit {
+        .Zero => Val64 { val: v.val & keep, unk: v.unk & keep }
+        .One => Val64 { val: (v.val & keep) | mask, unk: v.unk & keep }
+        .Z => Val64 { val: v.val & keep, unk: (v.unk & keep) | mask }
+        .X => Val64 { val: (v.val & keep) | mask, unk: (v.unk & keep) | mask }
+    }
+}
+
+/// True if every lane is strictly known (`0` or `1`, no `X`/`Z`).
+pub fn Val64.is_all_known(v: Val64) -> bool { v.unk == 0 }
+
+/// 4-state NOT: `~0 = 1`, `~1 = 0`, `~Z = X`, `~X = X`.
+pub fn Val64.not(a: Val64) -> Val64 {
+    Val64 { val: (~a.val) | a.unk, unk: a.unk }
+}
+
+/// 4-state AND with dominant zero (`0 & X = 0`, `0 & Z = 0`).
+pub fn Val64.and(a: Val64, b: Val64) -> Val64 {
+    let is_zero = (~a.unk & ~a.val) | (~b.unk & ~b.val)
+    Val64 { val: ~is_zero, unk: ~is_zero & (a.unk | b.unk) }
+}
+
+/// 4-state OR with dominant one (`1 | X = 1`, `1 | Z = 1`).
+pub fn Val64.or(a: Val64, b: Val64) -> Val64 {
+    let is_one = (~a.unk & a.val) | (~b.unk & b.val)
+    Val64 { val: is_one | a.unk | b.unk, unk: ~is_one & (a.unk | b.unk) }
+}
+
+/// 4-state XOR (any X/Z lane yields X).
+pub fn Val64.xor(a: Val64, b: Val64) -> Val64 {
+    let u = a.unk | b.unk
+    Val64 { val: u | (a.val ^ b.val), unk: u }
+}
+
+/// 4-state NAND (`NOT(AND(a, b))`).
+pub fn Val64.nand(a: Val64, b: Val64) -> Val64 {
+    Val64.not(Val64.and(a, b))
+}
+
+/// 4-state NOR (`NOT(OR(a, b))`).
+pub fn Val64.nor(a: Val64, b: Val64) -> Val64 {
+    Val64.not(Val64.or(a, b))
+}
+
+/// 4-state 2:1 multiplexer (`sel ? d1 : d0`), merging identical known arms when `sel` is X/Z.
+pub fn Val64.mux2(sel: Val64, d0: Val64, d1: Val64) -> Val64 {
+    let s_zero = ~sel.unk & ~sel.val
+    let s_one = ~sel.unk & sel.val
+    let s_unk = sel.unk
+    let same_known = ~d0.unk & ~d1.unk & ~(d0.val ^ d1.val)
+    let unk_u = ~same_known
+    let val_u = unk_u | d0.val
+    Val64 {
+        val: (s_zero & d0.val) | (s_one & d1.val) | (s_unk & val_u)
+        unk: (s_zero & d0.unk) | (s_one & d1.unk) | (s_unk & unk_u)
+    }
+}
+
+/// 4-state tri-state buffer (`en == 0 -> Z`, `en == 1 -> data (Z->X)`, `en == X/Z -> X`).
+pub fn Val64.tri_buf(data: Val64, en: Val64) -> Val64 {
+    let e_zero = ~en.unk & ~en.val
+    let e_one = ~en.unk & en.val
+    let e_unk = en.unk
+    Val64 {
+        val: e_unk | (e_one & (data.val | data.unk))
+        unk: e_zero | e_unk | (e_one & data.unk)
+    }
+}
+
+/// 4-state multi-driver bus resolution (`Z` is identity, `0` vs `1` contention yields `X`).
+pub fn Val64.bus_resolve(a: Val64, b: Val64) -> Val64 {
+    let a_z = a.unk & ~a.val
+    let b_z = b.unk & ~b.val
+    let both_z = a_z & b_z
+    let a_x = a.unk & a.val
+    let b_x = b.unk & b.val
+    let conflict = ~a.unk & ~b.unk & (a.val ^ b.val)
+    let res_x = a_x | b_x | conflict
+    let not_both_z = ~both_z
+    Val64 {
+        val: res_x | (~a_z & not_both_z & a.val) | (~b_z & not_both_z & b.val)
+        unk: both_z | res_x
+    }
+}

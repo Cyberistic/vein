@@ -1,0 +1,163 @@
+namespace vein.graph
+
+/// Immutable epoch-pinned Compressed Sparse Row (CSR) snapshot of live graph adjacency.
+pub struct CsrSnapshot {
+    priv offsets: Vec<u32>
+    priv targets: Vec<u32>
+    priv snap_epoch: u64
+    priv node_slots: u32
+    priv live_nodes: u64
+}
+
+/// Graph revision epoch captured when this CSR snapshot was baked.
+pub fn CsrSnapshot.epoch(csr: CsrSnapshot) -> u64 { csr.snap_epoch }
+/// Dense node slot upper bound (`offsets.len() == node_count + 1`).
+pub fn CsrSnapshot.node_count(csr: CsrSnapshot) -> u32 { csr.node_slots }
+/// Number of live nodes present at bake time.
+pub fn CsrSnapshot.live_node_count(csr: CsrSnapshot) -> u64 { csr.live_nodes }
+/// Total directed adjacency entries in `targets`.
+pub fn CsrSnapshot.edge_count(csr: CsrSnapshot) -> u64 { csr.targets.len() }
+/// Zero-copy slice view of the flat `offsets` array.
+pub fn CsrSnapshot.offsets_view(csr: CsrSnapshot) -> [u32] { csr.offsets.view_of() }
+/// Zero-copy slice view of the flat `targets` array.
+pub fn CsrSnapshot.targets_view(csr: CsrSnapshot) -> [u32] { csr.targets.view_of() }
+
+/// Zero-allocation slice view of outgoing neighbor node indices for `node_idx` (empty if OOB).
+pub fn CsrSnapshot.neighbors(csr: CsrSnapshot, node_idx: u32) -> [u32] {
+    if node_idx >= csr.node_slots {
+        return csr.targets.view_of()[0u64..0u64]
+    }
+    let u = node_idx.to_u64()
+    let lo = csr.offsets[u].to_u64()
+    let hi = csr.offsets[u + 1u64].to_u64()
+    csr.targets.view_of()[lo..hi]
+}
+
+/// Out-degree of `node_idx` in this CSR snapshot (`0` if OOB).
+pub fn CsrSnapshot.degree(csr: CsrSnapshot, node_idx: u32) -> u32 {
+    if node_idx >= csr.node_slots { return 0u32 }
+    let u = node_idx.to_u64()
+    csr.offsets[u + 1u64] - csr.offsets[u]
+}
+
+priv fn is_driver(dir: vein.schema.PortDir) -> bool {
+    dir is .Out | .InOut | .BiDir
+}
+
+priv fn is_receiver(dir: vein.schema.PortDir) -> bool {
+    dir is .In | .InOut | .BiDir
+}
+
+priv fn sift_down(mut xs: Vec<u32>, base: u64, start: u64, count: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < count {
+        let child = root * 2u64 + 1u64
+        let best = root
+        if xs[base + best] < xs[base + child] { best = child }
+        if child + 1u64 < count && xs[base + best] < xs[base + child + 1u64] {
+            best = child + 1u64
+        }
+        if best == root { return }
+        let tmp = xs[base + root]
+        xs[base + root] = xs[base + best]
+        xs[base + best] = tmp
+        root = best
+    }
+}
+
+priv fn sort_range_u32(mut xs: Vec<u32>, lo: u64, hi: u64) {
+    let count = hi - lo
+    if count <= 1u64 { return }
+    let start = count / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down(mut xs, lo, start, count)
+    }
+    let end = count
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[lo + end]
+        xs[lo + end] = xs[lo]
+        xs[lo] = tmp
+        sift_down(mut xs, lo, 0u64, end)
+    }
+}
+
+/// Bake an immutable epoch-pinned CSR adjacency snapshot from live Port->Net->Pin incidence.
+pub fn bake_csr(store: GraphStore) -> CsrSnapshot {
+    let n_slots = store.nodes.len()
+    let deg: Vec<u32> = Vec.with_capacity<u32>(n_slots)
+    for _i in 0u64..n_slots { deg.push(0u32) }
+
+    // Pass 1: count outgoing directed pairs per driver node across all live nets.
+    let net_slots = store.nets.len()
+    for n_idx in 0u64..net_slots {
+        if !store.nets.alive[n_idx] { continue }
+        let pins = store.net_pins_list[n_idx].view_of()
+        let k = pins.len()
+        if k < 2u64 { continue }
+        let recv_count: u32 = 0u32
+        for j in 0u64..k {
+            let p_idx = store.pins.port[pins[j].index.to_u64()].index.to_u64()
+            if is_receiver(store.ports.dir[p_idx]) { recv_count += 1u32 }
+        }
+        if recv_count == 0u32 { continue }
+        for i in 0u64..k {
+            let p_idx = store.pins.port[pins[i].index.to_u64()].index.to_u64()
+            let d = store.ports.dir[p_idx]
+            if !is_driver(d) { continue }
+            let u = store.ports.owner[p_idx].index.to_u64()
+            let contrib = if is_receiver(d) { recv_count - 1u32 } else { recv_count }
+            deg[u] += contrib
+        }
+    }
+
+    // Prefix sum -> offsets + write cursors.
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(n_slots + 1u64)
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(n_slots)
+    let total: u32 = 0u32
+    offsets.push(0u32)
+    for i in 0u64..n_slots {
+        cursor.push(total)
+        total += deg[i]
+        offsets.push(total)
+    }
+
+    // Pass 2: scatter target node indices into flat `targets`.
+    let targets: Vec<u32> = Vec.with_capacity<u32>(total.to_u64())
+    for _i in 0u64..total.to_u64() { targets.push(0u32) }
+
+    for n_idx in 0u64..net_slots {
+        if !store.nets.alive[n_idx] { continue }
+        let pins = store.net_pins_list[n_idx].view_of()
+        let k = pins.len()
+        if k < 2u64 { continue }
+        for i in 0u64..k {
+            let p_src = store.pins.port[pins[i].index.to_u64()].index.to_u64()
+            if !is_driver(store.ports.dir[p_src]) { continue }
+            let u = store.ports.owner[p_src].index.to_u64()
+            for j in 0u64..k {
+                if i == j { continue }
+                let p_dst = store.pins.port[pins[j].index.to_u64()].index.to_u64()
+                if is_receiver(store.ports.dir[p_dst]) {
+                    let pos = cursor[u].to_u64()
+                    targets[pos] = store.ports.owner[p_dst].index
+                    cursor[u] += 1u32
+                }
+            }
+        }
+    }
+
+    // Canonical ascending order per node row (O(k log k) in-place heapsort, zero heap allocs).
+    for u in 0u64..n_slots {
+        sort_range_u32(mut targets, offsets[u].to_u64(), offsets[u + 1u64].to_u64())
+    }
+
+    CsrSnapshot {
+        offsets,
+        targets,
+        snap_epoch: store.current_epoch,
+        node_slots: n_slots.to_u32(),
+        live_nodes: store.node_handles.live_count(),
+    }
+}

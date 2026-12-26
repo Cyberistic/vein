@@ -1,0 +1,751 @@
+// Tier 1 orthogonal Manhattan routing: zero-allocation L/Z/U pattern routing and
+// strict BVH-backed obstacle-avoiding compressed-grid orthogonal A* (zero silent collisions).
+
+@inline(always)
+priv fn collinear_between(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
+    if ax == bx && bx == cx {
+        (ay <= by && by <= cy) || (cy <= by && by <= ay)
+    } else if ay == by && by == cy {
+        (ax <= bx && bx <= cx) || (cx <= bx && bx <= ax)
+    } else {
+        false
+    }
+}
+
+/// Simplify consecutive duplicates and redundant collinear points directly into `buf`'s tail.
+/// Zero heap allocations when `buf` has sufficient capacity; no arbitrary point-count limit.
+priv fn commit_simplified(raw_x: [f32], raw_y: [f32], n: u64, mut buf: PolylineBuffer) -> PolylineRoute {
+    let start = buf.len()
+    if n == 0u64 {
+        return PolylineRoute { start: start.to_u32(), len: 0u32 }
+    }
+    for i in 0u64..n {
+        let px = raw_x[i]
+        let py = raw_y[i]
+        let cur_len = buf.len() - start
+        if cur_len > 0u64 {
+            let last = buf.len() - 1u64
+            if buf.xs_view()[last] == px && buf.ys_view()[last] == py {
+                continue
+            }
+        }
+        if cur_len >= 2u64 {
+            let last = buf.len() - 1u64
+            let prev = last - 1u64
+            if collinear_between(
+                buf.xs_view()[prev], buf.ys_view()[prev],
+                buf.xs_view()[last], buf.ys_view()[last],
+                px, py,
+            ) {
+                buf.set_pt(last, px, py)
+                continue
+            }
+        }
+        buf.push_pt(px, py)
+    }
+    let out_n = buf.len() - start
+    if out_n == 1u64 {
+        let x0 = buf.xs_view()[start]
+        let y0 = buf.ys_view()[start]
+        buf.push_pt(x0, y0)
+        return PolylineRoute { start: start.to_u32(), len: 2u32 }
+    }
+    PolylineRoute { start: start.to_u32(), len: out_n.to_u32() }
+}
+
+/// Compute a fast L/Z/U orthogonal pattern route into fixed stack arrays. Returns point count.
+priv fn build_pattern_pts_stubs(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    src_stub: f32,
+    dst_stub: f32,
+    mut px: [f32; 8],
+    mut py: [f32; 8],
+) -> u64 {
+    let s_len = if src_stub > 0.0f32 { src_stub } else { 0.0f32 }
+    let d_len = if dst_stub > 0.0f32 { dst_stub } else { 0.0f32 }
+    if src.x == dst.x && src.y == dst.y {
+        px[0] = src.x
+        py[0] = src.y
+        px[1] = dst.x
+        py[1] = dst.y
+        return 2u64
+    }
+    let sx = src.x + src.side.dx() * s_len
+    let sy = src.y + src.side.dy() * s_len
+    let tx = dst.x + dst.side.dx() * d_len
+    let ty = dst.y + dst.side.dy() * d_len
+    let max_stub = std.f32.max(s_len, d_len)
+    let detour = if max_stub > 16.0f32 { max_stub } else { 16.0f32 }
+
+    let n: u64 = 0u64
+    px[n] = src.x
+    py[n] = src.y
+    n += 1u64
+    px[n] = sx
+    py[n] = sy
+    n += 1u64
+
+    let sh = src.side.is_horizontal()
+    let dh = dst.side.is_horizontal()
+
+    if sh && dh {
+        let same_side = src.side == dst.side
+        let forward = (src.side == PortSide.East && dst.side == PortSide.West && tx >= sx)
+            || (src.side == PortSide.West && dst.side == PortSide.East && tx <= sx)
+        if same_side {
+            let ux = if src.side == PortSide.East { std.f32.max(sx, tx) } else { std.f32.min(sx, tx) }
+            px[n] = ux
+            py[n] = sy
+            n += 1u64
+            px[n] = ux
+            py[n] = ty
+            n += 1u64
+        } else if forward {
+            let mx = 0.5f32 * (sx + tx)
+            px[n] = mx
+            py[n] = sy
+            n += 1u64
+            px[n] = mx
+            py[n] = ty
+            n += 1u64
+        } else {
+            let my = if std.f32.abs(ty - sy) >= detour { 0.5f32 * (sy + ty) } else { sy + detour }
+            px[n] = sx
+            py[n] = my
+            n += 1u64
+            px[n] = tx
+            py[n] = my
+            n += 1u64
+        }
+    } else if !sh && !dh {
+        let same_side = src.side == dst.side
+        let forward = (src.side == PortSide.South && dst.side == PortSide.North && ty >= sy)
+            || (src.side == PortSide.North && dst.side == PortSide.South && ty <= sy)
+        if same_side {
+            let uy = if src.side == PortSide.South { std.f32.max(sy, ty) } else { std.f32.min(sy, ty) }
+            px[n] = sx
+            py[n] = uy
+            n += 1u64
+            px[n] = tx
+            py[n] = uy
+            n += 1u64
+        } else if forward {
+            let my = 0.5f32 * (sy + ty)
+            px[n] = sx
+            py[n] = my
+            n += 1u64
+            px[n] = tx
+            py[n] = my
+            n += 1u64
+        } else {
+            let mx = if std.f32.abs(tx - sx) >= detour { 0.5f32 * (sx + tx) } else { sx + detour }
+            px[n] = mx
+            py[n] = sy
+            n += 1u64
+            px[n] = mx
+            py[n] = ty
+            n += 1u64
+        }
+    } else if sh {
+        px[n] = tx
+        py[n] = sy
+        n += 1u64
+    } else {
+        px[n] = sx
+        py[n] = ty
+        n += 1u64
+    }
+
+    px[n] = tx
+    py[n] = ty
+    n += 1u64
+    px[n] = dst.x
+    py[n] = dst.y
+    n += 1u64
+    n
+}
+
+/// Zero-allocation fast L/Z/U orthogonal pattern route into caller-owned `buf`.
+pub fn route_manhattan_into(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    stub_len: f32,
+    mut buf: PolylineBuffer,
+) -> PolylineRoute {
+    let px: [f32; 8] = [0.0f32; 8]
+    let py: [f32; 8] = [0.0f32; 8]
+    let n = build_pattern_pts_stubs(src, dst, stub_len, stub_len, mut px, mut py)
+    commit_simplified(px, py, n, mut buf)
+}
+
+/// True iff `o` is the anchor's own node body (touches anchor on its inward boundary,
+/// without extending past the anchor into its outward exit half-space).
+@inline(always)
+priv fn is_own_node_box(o: SpatialBox, a: RouteAnchor) -> bool {
+    if !o.contains_point(a.x, a.y) {
+        return false
+    }
+    let eps = 1.0e-4f32
+    match a.side {
+        PortSide.East => o.max_x <= a.x + eps,
+        PortSide.West => o.min_x >= a.x - eps,
+        PortSide.South => o.max_y <= a.y + eps,
+        PortSide.North => o.min_y >= a.y - eps,
+    }
+}
+
+/// True iff segment `(ax, ay) -> (bx, by)` collides with obstacle `o`.
+/// Non-own obstacles block both closed `o` and open `o.expand(pad)`; own node bodies block
+/// only strict interior entry so endpoint stubs exit cleanly while U-turns cannot cut through.
+@inline(always)
+priv fn segment_hits_obs(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    o: SpatialBox,
+    pad: f32,
+    is_own: bool,
+) -> bool {
+    let min_x = std.f32.min(ax, bx)
+    let max_x = std.f32.max(ax, bx)
+    let min_y = std.f32.min(ay, by)
+    let max_y = std.f32.max(ay, by)
+    if is_own {
+        return min_x < o.max_x && max_x > o.min_x && min_y < o.max_y && max_y > o.min_y
+    }
+    if min_x <= o.max_x && max_x >= o.min_x && min_y <= o.max_y && max_y >= o.min_y {
+        return true
+    }
+    if pad > 0.0f32 {
+        let op = o.expand(pad)
+        if min_x < op.max_x && max_x > op.min_x && min_y < op.max_y && max_y > op.min_y {
+            return true
+        }
+    }
+    false
+}
+
+/// BVH-backed segment clearance check against ALL obstacles in `obstacles`.
+/// Zero allocations when `scratch` is reused by caller.
+priv fn segment_clear_bvh(
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut scratch: Vec<u32>,
+) -> bool {
+    let qbox = SpatialBox.new(ax, ay, bx, by).expand(pad + 1.0e-3f32)
+    bvh.query_rect(qbox, mut scratch)
+    for i in 0u64..scratch.len() {
+        let idx = scratch[i].to_u64()
+        if idx >= obstacles.len() {
+            continue
+        }
+        let o = obstacles[idx]
+        let own = is_own_node_box(o, src) || is_own_node_box(o, dst)
+        if segment_hits_obs(ax, ay, bx, by, o, pad, own) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn path_clear_bvh(
+    px: [f32],
+    py: [f32],
+    n: u64,
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut scratch: Vec<u32>,
+) -> bool {
+    if n < 2u64 {
+        return true
+    }
+    for i in 0u64..(n - 1u64) {
+        if !segment_clear_bvh(px[i], py[i], px[i + 1u64], py[i + 1u64], src, dst, pad, obstacles, bvh, mut scratch) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate anchor clearance and compute the largest obstacle-free stub length <= `desired_stub`.
+/// Returns `.None` if the anchor itself is blocked or has zero clear exit room.
+priv fn resolve_anchor_stub(
+    anchor: RouteAnchor,
+    other: RouteAnchor,
+    desired_stub: f32,
+    pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut scratch: Vec<u32>,
+) -> Option<f32> {
+    let q_pt = SpatialBox.new(anchor.x, anchor.y, anchor.x, anchor.y).expand(pad + 1.0e-3f32)
+    bvh.query_rect(q_pt, mut scratch)
+    for i in 0u64..scratch.len() {
+        let idx = scratch[i].to_u64()
+        if idx >= obstacles.len() { continue }
+        let o = obstacles[idx]
+        if is_own_node_box(o, anchor) || is_own_node_box(o, other) {
+            continue
+        }
+        if o.contains_point(anchor.x, anchor.y) {
+            return .None
+        }
+        if pad > 0.0f32 {
+            let op = o.expand(pad)
+            if anchor.x > op.min_x && anchor.x < op.max_x && anchor.y > op.min_y && anchor.y < op.max_y {
+                return .None
+            }
+        }
+    }
+
+    if desired_stub <= 0.0f32 {
+        return .Some(0.0f32)
+    }
+
+    let dx = anchor.side.dx()
+    let dy = anchor.side.dy()
+    let max_x = anchor.x + dx * desired_stub
+    let max_y = anchor.y + dy * desired_stub
+    let q_stub = SpatialBox.new(anchor.x, anchor.y, max_x, max_y).expand(pad + 1.0e-3f32)
+    bvh.query_rect(q_stub, mut scratch)
+
+    let eff = desired_stub
+    let margin = 0.5f32
+    for i in 0u64..scratch.len() {
+        let idx = scratch[i].to_u64()
+        if idx >= obstacles.len() { continue }
+        let o = obstacles[idx]
+        if is_own_node_box(o, anchor) || is_own_node_box(o, other) {
+            continue
+        }
+        let op = o.expand(pad)
+        if dx > 0.0f32 {
+            if anchor.y > op.min_y && anchor.y < op.max_y && op.min_x >= anchor.x {
+                let avail = op.min_x - anchor.x - margin
+                if avail < eff { eff = avail }
+            }
+        } else if dx < 0.0f32 {
+            if anchor.y > op.min_y && anchor.y < op.max_y && op.max_x <= anchor.x {
+                let avail = anchor.x - op.max_x - margin
+                if avail < eff { eff = avail }
+            }
+        } else if dy > 0.0f32 {
+            if anchor.x > op.min_x && anchor.x < op.max_x && op.min_y >= anchor.y {
+                let avail = op.min_y - anchor.y - margin
+                if avail < eff { eff = avail }
+            }
+        } else if dy < 0.0f32 {
+            if anchor.x > op.min_x && anchor.x < op.max_x && op.max_y <= anchor.y {
+                let avail = anchor.y - op.max_y - margin
+                if avail < eff { eff = avail }
+            }
+        }
+    }
+
+    if eff < 0.0f32 {
+        return .None
+    }
+    let ex = anchor.x + dx * eff
+    let ey = anchor.y + dy * eff
+    if !segment_clear_bvh(anchor.x, anchor.y, ex, ey, anchor, other, pad, obstacles, bvh, mut scratch) {
+        if eff > 0.0f32 && segment_clear_bvh(anchor.x, anchor.y, anchor.x, anchor.y, anchor, other, pad, obstacles, bvh, mut scratch) {
+            return .Some(0.0f32)
+        }
+        return .None
+    }
+    .Some(eff)
+}
+
+priv fn cmp_f32_asc(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Sort `raw` and write deduplicated finite coordinates into `out`, preserving exact `pin_a` and `pin_b`.
+priv fn finalize_tracks(mut raw: Vec<f32>, pin_a: f32, pin_b: f32, eps: f32) -> Vec<f32> {
+    raw.push(pin_a)
+    raw.push(pin_b)
+    raw.sort_by { a, b => cmp_f32_asc(a, b) }
+    let out: Vec<f32> = Vec.with_capacity<f32>(raw.len())
+    for i in 0u64..raw.len() {
+        let v = raw[i]
+        if !std.f32.is_finite(v) {
+            continue
+        }
+        let is_pin = v == pin_a || v == pin_b
+        if out.len() == 0u64 {
+            out.push(v)
+        } else {
+            let prev = out[out.len() - 1u64]
+            if v == prev {
+                continue
+            }
+            if is_pin {
+                // Keep pinned stub coordinates bit-for-bit exact.
+                if prev != pin_a && prev != pin_b && std.f32.abs(v - prev) < eps {
+                    out[out.len() - 1u64] = v
+                } else {
+                    out.push(v)
+                }
+            } else if std.f32.abs(v - prev) >= eps {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn find_coord_exact(xs: [f32], val: f32) -> u64 {
+    let best: u64 = 0u64
+    let best_d: f32 = std.f32.INFINITY
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return i
+        }
+        let d = std.f32.abs(xs[i] - val)
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best
+}
+
+priv fn push_heap(mut states: Vec<u32>, mut fs: Vec<f32>, st: u32, f: f32) {
+    states.push(st)
+    fs.push(f)
+    let i = states.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) >> 1u64
+        if fs[i] < fs[p] || (fs[i] == fs[p] && states[i] < states[p]) {
+            let ts = states[p]
+            let tf = fs[p]
+            states[p] = states[i]
+            fs[p] = fs[i]
+            states[i] = ts
+            fs[i] = tf
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pop_heap(mut states: Vec<u32>, mut fs: Vec<f32>) -> u32 {
+    let top = states[0]
+    let last_s = states.try_pop() ?? top
+    let last_f = fs.try_pop() ?? 0.0f32
+    let n = states.len()
+    if n == 0u64 {
+        return top
+    }
+    states[0] = last_s
+    fs[0] = last_f
+    let i: u64 = 0u64
+    while true {
+        let l = (i << 1u64) + 1u64
+        if l >= n {
+            break
+        }
+        let r = l + 1u64
+        let best = if r < n && (fs[r] < fs[l] || (fs[r] == fs[l] && states[r] < states[l])) { r } else { l }
+        if fs[best] < fs[i] || (fs[best] == fs[i] && states[best] < states[i]) {
+            let ts = states[i]
+            let tf = fs[i]
+            states[i] = states[best]
+            fs[i] = fs[best]
+            states[best] = ts
+            fs[best] = tf
+            i = best
+        } else {
+            break
+        }
+    }
+    top
+}
+
+priv fn run_astar_on_corridor(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+    stub: f32,
+    pad: f32,
+    corridor: SpatialBox,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut scratch: Vec<u32>,
+    mut out_x: Vec<f32>,
+    mut out_y: Vec<f32>,
+) -> u8 {
+    // Return codes: 0 = found, 1 = no path, 2 = expansion budget exceeded.
+    out_x.clear()
+    out_y.clear()
+
+    let cand: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    bvh.query_rect(corridor, mut cand)
+
+    let raw_x: Vec<f32> = Vec.with_capacity<f32>(cand.len() * 2u64 + 10u64)
+    let raw_y: Vec<f32> = Vec.with_capacity<f32>(cand.len() * 2u64 + 10u64)
+    raw_x.push(0.5f32 * (sx + tx))
+    raw_y.push(0.5f32 * (sy + ty))
+
+    let track_eps = 1.0f32
+    let env = SpatialBox.new(sx, sy, tx, ty)
+    for i in 0u64..cand.len() {
+        let idx = cand[i].to_u64()
+        if idx >= obstacles.len() { continue }
+        let o = obstacles[idx]
+        let op = if is_own_node_box(o, src) || is_own_node_box(o, dst) { o } else { o.expand(pad) }
+        env = env.union_box(op)
+        raw_x.push(op.min_x - track_eps)
+        raw_x.push(op.max_x + track_eps)
+        raw_y.push(op.min_y - track_eps)
+        raw_y.push(op.max_y + track_eps)
+    }
+
+    let escape = std.f32.max(stub, 16.0f32)
+    raw_x.push(env.min_x - escape)
+    raw_x.push(env.max_x + escape)
+    raw_y.push(env.min_y - escape)
+    raw_y.push(env.max_y + escape)
+
+    let gx = finalize_tracks(mut raw_x, sx, tx, 1.0e-3f32)
+    let gy = finalize_tracks(mut raw_y, sy, ty, 1.0e-3f32)
+
+    let nx = gx.len()
+    let ny = gy.len()
+    let start_x = find_coord_exact(gx.view_of(), sx)
+    let start_y = find_coord_exact(gy.view_of(), sy)
+    let goal_x = find_coord_exact(gx.view_of(), tx)
+    let goal_y = find_coord_exact(gy.view_of(), ty)
+
+    let total_states = nx * ny * 2u64
+    let nil_st: u32 = 0xFFFF_FFFFu32
+    let g_cost = Vec.filled(total_states, std.f32.INFINITY)
+    let came_from = Vec.filled(total_states, nil_st)
+    let closed = Vec.filled(total_states, false)
+
+    let open_s: Vec<u32> = Vec.with_capacity<u32>(128u64)
+    let open_f: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    let init_dir: u64 = if src.side.is_horizontal() { 0u64 } else { 1u64 }
+    let start_st = ((start_y * nx + start_x) * 2u64 + init_dir).to_u32()
+    let h0 = std.f32.abs(gx[start_x] - gx[goal_x]) + std.f32.abs(gy[start_y] - gy[goal_y])
+    g_cost[start_st.to_u64()] = 0.0f32
+    push_heap(mut open_s, mut open_f, start_st, h0)
+
+    let goal_st: u32 = nil_st
+    let bend_pen = 8.0f32
+    let max_expansions: u32 = 16_384u32
+    let expansions: u32 = 0u32
+    while open_s.len() > 0u64 && expansions < max_expansions {
+        let cur = pop_heap(mut open_s, mut open_f)
+        let ci = cur.to_u64()
+        if closed[ci] {
+            continue
+        }
+        closed[ci] = true
+        expansions += 1u32
+
+        let cell = ci >> 1u64
+        let cdir = ci & 1u64
+        let cx = cell % nx
+        let cy = cell / nx
+        if cx == goal_x && cy == goal_y {
+            goal_st = cur
+            break
+        }
+
+        let cur_g = g_cost[ci]
+        let x0 = gx[cx]
+        let y0 = gy[cy]
+
+        for nb in 0u64..4u64 {
+            let n_x = cx
+            let n_y = cy
+            let ndir: u64 = 0u64
+            if nb == 0u64 {
+                if cx + 1u64 >= nx { continue }
+                n_x = cx + 1u64
+                ndir = 0u64
+            } else if nb == 1u64 {
+                if cx == 0u64 { continue }
+                n_x = cx - 1u64
+                ndir = 0u64
+            } else if nb == 2u64 {
+                if cy + 1u64 >= ny { continue }
+                n_y = cy + 1u64
+                ndir = 1u64
+            } else {
+                if cy == 0u64 { continue }
+                n_y = cy - 1u64
+                ndir = 1u64
+            }
+            let x1 = gx[n_x]
+            let y1 = gy[n_y]
+            if !segment_clear_bvh(x0, y0, x1, y1, src, dst, pad, obstacles, bvh, mut scratch) {
+                continue
+            }
+            let nst = ((n_y * nx + n_x) * 2u64 + ndir).to_u32()
+            let ni = nst.to_u64()
+            if closed[ni] {
+                continue
+            }
+            let step_len = std.f32.abs(x1 - x0) + std.f32.abs(y1 - y0)
+            let ng = cur_g + step_len + (if ndir != cdir { bend_pen } else { 0.0f32 })
+            if ng < g_cost[ni] {
+                g_cost[ni] = ng
+                came_from[ni] = cur
+                let h = std.f32.abs(x1 - gx[goal_x]) + std.f32.abs(y1 - gy[goal_y])
+                push_heap(mut open_s, mut open_f, nst, ng + h)
+            }
+        }
+    }
+
+    if goal_st == nil_st {
+        if open_s.len() > 0u64 && expansions >= max_expansions {
+            return 2u8
+        }
+        return 1u8
+    }
+
+    let rev_x: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let rev_y: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let walk = goal_st
+    while walk != nil_st {
+        let cell = walk.to_u64() >> 1u64
+        rev_x.push(gx[cell % nx])
+        rev_y.push(gy[cell / nx])
+        walk = came_from[walk.to_u64()]
+    }
+
+    out_x.push(src.x)
+    out_y.push(src.y)
+    let rn = rev_x.len()
+    for i in 0u64..rn {
+        out_x.push(rev_x[rn - 1u64 - i])
+        out_y.push(rev_y[rn - 1u64 - i])
+    }
+    out_x.push(dst.x)
+    out_y.push(dst.y)
+    0u8
+}
+
+/// Strict obstacle-aware orthogonal Manhattan router backed by `vein_spatial.BvhIndex`.
+/// Guarantees every returned `PolylineRoute` has ZERO obstacle collisions (including stubs)
+/// across arbitrary obstacle counts, or fails with a typed `RouteError` without modifying `buf`.
+pub fn route_manhattan_strict(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    cfg: RouteConfig,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut buf: PolylineBuffer,
+) -> PolylineRoute fails { RouteError } {
+    if !std.f32.is_finite(src.x)
+        || !std.f32.is_finite(src.y)
+        || !std.f32.is_finite(dst.x)
+        || !std.f32.is_finite(dst.y)
+    {
+        fail .InvalidAnchor
+    }
+
+    let stub = if cfg.stub_len > 0.0f32 && std.f32.is_finite(cfg.stub_len) { cfg.stub_len } else { 0.0f32 }
+    let pad = if cfg.obstacle_pad > 0.0f32 && std.f32.is_finite(cfg.obstacle_pad) { cfg.obstacle_pad } else { 0.0f32 }
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(32u64)
+
+    let .Some(s_stub) = resolve_anchor_stub(src, dst, stub, pad, obstacles, bvh, mut scratch) else {
+        fail .BlockedStart
+    }
+    let .Some(d_stub) = resolve_anchor_stub(dst, src, stub, pad, obstacles, bvh, mut scratch) else {
+        fail .BlockedGoal
+    }
+
+    if src.x == dst.x && src.y == dst.y {
+        return route_manhattan_into(src, dst, 0.0f32, mut buf)
+    }
+
+    // Fast path: verify L/Z/U pattern against ALL obstacles via BVH.
+    let px: [f32; 8] = [0.0f32; 8]
+    let py: [f32; 8] = [0.0f32; 8]
+    let pn = build_pattern_pts_stubs(src, dst, s_stub, d_stub, mut px, mut py)
+    if obstacles.len() == 0u64
+        || path_clear_bvh(px, py, pn, src, dst, pad, obstacles, bvh, mut scratch)
+    {
+        return commit_simplified(px, py, pn, mut buf)
+    }
+
+    let sx = src.x + src.side.dx() * s_stub
+    let sy = src.y + src.side.dy() * s_stub
+    let tx = dst.x + dst.side.dx() * d_stub
+    let ty = dst.y + dst.side.dy() * d_stub
+
+    let base_box = SpatialBox.new(src.x, src.y, dst.x, dst.y)
+        .union_box(SpatialBox.new(sx, sy, tx, ty))
+    let span = std.f32.max(base_box.max_x - base_box.min_x, base_box.max_y - base_box.min_y)
+    let margin = std.f32.max(span * 0.5f32, stub * 4.0f32) + pad + 16.0f32
+    let corridor = base_box.expand(margin)
+
+    let full_x: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let full_y: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let status = run_astar_on_corridor(
+        src, dst, sx, sy, tx, ty, stub, pad, corridor, obstacles, bvh,
+        mut scratch, mut full_x, mut full_y,
+    )
+
+    // If local corridor was walled off and more obstacles exist outside corridor, expand once to escape long walls.
+    if status == 1u8 {
+        let local_cand: Vec<u32> = Vec.with_capacity<u32>(32u64)
+        bvh.query_rect(corridor, mut local_cand)
+        if local_cand.len() < obstacles.len() {
+            let wide = corridor.expand(std.f32.max(span * 2.0f32, 256.0f32) + pad * 4.0f32)
+            status = run_astar_on_corridor(
+                src, dst, sx, sy, tx, ty, stub, pad, wide, obstacles, bvh,
+                mut scratch, mut full_x, mut full_y,
+            )
+        }
+    }
+
+    if status == 2u8 {
+        fail .ExpansionBudgetExceeded
+    }
+    if status != 0u8 || !path_clear_bvh(full_x.view_of(), full_y.view_of(), full_x.len(), src, dst, pad, obstacles, bvh, mut scratch) {
+        fail .NoCollisionFreePath
+    }
+
+    commit_simplified(full_x.view_of(), full_y.view_of(), full_x.len(), mut buf)
+}
+
+/// Backward-compatible obstacle-aware orthogonal Manhattan router backed by `vein_spatial.BvhIndex`.
+/// Delegates to `route_manhattan_strict` (unbounded blockers, stub validation, BVH-verified clearance);
+/// falls back to the L/Z/U pattern only when endpoints are completely enclosed or unroutable.
+pub fn route_manhattan_avoid(
+    src: RouteAnchor,
+    dst: RouteAnchor,
+    cfg: RouteConfig,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut buf: PolylineBuffer,
+) -> PolylineRoute {
+    try {
+        route_manhattan_strict(src, dst, cfg, obstacles, bvh, mut buf)?
+    } catch {
+        RouteError.InvalidAnchor => PolylineRoute { start: buf.len().to_u32(), len: 0u32 },
+        RouteError.BlockedStart | RouteError.BlockedGoal | RouteError.ExpansionBudgetExceeded | RouteError.NoCollisionFreePath => {
+            route_manhattan_into(src, dst, cfg.stub_len, mut buf)
+        },
+    }
+}

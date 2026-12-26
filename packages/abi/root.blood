@@ -1,0 +1,7 @@
+namespace vein.abi
+
+// cdylib / freestanding WASM entry anchor for vein_abi.
+
+pub fn main() -> u8 {
+    0u8
+}

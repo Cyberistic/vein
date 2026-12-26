@@ -1,0 +1,370 @@
+// Hierarchical fractal LOD cluster tree and aggregated bus edge proxies.
+
+/// Sentinel representing no parent or no cluster.
+pub const LOD_NIL: u32 = 0xFFFF_FFFFu32
+
+/// Streaming hydration state of a cluster's internal subtree.
+@derive(Copy, Eq, Show)
+pub enum HydrationState {
+    Unloaded
+    Summary
+    Hydrated
+}
+
+/// Typed errors for LOD hierarchy construction.
+@derive(Copy, Eq, Show)
+pub enum LodError {
+    InvalidParent
+}
+
+/// Public cluster snapshot returned by `LodTree.cluster(id)`.
+@derive(Copy, Eq, Show)
+pub struct LodCluster {
+    pub bounds: Aabb64
+    pub id: u32
+    pub parent: u32
+    pub first_child: u32
+    pub child_count: u32
+    pub total_nodes: u32
+    pub total_edges: u32
+    pub proxy_color: u32
+    pub depth: u16
+    pub is_leaf: bool
+    pub hydration: HydrationState
+}
+
+/// Compact internal 59-byte SoA storage record (omits redundant `id` == index and `is_leaf` == `child_count == 0`).
+@derive(Copy, std.SoA)
+priv struct LodSlot {
+    pub bounds: Aabb64
+    pub parent: u32
+    pub first_child: u32
+    pub child_count: u32
+    pub total_nodes: u32
+    pub total_edges: u32
+    pub proxy_color: u32
+    pub depth: u16
+    pub hydration: HydrationState
+}
+
+/// Aggregated cross-cluster edge bundle rendered at coarse zoom levels.
+@derive(Copy, Eq, Show)
+pub struct BusProxy {
+    pub src_cluster: u32
+    pub dst_cluster: u32
+    pub wire_count: u32
+    pub signal_bits: u32
+    pub width_hint: f32
+}
+
+/// Flat SoA fractal LOD hierarchy with CSR child links, monotone error bounds, and aggregated bus proxies.
+pub struct LodTree {
+    priv clusters: LodSlot.SoA
+    priv child_ids: Vec<u32>
+    priv roots: Vec<u32>
+    priv buses: Vec<BusProxy>
+    // Lazily allocated only when `set_cluster_error` is called; default error is max(width, height).
+    priv self_error: Vec<f64>
+    // Exact-sized in `finalize()`; `parent_error` is derived in O(1) via `subtree_max_error[parent]`.
+    priv subtree_max_error: Vec<f64>
+}
+
+/// Construct an empty `LodTree`.
+pub fn LodTree.new() -> LodTree {
+    LodTree {
+        clusters: LodSlot.SoA.new(),
+        child_ids: [],
+        roots: [],
+        buses: [],
+        self_error: [],
+        subtree_max_error: [],
+    }
+}
+
+/// Construct an empty `LodTree` pre-reserved for `cap` clusters (avoids geometric doubling in WASM/native).
+pub fn LodTree.with_capacity(cap: u64) -> LodTree {
+    LodTree {
+        clusters: LodSlot.SoA.with_capacity(cap),
+        child_ids: [],
+        roots: [],
+        buses: [],
+        self_error: [],
+        subtree_max_error: [],
+    }
+}
+
+/// Number of clusters in the tree.
+pub fn LodTree.cluster_count(tree: LodTree) -> u32 {
+    tree.clusters.len().to_u32()
+}
+
+/// Number of aggregated bus proxies registered in the tree.
+pub fn LodTree.bus_count(tree: LodTree) -> u32 {
+    tree.buses.len().to_u32()
+}
+
+/// Logical live storage footprint in bytes (59 B/cluster SoA + 4 B CSR + 8 B monotone error = 71 B/cluster).
+pub fn LodTree.approx_bytes(tree: LodTree) -> u64 {
+    tree.clusters.len() * 59u64
+        + tree.child_ids.len() * 4u64
+        + tree.roots.len() * 4u64
+        + tree.buses.len() * 20u64
+        + tree.self_error.len() * 8u64
+        + tree.subtree_max_error.len() * 8u64
+}
+
+/// Read a cluster snapshot by id, or `.None` if out of bounds.
+pub fn LodTree.cluster(tree: LodTree, id: u32) -> Option<LodCluster> {
+    let i = id.to_u64()
+    if i >= tree.clusters.len() {
+        return .None
+    }
+    let cc = tree.clusters.child_count[i]
+    .Some(LodCluster {
+        bounds: tree.clusters.bounds[i],
+        id: id,
+        parent: tree.clusters.parent[i],
+        first_child: tree.clusters.first_child[i],
+        child_count: cc,
+        total_nodes: tree.clusters.total_nodes[i],
+        total_edges: tree.clusters.total_edges[i],
+        proxy_color: tree.clusters.proxy_color[i],
+        depth: tree.clusters.depth[i],
+        is_leaf: cc == 0u32,
+        hydration: tree.clusters.hydration[i],
+    })
+}
+
+/// Append a top-level root cluster and return its dense `u32` cluster id.
+pub fn LodTree.add_root(
+    mut tree: LodTree,
+    bounds: Aabb64,
+    total_nodes: u32,
+    total_edges: u32,
+    hydration: HydrationState,
+    proxy_color: u32,
+) -> u32 {
+    let id = tree.clusters.len().to_u32()
+    tree.clusters.push(LodSlot {
+        bounds: bounds,
+        parent: LOD_NIL,
+        first_child: 0u32,
+        child_count: 0u32,
+        total_nodes: total_nodes,
+        total_edges: total_edges,
+        proxy_color: proxy_color,
+        depth: 0u16,
+        hydration: hydration,
+    })
+    if !tree.self_error.is_empty() {
+        tree.self_error.push(std.f64.max(bounds.width(), bounds.height()))
+    }
+    tree.roots.push(id)
+    id
+}
+
+/// Append a child cluster under `parent`. Strictly enforces `parent < child` so cycles are impossible.
+pub fn LodTree.add_child(
+    mut tree: LodTree,
+    parent: u32,
+    bounds: Aabb64,
+    total_nodes: u32,
+    total_edges: u32,
+    hydration: HydrationState,
+    proxy_color: u32,
+) -> u32 fails { LodError } {
+    if parent.to_u64() >= tree.clusters.len() {
+        fail .InvalidParent
+    }
+    let id = tree.clusters.len().to_u32()
+    let p_depth = tree.clusters.depth[parent.to_u64()]
+    let next_depth: u16 = if p_depth < 65535u16 { p_depth + 1u16 } else { 65535u16 }
+    tree.clusters.push(LodSlot {
+        bounds: bounds,
+        parent: parent,
+        first_child: 0u32,
+        child_count: 0u32,
+        total_nodes: total_nodes,
+        total_edges: total_edges,
+        proxy_color: proxy_color,
+        depth: next_depth,
+        hydration: hydration,
+    })
+    if !tree.self_error.is_empty() {
+        tree.self_error.push(std.f64.max(bounds.width(), bounds.height()))
+    }
+    id
+}
+
+/// Register an aggregated bus proxy between two existing clusters. Returns `false` if either endpoint is invalid.
+pub fn LodTree.add_bus(mut tree: LodTree, bus: BusProxy) -> bool {
+    let n = tree.clusters.len()
+    if bus.src_cluster.to_u64() >= n || bus.dst_cluster.to_u64() >= n {
+        return false
+    }
+    tree.buses.push(bus)
+    true
+}
+
+/// Update a cluster's streaming hydration state in O(1). Returns `false` if `id` is out of bounds.
+pub fn LodTree.set_hydration(mut tree: LodTree, id: u32, state: HydrationState) -> bool {
+    let i = id.to_u64()
+    if i >= tree.clusters.len() {
+        return false
+    }
+    tree.clusters.hydration[i] = state
+    true
+}
+
+/// Set an explicit non-negative object-space simplification error for cluster `id`.
+pub fn LodTree.set_cluster_error(mut tree: LodTree, id: u32, err: f64) -> bool {
+    let n = tree.clusters.len()
+    let i = id.to_u64()
+    if i >= n || !std.f64.is_finite(err) || err < 0.0 {
+        return false
+    }
+    if tree.self_error.is_empty() {
+        let errs: Vec<f64> = Vec.with_capacity<f64>(n)
+        for k in 0u64..n {
+            let b = tree.clusters.bounds[k]
+            errs.push(std.f64.max(b.width(), b.height()))
+        }
+        tree.self_error = errs
+    }
+    tree.self_error[i] = err
+    true
+}
+
+/// Object-space self error of cluster `id` (`0.0` if out of bounds).
+pub fn LodTree.cluster_self_error(tree: LodTree, id: u32) -> f64 {
+    let i = id.to_u64()
+    if i >= tree.clusters.len() { return 0.0 }
+    if i < tree.self_error.len() {
+        tree.self_error[i]
+    } else {
+        let b = tree.clusters.bounds[i]
+        std.f64.max(b.width(), b.height())
+    }
+}
+
+/// Strictly monotone maximum error across cluster `id`'s entire subtree (`parent >= child`).
+pub fn LodTree.cluster_subtree_max_error(tree: LodTree, id: u32) -> f64 {
+    let i = id.to_u64()
+    if i >= tree.clusters.len() { return 0.0 }
+    if i < tree.subtree_max_error.len() {
+        tree.subtree_max_error[i]
+    } else {
+        tree.cluster_self_error(id)
+    }
+}
+
+/// Parent `subtree_max_error` for cluster `id` (`+inf` for roots, `0.0` if OOB), derived in O(1).
+pub fn LodTree.cluster_parent_error(tree: LodTree, id: u32) -> f64 {
+    let i = id.to_u64()
+    if i >= tree.clusters.len() { return 0.0 }
+    let p = tree.clusters.parent[i]
+    if p == LOD_NIL { std.f64.INFINITY } else { tree.cluster_subtree_max_error(p) }
+}
+
+/// Pack exact-sized CSR child ranges, compute depths, and propagate monotone enclosing bounds & errors bottom-up.
+pub fn LodTree.finalize(mut tree: LodTree) {
+    let n = tree.clusters.len()
+    if n == 0u64 {
+        tree.child_ids = []
+        tree.roots = []
+        tree.subtree_max_error = []
+        return
+    }
+
+    // Pass 1: count direct children per parent and count roots.
+    let root_count: u64 = 0u64
+    let total_children: u64 = 0u64
+    for i in 0u64..n {
+        tree.clusters.child_count[i] = 0u32
+        tree.clusters.first_child[i] = 0u32
+    }
+    for i in 0u64..n {
+        let p = tree.clusters.parent[i]
+        if p == LOD_NIL {
+            root_count += 1u64
+            tree.clusters.depth[i] = 0u16
+        } else {
+            let pi = p.to_u64()
+            tree.clusters.child_count[pi] += 1u32
+            let pd = tree.clusters.depth[pi]
+            tree.clusters.depth[i] = if pd < 65535u16 { pd + 1u16 } else { 65535u16 }
+            total_children += 1u64
+        }
+    }
+
+    // Pass 2: exact-sized roots & CSR child_ids; reuse `first_child` as scatter cursor (0 temp Vec!).
+    let roots: Vec<u32> = Vec.with_capacity<u32>(root_count)
+    let child_ids: Vec<u32> = Vec.with_capacity<u32>(total_children)
+    for _ in 0u64..total_children { child_ids.push(0u32) }
+
+    let off: u32 = 0u32
+    for i in 0u64..n {
+        tree.clusters.first_child[i] = off
+        off += tree.clusters.child_count[i]
+        if tree.clusters.parent[i] == LOD_NIL {
+            roots.push(i.to_u32())
+        }
+    }
+    for i in 0u64..n {
+        let p = tree.clusters.parent[i]
+        if p != LOD_NIL {
+            let pi = p.to_u64()
+            let pos = tree.clusters.first_child[pi]
+            child_ids[pos.to_u64()] = i.to_u32()
+            tree.clusters.first_child[pi] = pos + 1u32
+        }
+    }
+    // Restore exact CSR start offsets in place.
+    for i in 0u64..n {
+        tree.clusters.first_child[i] -= tree.clusters.child_count[i]
+    }
+    tree.roots = roots
+    tree.child_ids = child_ids
+
+    // Pass 3: exact-sized monotone `subtree_max_error` + bottom-up bounds/counts inside Arena temporaries.
+    let sub_err: Vec<f64> = Vec.with_capacity<f64>(n)
+    let has_custom_err = tree.self_error.len() == n
+    for i in 0u64..n {
+        let b = tree.clusters.bounds[i]
+        let geo = std.f64.max(b.width(), b.height())
+        let se = if has_custom_err { std.f64.max(tree.self_error[i], geo) } else { geo }
+        sub_err.push(se)
+    }
+
+    provide { std.mem.Arena } {
+        let sum_nodes: [u32] = std.slice.new<u32>(n, 0u32)
+        let sum_edges: [u32] = std.slice.new<u32>(n, 0u32)
+        for rev in 0u64..n {
+            let i = n - 1u64 - rev
+            let b = tree.clusters.bounds[i]
+            let geo = std.f64.max(b.width(), b.height())
+            if geo > sub_err[i] {
+                sub_err[i] = geo
+            }
+            if sum_nodes[i] > tree.clusters.total_nodes[i] {
+                tree.clusters.total_nodes[i] = sum_nodes[i]
+            }
+            if sum_edges[i] > tree.clusters.total_edges[i] {
+                tree.clusters.total_edges[i] = sum_edges[i]
+            }
+            let p = tree.clusters.parent[i]
+            if p != LOD_NIL {
+                let pi = p.to_u64()
+                tree.clusters.bounds[pi] = tree.clusters.bounds[pi].union(tree.clusters.bounds[i])
+                if sub_err[i] > sub_err[pi] {
+                    sub_err[pi] = sub_err[i]
+                }
+                let cn = tree.clusters.total_nodes[i]
+                sum_nodes[pi] = if sum_nodes[pi] <= std.u32.MAX - cn { sum_nodes[pi] + cn } else { std.u32.MAX }
+                let ce = tree.clusters.total_edges[i]
+                sum_edges[pi] = if sum_edges[pi] <= std.u32.MAX - ce { sum_edges[pi] + ce } else { std.u32.MAX }
+            }
+        }
+    }
+    tree.subtree_max_error = sub_err
+}

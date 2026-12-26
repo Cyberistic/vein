@@ -1,0 +1,180 @@
+namespace vein.pcb
+
+// Failure-first, optimization, USB diff-pair length-matching, WASM ABI,
+// and std.Tape property fuzz tests for the Capacity-Mesh PCB autorouter.
+
+test "CapacityMesh builds adaptive 2-layer cells around pads with positive edge capacities" {
+    let board = esp32_s3_usb_devkit()?
+    let rules = DrcRules.default()
+    let mesh = CapacityMesh.build(board, rules, 0.25f32, 0.60f32, 4u8)
+
+    assert mesh.cells.len() >= 16
+    assert mesh.edges.len() >= 20
+    let saw_obstacle_cell = false
+    let saw_free_cell = false
+    for i in 0..mesh.cells.len() {
+        let c = mesh.cells[i]
+        assert c.x1 > c.x0 && c.y1 > c.y0
+        if c.obstacle_mask != 0u8 { saw_obstacle_cell = true } else { saw_free_cell = true }
+    }
+    assert saw_obstacle_cell && saw_free_cell
+
+    for i in 0..mesh.edges.len() {
+        let e = mesh.edges[i]
+        assert e.shared_len_mm > 0.05f32
+        assert e.capacity_f >= 1u16 && e.capacity_b >= 1u16
+    }
+}
+
+test "autoroute_capacity_mesh and optimize_pcb_traces strictly improve ESP32-S3 USB DevKit at 0 DRC" {
+    let board = esp32_s3_usb_devkit()?
+    let rules = DrcRules.default()
+    let cfg = AutorouteConfig.default()
+
+    let (mesh, ar) = autoroute_capacity_mesh(mut board, rules, cfg)?
+    assert mesh.cells.len() >= 16
+    assert ar.routed_connections == ar.total_connections
+    assert ar.total_connections >= 10u32
+    assert ar.drc_violations == 0u32
+    assert ar.copper_length_mm > 0.0f32
+
+    // Optimization must strictly shorten copper & reduce 90-degree bends while keeping 0 DRC.
+    let opt = optimize_pcb_traces(mut board, rules)?
+    assert opt.drc_violations == 0u32
+    assert opt.copper_after_mm < opt.copper_before_mm
+    assert opt.bends_90_after <= opt.bends_90_before
+    assert opt.vias_after <= opt.vias_before
+
+    // USB D+/D- differential pair serpentine matching brings skew strictly < 0.1 mm at 0 DRC.
+    let .Some(dp) = board.find_net_by_name("USB_DP") else { assert false; return }
+    let .Some(dm) = board.find_net_by_name("USB_DM") else { assert false; return }
+    let diff = match_diff_pair_length(mut board, dp, dm, rules)?
+    assert diff.drc_violations == 0u32
+    assert diff.skew_after_mm < 0.1f32
+}
+
+test "optimize_pcb_traces eliminates unnecessary vias via single-layer rip-up while staying 0 DRC" {
+    let b = PcbBoard.new(60.0f32, 40.0f32)?
+    let r1 = b.add_component(.Smd0603Resistor, 12.0f32, 16.0f32, 0.0f32, "R1", "10k")
+    let r2 = b.add_component(.Smd0603Resistor, 44.0f32, 24.0f32, 0.0f32, "R2", "10k")
+    let pins: [NetPin; 2] = [NetPin { comp_idx: r1, pin_num: 2 }, NetPin { comp_idx: r2, pin_num: 1 }]
+    let n0 = b.add_net("SIG", pins)?
+
+    // Construct an artificial 2-layer trace with 2 redundant vias + staircase jogs.
+    let p0 = pad_world_center(find_footprint_pad(.Smd0603Resistor, 2) ?? PadDef {
+        local_x_mm: 0.8f32, local_y_mm: 0.0f32, w_mm: 0.8f32, h_mm: 0.95f32, layer: .FrontCu, pin_num: 2
+    }, 12.0f32, 16.0f32, 0.0f32)
+    let p1 = pad_world_center(find_footprint_pad(.Smd0603Resistor, 1) ?? PadDef {
+        local_x_mm: -0.8f32, local_y_mm: 0.0f32, w_mm: 0.8f32, h_mm: 0.95f32, layer: .FrontCu, pin_num: 1
+    }, 44.0f32, 24.0f32, 0.0f32)
+
+    let s1x: [f32; 2] = [p0.x, 18.0f32]
+    let s1y: [f32; 2] = [p0.y, 16.0f32]
+    b.push_trace_points(n0, .FrontCu, 0.25f32, s1x, s1y)?
+    b.add_via(n0, 18.0f32, 16.0f32, 0.30f32, 0.60f32)?
+    let bx: [f32; 4] = [18.0f32, 28.0f32, 28.0f32, 38.0f32]
+    let by: [f32; 4] = [16.0f32, 16.0f32, 24.0f32, 24.0f32]
+    b.push_trace_points(n0, .BackCu, 0.25f32, bx, by)?
+    b.add_via(n0, 38.0f32, 24.0f32, 0.30f32, 0.60f32)?
+    let s2x: [f32; 2] = [38.0f32, p1.x]
+    let s2y: [f32; 2] = [24.0f32, p1.y]
+    b.push_trace_points(n0, .FrontCu, 0.25f32, s2x, s2y)?
+
+    let rules = DrcRules.default()
+    assert run_drc(b, rules).len() == 0
+    assert b.via_count() == 2u32
+
+    let rep = optimize_pcb_traces(mut b, rules)?
+    assert rep.drc_violations == 0u32
+    assert rep.vias_before == 2u32
+    assert rep.vias_after == 0u32
+    assert rep.copper_after_mm < rep.copper_before_mm
+}
+
+test "vein_life_devboard and esp32_s3_devkit autoroute and optimize with 0 DRC violations" {
+    let rules = DrcRules.default()
+    let cfg = AutorouteConfig.default()
+
+    let life = vein_life_devboard()?
+    let (_m1, r1) = autoroute_capacity_mesh(mut life, rules, cfg)?
+    assert r1.routed_connections == r1.total_connections
+    assert r1.drc_violations == 0u32
+    let o1 = optimize_pcb_traces(mut life, rules)?
+    assert o1.drc_violations == 0u32
+    assert o1.copper_after_mm <= o1.copper_before_mm + 1e-3f32
+
+    let esp = esp32_s3_devkit()?
+    let (_m2, r2) = autoroute_capacity_mesh(mut esp, rules, cfg)?
+    assert r2.routed_connections == r2.total_connections
+    assert r2.drc_violations == 0u32
+    let o2 = optimize_pcb_traces(mut esp, rules)?
+    assert o2.drc_violations == 0u32
+    assert o2.copper_after_mm <= o2.copper_before_mm + 1e-3f32
+}
+
+test "vein_pcb WASM ABI lifecycle, invalid handles, and flat readout buffers work cleanly" {
+    assert vein_pcb_abi_version() == PCB_ABI_VERSION
+    assert pcb_destroy(0u64) == PCB_E_HANDLE
+    assert pcb_autoroute(0u64, 4i32) == PCB_E_HANDLE
+
+    let h = pcb_create_esp32()
+    assert h != 0u64
+    assert pcb_autoroute(h, 4i32) == PCB_OK
+    assert pcb_optimize(h) == PCB_OK
+    assert pcb_match_usb(h) == PCB_OK
+
+    let summary: [f32; 20] = [0.0f32; 20]
+    assert pcb_read_summary(h, mut summary) == 20i32
+    assert summary[0] == 76.0f32 && summary[1] == 44.0f32
+    assert summary[13] == 0.0f32 // 0 DRC violations
+    assert summary[15] < 0.1f32  // USB skew < 0.1 mm
+
+    let mesh_buf: Vec<f32> = Vec.with_capacity<f32>(4096)
+    for _ in 0u64..4096u64 { mesh_buf.push(0.0f32) }
+    let cells_written = pcb_read_mesh(h, mut mesh_buf.items.slice_mut(0u64, 4096u64))
+    assert cells_written > 0i32 && cells_written.to_f32() == summary[6]
+
+    let trace_buf: Vec<f32> = Vec.with_capacity<f32>(4096)
+    for _ in 0u64..4096u64 { trace_buf.push(0.0f32) }
+    let segs_written = pcb_read_traces(h, mut trace_buf.items.slice_mut(0u64, 4096u64))
+    assert segs_written > 0i32 && segs_written.to_f32() == summary[18]
+
+    assert pcb_destroy(h) == PCB_OK
+    assert pcb_destroy(h) == PCB_E_HANDLE
+}
+
+test "fuzz CapacityMesh autorouter and optimizer preserve 0 clearance violations on random placements" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let b = PcbBoard.new(80.0f32, 60.0f32)?
+    let rules = DrcRules.default()
+
+    // Place 4 non-overlapping 0603 resistors on spaced grid slots with random jitter.
+    let cols: [f32; 4] = [14.0f32, 34.0f32, 54.0f32, 66.0f32]
+    let ids: Vec<u32> = []
+    for i in 0..4u64 {
+        let jx = t.uint_span(0, 4).to_f32()
+        let jy = t.uint_span(10, 48).to_f32()
+        let id = b.add_component(.Smd0603Resistor, cols[i] + jx, jy, 0.0f32, "R$i", "1k")
+        ids.push(id)
+    }
+
+    let n0: [NetPin; 2] = [NetPin { comp_idx: ids[0], pin_num: 2 }, NetPin { comp_idx: ids[2], pin_num: 1 }]
+    let n1: [NetPin; 2] = [NetPin { comp_idx: ids[1], pin_num: 2 }, NetPin { comp_idx: ids[3], pin_num: 1 }]
+    let _a = b.add_net("NET_A", n0)?
+    let _b = b.add_net("NET_B", n1)?
+
+    let cfg = AutorouteConfig {
+        trace_width_mm: 0.25f32
+        via_drill_mm: 0.30f32
+        via_pad_mm: 0.60f32
+        via_cost_mm: 6.5f32
+        capacity_depth: 3u8
+        max_iters: 6u32
+    }
+    let (_mesh, ar) = autoroute_capacity_mesh(mut b, rules, cfg)?
+    assert ar.drc_violations == 0u32
+
+    let opt = optimize_pcb_traces(mut b, rules)?
+    assert opt.drc_violations == 0u32
+    assert opt.copper_after_mm <= opt.copper_before_mm + 1e-3f32
+}

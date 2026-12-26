@@ -1,0 +1,298 @@
+namespace vein.session
+
+/// Canonical key code for Escape (cancels active gesture or pops subgraph portal).
+pub const KEY_ESCAPE: u32 = 27u32
+/// Default undo depth for a new `Session`.
+pub const DEFAULT_UNDO_DEPTH: u64 = 256u64
+
+/// Canonical host-agnostic input event consumed by `Session.handle_input`.
+@derive(Copy, Eq, Show)
+pub enum InputEvent {
+    PointerDown { sx: f64, sy: f64, button: u8, shift: bool, alt: bool, space: bool }
+    PointerMove { sx: f64, sy: f64, shift: bool, alt: bool }
+    PointerUp { sx: f64, sy: f64, button: u8 }
+    Wheel { sx: f64, sy: f64, delta_y: f64, ctrl: bool }
+    KeyDown { key_code: u32, shift: bool, ctrl: bool }
+}
+
+/// Active interaction gesture state of a Vein editing session.
+@derive(Copy, Eq, Show)
+pub enum GestureState {
+    Idle
+    Panning { last_sx: f64, last_sy: f64 }
+    DraggingNodes { start_world: Vec2d, last_world: Vec2d, snap_dx: f64, snap_dy: f64 }
+    MarqueeSelecting { start_world: Vec2d, cur_world: Vec2d, additive: bool }
+    ConnectingWire { src_port: PortId, cursor_world: Vec2d }
+    SubgraphPortal { target_node: NodeId, entering: bool }
+}
+
+/// Alignment axis for magnetic snap guides.
+@derive(Copy, Eq, Show)
+pub enum SnapAxis {
+    X
+    Y
+}
+
+/// Single magnetic alignment guide line produced by `compute_snap_guides`.
+@derive(Copy, Eq, Show)
+pub struct SnapGuide {
+    pub axis: SnapAxis
+    pub coord: f64
+    pub target_item: u32
+    pub delta: f64
+}
+
+/// Output of the deterministic magnetic alignment snap solver.
+@derive(Eq, Show)
+pub struct SnapResult {
+    pub dx: f64
+    pub dy: f64
+    pub guide_x: Option<SnapGuide>
+    pub guide_y: Option<SnapGuide>
+}
+
+priv fn axis_anchors(lo: f64, hi: f64) -> (f64, f64, f64) {
+    (lo, lo + (hi - lo) * 0.5, hi)
+}
+
+/// Pure zero-allocation magnetic alignment snap solver over candidate world AABBs.
+pub fn compute_snap_guides(
+    dragged_bounds: Aabb64,
+    candidate_boxes: [Aabb64],
+    candidate_ids: [u32],
+    screen_threshold_px: f64,
+    zoom: f64,
+) -> SnapResult {
+    let empty_res = SnapResult { dx: 0.0, dy: 0.0, guide_x: .None, guide_y: .None }
+    if dragged_bounds.is_empty()
+        || !std.f64.is_finite(screen_threshold_px)
+        || screen_threshold_px <= 0.0
+    {
+        return empty_res
+    }
+    let tol = screen_threshold_px / safe_zoom(zoom)
+    let count = if candidate_boxes.len() < candidate_ids.len() { candidate_boxes.len() } else { candidate_ids.len() }
+
+    let dx_anc = axis_anchors(dragged_bounds.min_x, dragged_bounds.max_x)
+    let dy_anc = axis_anchors(dragged_bounds.min_y, dragged_bounds.max_y)
+    let best_x_abs: f64 = tol + 1.0
+    let best_y_abs: f64 = tol + 1.0
+    let guide_x: Option<SnapGuide> = .None
+    let guide_y: Option<SnapGuide> = .None
+
+    for i in 0u64..count {
+        let cb = candidate_boxes[i]
+        if cb.is_empty() { continue }
+        let cid = candidate_ids[i]
+        let cx_anc = axis_anchors(cb.min_x, cb.max_x)
+        let cy_anc = axis_anchors(cb.min_y, cb.max_y)
+
+        let d_xs = [dx_anc.0, dx_anc.1, dx_anc.2]
+        let c_xs = [cx_anc.0, cx_anc.1, cx_anc.2]
+        for a in 0u64..3u64 {
+            for b in 0u64..3u64 {
+                let delta = c_xs[b] - d_xs[a]
+                let ad = delta.abs()
+                if ad <= tol {
+                    let better = ad < best_x_abs
+                        || (ad == best_x_abs && match guide_x { .Some(g) => cid < g.target_item, .None => true })
+                    if better {
+                        best_x_abs = ad
+                        guide_x = .Some(SnapGuide { axis: .X, coord: c_xs[b], target_item: cid, delta })
+                    }
+                }
+            }
+        }
+
+        let d_ys = [dy_anc.0, dy_anc.1, dy_anc.2]
+        let c_ys = [cy_anc.0, cy_anc.1, cy_anc.2]
+        for a in 0u64..3u64 {
+            for b in 0u64..3u64 {
+                let delta = c_ys[b] - d_ys[a]
+                let ad = delta.abs()
+                if ad <= tol {
+                    let better = ad < best_y_abs
+                        || (ad == best_y_abs && match guide_y { .Some(g) => cid < g.target_item, .None => true })
+                    if better {
+                        best_y_abs = ad
+                        guide_y = .Some(SnapGuide { axis: .Y, coord: c_ys[b], target_item: cid, delta })
+                    }
+                }
+            }
+        }
+    }
+
+    let dx = match guide_x { .Some(g) => g.delta, .None => 0.0 }
+    let dy = match guide_y { .Some(g) => g.delta, .None => 0.0 }
+    SnapResult { dx, dy, guide_x, guide_y }
+}
+
+/// Saved breadcrumb entry on the subgraph portal navigation stack.
+@derive(Copy, Eq, Show)
+pub struct PortalFrame {
+    pub cell_node: NodeId
+    pub saved_cx: f64
+    pub saved_cy: f64
+    pub saved_zoom: f64
+}
+
+/// Interactive editing session owning camera, gesture FSM, selection, portal stack, and undo history.
+pub struct Session {
+    pub camera: Camera
+    priv active_gesture: GestureState
+    priv selected: Vec<u32>
+    priv portal_stack: Vec<PortalFrame>
+    pub undo: UndoHistory
+    priv scratch_hits: Vec<u32>
+}
+
+/// Create a new interactive `Session` for a viewport of `(viewport_w, viewport_h)` pixels.
+pub fn Session.new(viewport_w: f32, viewport_h: f32) -> Session {
+    Session {
+        camera: Camera.new(0.0, 0.0, 1.0, viewport_w, viewport_h),
+        active_gesture: .Idle,
+        selected: [],
+        portal_stack: [],
+        undo: UndoHistory.new(DEFAULT_UNDO_DEPTH),
+        scratch_hits: Vec.with_capacity<u32>(64u64),
+    }
+}
+
+/// Current gesture state of the session.
+pub fn Session.gesture(s: Session) -> GestureState { s.active_gesture }
+/// Borrowed slice of currently selected item indices.
+pub fn Session.selected_view(s: Session) -> [u32] { s.selected.view_of() }
+/// Borrowed slice of the subgraph breadcrumb portal stack.
+pub fn Session.breadcrumbs(s: Session) -> [PortalFrame] { s.portal_stack.view_of() }
+
+/// True if `item` is currently in the selection set.
+pub fn Session.is_selected(s: Session, item: u32) -> bool {
+    s.selected.contains(item)
+}
+
+/// Clear all selected items.
+pub fn Session.clear_selection(mut s: Session) {
+    s.selected.clear()
+}
+
+/// Begin a wire-connection gesture starting from `src_port`.
+pub fn Session.start_wire_connect(mut s: Session, src_port: PortId, cursor_world: Vec2d) {
+    s.active_gesture = .ConnectingWire { src_port, cursor_world }
+}
+
+/// Push current camera pose onto the breadcrumb stack and smoothly animate into a subgraph's bounds.
+pub fn Session.enter_subgraph(mut s: Session, cell_node: NodeId, child_bounds: Aabb64) {
+    s.portal_stack.push(PortalFrame {
+        cell_node,
+        saved_cx: s.camera.cx,
+        saved_cy: s.camera.cy,
+        saved_zoom: s.camera.zoom,
+    })
+    s.active_gesture = .SubgraphPortal { target_node: cell_node, entering: true }
+    s.camera.animate_to_bounds(child_bounds, 32.0)
+}
+
+/// Pop the top subgraph breadcrumb and smoothly animate back to its saved camera pose.
+pub fn Session.exit_subgraph(mut s: Session) -> Option<NodeId> {
+    let popped = try s.portal_stack.pop()
+    let .Ok(frame) = popped else { return .None }
+    s.active_gesture = .SubgraphPortal { target_node: frame.cell_node, entering: false }
+    s.camera.animate_to(frame.saved_cx, frame.saved_cy, frame.saved_zoom)
+    .Some(frame.cell_node)
+}
+
+/// Select all items whose `BvhIndex` bounds intersect `world_rect` (replacing or adding to selection).
+pub fn Session.marquee_select(mut s: Session, bvh: BvhIndex, world_rect: Aabb64, additive: bool) {
+    if !additive { s.selected.clear() }
+    if world_rect.is_empty() { return }
+    let q = SpatialBox.new(
+        world_rect.min_x.to_f32(),
+        world_rect.min_y.to_f32(),
+        world_rect.max_x.to_f32(),
+        world_rect.max_y.to_f32(),
+    )
+    bvh.query_rect(q, mut s.scratch_hits)
+    for item in s.scratch_hits {
+        if !s.selected.contains(item) {
+            s.selected.push(item)
+        }
+    }
+    s.selected.sort()
+}
+
+/// Step the canonical gesture state machine with `ev` against spatial index `bvh`.
+pub fn Session.handle_input(mut s: Session, ev: InputEvent, bvh: BvhIndex) -> GestureState {
+    match ev {
+        .Wheel { sx, sy, delta_y, ctrl } => {
+            if std.f64.is_finite(delta_y) {
+                let clamped = std.f64.clamp(delta_y, -500.0, 500.0)
+                if ctrl {
+                    let factor = std.f64.exp(-clamped * 0.002)
+                    s.camera.zoom_to_cursor(sx, sy, factor)
+                } else {
+                    s.camera.pan_by_screen(0.0, -clamped)
+                }
+            }
+        },
+        .PointerDown { sx, sy, button, shift, alt: _, space } => {
+            if button == 1u8 || space {
+                s.active_gesture = .Panning { last_sx: sx, last_sy: sy }
+            } else if button == 0u8 {
+                let w = s.camera.screen_to_world(sx, sy)
+                bvh.query_point(w.x.to_f32(), w.y.to_f32(), mut s.scratch_hits)
+                if !s.scratch_hits.is_empty() {
+                    let hit = s.scratch_hits[0]
+                    if !shift && !s.selected.contains(hit) {
+                        s.selected.clear()
+                        s.selected.push(hit)
+                    } else if shift && !s.selected.contains(hit) {
+                        s.selected.push(hit)
+                    }
+                    s.active_gesture = .DraggingNodes { start_world: w, last_world: w, snap_dx: 0.0, snap_dy: 0.0 }
+                } else {
+                    if !shift { s.selected.clear() }
+                    s.active_gesture = .MarqueeSelecting { start_world: w, cur_world: w, additive: shift }
+                }
+            }
+        },
+        .PointerMove { sx, sy, shift: _, alt: _ } => {
+            match s.active_gesture {
+                .Panning { last_sx, last_sy } => {
+                    s.camera.pan_by_screen(sx - last_sx, sy - last_sy)
+                    s.active_gesture = .Panning { last_sx: sx, last_sy: sy }
+                },
+                .DraggingNodes { start_world, last_world: _, snap_dx, snap_dy } => {
+                    let w = s.camera.screen_to_world(sx, sy)
+                    s.active_gesture = .DraggingNodes { start_world, last_world: w, snap_dx, snap_dy }
+                },
+                .MarqueeSelecting { start_world, cur_world: _, additive } => {
+                    let w = s.camera.screen_to_world(sx, sy)
+                    s.active_gesture = .MarqueeSelecting { start_world, cur_world: w, additive }
+                },
+                .ConnectingWire { src_port, cursor_world: _ } => {
+                    let w = s.camera.screen_to_world(sx, sy)
+                    s.active_gesture = .ConnectingWire { src_port, cursor_world: w }
+                },
+                .Idle => {},
+                .SubgraphPortal { .. } => {},
+            }
+        },
+        .PointerUp { sx, sy, button: _ } => {
+            if s.active_gesture is .MarqueeSelecting { start_world, cur_world: _, additive } {
+                let end_world = s.camera.screen_to_world(sx, sy)
+                s.marquee_select(bvh, Aabb64.from_points(start_world, end_world), additive)
+            }
+            s.active_gesture = .Idle
+        },
+        .KeyDown { key_code, shift: _, ctrl: _ } => {
+            if key_code == KEY_ESCAPE {
+                if s.active_gesture != .Idle {
+                    s.active_gesture = .Idle
+                } else {
+                    let _popped = s.exit_subgraph()
+                }
+            }
+        },
+    }
+    s.active_gesture
+}

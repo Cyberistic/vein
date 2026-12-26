@@ -1,0 +1,261 @@
+// Exact wire and curve hit-testing: segments, polylines, and cubic Beziers.
+// All routines run in f64 internally with zero heap allocations.
+
+@derive(Copy)
+priv struct CubicFrame {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub x3: f64
+    pub y3: f64
+}
+
+@inline(always)
+priv fn dist_sq_segment_f64(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let apx = px - ax
+    let apy = py - ay
+    let ab_len_sq = abx * abx + aby * aby
+    if ab_len_sq <= 0.0 {
+        return apx * apx + apy * apy
+    }
+    let raw_t = (apx * abx + apy * aby) / ab_len_sq
+    let t = if raw_t < 0.0 { 0.0 } else if raw_t > 1.0 { 1.0 } else { raw_t }
+    let dx = (ax + abx * t) - px
+    let dy = (ay + aby * t) - py
+    dx * dx + dy * dy
+}
+
+@inline(always)
+priv fn f64_min4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let ab = if a < b { a } else { b }
+    let cd = if c < d { c } else { d }
+    if ab < cd { ab } else { cd }
+}
+
+@inline(always)
+priv fn f64_max4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let ab = if a > b { a } else { b }
+    let cd = if c > d { c } else { d }
+    if ab > cd { ab } else { cd }
+}
+
+@inline(always)
+priv fn dist_sq_ctrl_aabb(f: CubicFrame, px: f64, py: f64) -> f64 {
+    let min_x = f64_min4(f.x0, f.x1, f.x2, f.x3)
+    let max_x = f64_max4(f.x0, f.x1, f.x2, f.x3)
+    let min_y = f64_min4(f.y0, f.y1, f.y2, f.y3)
+    let max_y = f64_max4(f.y0, f.y1, f.y2, f.y3)
+    let dx = if px < min_x { min_x - px } else if px > max_x { px - max_x } else { 0.0 }
+    let dy = if py < min_y { min_y - py } else if py > max_y { py - max_y } else { 0.0 }
+    dx * dx + dy * dy
+}
+
+/// Exact Bernstein upper bound on `max_{t in [0,1]} |B(t) - chord(t)|`.
+/// Valid for all cubics including cusps, loops, and foldbacks (`P0 == P3`).
+@inline(always)
+priv fn cubic_chord_bound(f: CubicFrame) -> f64 {
+    let ux = 3.0 * f.x1 - 2.0 * f.x0 - f.x3
+    let uy = 3.0 * f.y1 - 2.0 * f.y0 - f.y3
+    let vx = 3.0 * f.x2 - f.x0 - 2.0 * f.x3
+    let vy = 3.0 * f.y2 - f.y0 - 2.0 * f.y3
+    let u2 = ux * ux + uy * uy
+    let v2 = vx * vx + vy * vy
+    0.25 * std.f64.sqrt(if u2 > v2 { u2 } else { v2 })
+}
+
+@inline(always)
+priv fn split_cubic(f: CubicFrame) -> (CubicFrame, CubicFrame) {
+    let m01x = 0.5 * (f.x0 + f.x1)
+    let m01y = 0.5 * (f.y0 + f.y1)
+    let m12x = 0.5 * (f.x1 + f.x2)
+    let m12y = 0.5 * (f.y1 + f.y2)
+    let m23x = 0.5 * (f.x2 + f.x3)
+    let m23y = 0.5 * (f.y2 + f.y3)
+    let m012x = 0.5 * (m01x + m12x)
+    let m012y = 0.5 * (m01y + m12y)
+    let m123x = 0.5 * (m12x + m23x)
+    let m123y = 0.5 * (m12y + m23y)
+    let midx = 0.5 * (m012x + m123x)
+    let midy = 0.5 * (m012y + m123y)
+    (
+        CubicFrame { x0: f.x0, y0: f.y0, x1: m01x, y1: m01y, x2: m012x, y2: m012y, x3: midx, y3: midy },
+        CubicFrame { x0: midx, y0: midy, x1: m123x, y1: m123y, x2: m23x, y2: m23y, x3: f.x3, y3: f.y3 },
+    )
+}
+
+/// Exact squared Euclidean distance from `(px, py)` to line segment `(ax, ay)-(bx, by)`.
+pub fn dist_sq_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    dist_sq_segment_f64(px.to_f64(), py.to_f64(), ax.to_f64(), ay.to_f64(), bx.to_f64(), by.to_f64()).to_f32()
+}
+
+/// True iff `(px, py)` lies within Euclidean distance `tol` of line segment `(ax, ay)-(bx, by)`.
+pub fn hit_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, tol: f32) -> bool {
+    if tol < 0.0 || std.f32.is_nan(tol) {
+        return false
+    }
+    if px < std.f32.min(ax, bx) - tol || px > std.f32.max(ax, bx) + tol
+        || py < std.f32.min(ay, by) - tol || py > std.f32.max(ay, by) + tol
+    {
+        return false
+    }
+    let tol64 = tol.to_f64()
+    dist_sq_segment_f64(px.to_f64(), py.to_f64(), ax.to_f64(), ay.to_f64(), bx.to_f64(), by.to_f64())
+        <= tol64 * tol64
+}
+
+/// Exact squared distance from `(px, py)` to polyline `(xs[i], ys[i])`. Returns `INFINITY` when empty.
+pub fn dist_sq_polyline(px: f32, py: f32, xs: [f32], ys: [f32]) -> f32 {
+    let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+    if n == 0u64 {
+        return std.f32.INFINITY
+    }
+    let px64 = px.to_f64()
+    let py64 = py.to_f64()
+    if n == 1u64 {
+        let dx = xs[0].to_f64() - px64
+        let dy = ys[0].to_f64() - py64
+        return (dx * dx + dy * dy).to_f32()
+    }
+    let best: f64 = std.f64.INFINITY
+    for i in 0u64..(n - 1u64) {
+        let d2 = dist_sq_segment_f64(px64, py64, xs[i].to_f64(), ys[i].to_f64(), xs[i + 1u64].to_f64(), ys[i + 1u64].to_f64())
+        if d2 < best {
+            best = d2
+        }
+    }
+    best.to_f32()
+}
+
+/// True iff `(px, py)` lies within Euclidean distance `tol` of polyline `(xs, ys)`.
+pub fn hit_polyline(px: f32, py: f32, xs: [f32], ys: [f32], tol: f32) -> bool {
+    if tol < 0.0 || std.f32.is_nan(tol) {
+        return false
+    }
+    let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+    if n == 0u64 {
+        return false
+    }
+    if n == 1u64 {
+        let dx = xs[0].to_f64() - px.to_f64()
+        let dy = ys[0].to_f64() - py.to_f64()
+        let t = tol.to_f64()
+        return dx * dx + dy * dy <= t * t
+    }
+    for i in 0u64..(n - 1u64) {
+        if hit_segment(px, py, xs[i], ys[i], xs[i + 1u64], ys[i + 1u64], tol) {
+            return true
+        }
+    }
+    false
+}
+
+/// Core adaptive de Casteljau branch-and-bound solver.
+/// When `early_hit_tol >= 0.0`, exits immediately as soon as distance `<= early_hit_tol` is proven.
+priv fn cubic_dist_sq_core(root: CubicFrame, qx: f64, qy: f64, early_hit_tol: f64) -> f64 {
+    let early = early_hit_tol >= 0.0
+    let tol_sq = if early { early_hit_tol * early_hit_tol } else { std.f64.INFINITY }
+    if early && dist_sq_ctrl_aabb(root, qx, qy) > tol_sq {
+        return std.f64.INFINITY
+    }
+    let d0 = (root.x0 - qx) * (root.x0 - qx) + (root.y0 - qy) * (root.y0 - qy)
+    let d3 = (root.x3 - qx) * (root.x3 - qx) + (root.y3 - qy) * (root.y3 - qy)
+    let best_d2 = if d0 < d3 { d0 } else { d3 }
+    if early && best_d2 <= tol_sq {
+        return best_d2
+    }
+    let flat_eps = if early && early_hit_tol > 0.0 { early_hit_tol * 1.0e-3 } else { 1.0e-6 }
+
+    let stack: [CubicFrame; 32] = [root; 32]
+    let depths: [u8; 32] = [0u8; 32]
+    let sp: u64 = 1u64
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let f = stack[sp]
+        let depth = depths[sp]
+        let limit_sq = if early { tol_sq } else { best_d2 }
+        if dist_sq_ctrl_aabb(f, qx, qy) > limit_sq {
+            continue
+        }
+        let err = cubic_chord_bound(f)
+        let chord_d2 = dist_sq_segment_f64(qx, qy, f.x0, f.y0, f.x3, f.y3)
+        let chord_d = std.f64.sqrt(chord_d2)
+        if early && chord_d + err <= early_hit_tol {
+            return chord_d2
+        }
+        let lower = chord_d - err
+        if lower > 0.0 && lower * lower > limit_sq {
+            continue
+        }
+        if err <= flat_eps || depth >= 22u8 {
+            if chord_d2 < best_d2 {
+                best_d2 = chord_d2
+            }
+            if early && chord_d2 <= tol_sq {
+                return chord_d2
+            }
+            continue
+        }
+        let (l, r) = split_cubic(f)
+        let nd = depth + 1u8
+        let md2 = (l.x3 - qx) * (l.x3 - qx) + (l.y3 - qy) * (l.y3 - qy)
+        if md2 < best_d2 {
+            best_d2 = md2
+            if early && md2 <= tol_sq {
+                return md2
+            }
+        }
+        let next_lim = if early { tol_sq } else { best_d2 }
+        let dl = dist_sq_ctrl_aabb(l, qx, qy)
+        let dr = dist_sq_ctrl_aabb(r, qx, qy)
+        let first = if dl <= dr { l } else { r }
+        let d_first = if dl <= dr { dl } else { dr }
+        let second = if dl <= dr { r } else { l }
+        let d_second = if dl <= dr { dr } else { dl }
+        if d_second <= next_lim {
+            stack[sp] = second
+            depths[sp] = nd
+            sp += 1u64
+        }
+        if d_first <= next_lim {
+            stack[sp] = first
+            depths[sp] = nd
+            sp += 1u64
+        }
+    }
+    best_d2
+}
+
+/// Squared Euclidean distance from `(px, py)` to cubic Bezier `(p0, p1, p2, p3)`.
+pub fn dist_sq_cubic_bezier(
+    px: f32, py: f32,
+    p0x: f32, p0y: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32, p3x: f32, p3y: f32,
+) -> f32 {
+    let root = CubicFrame {
+        x0: p0x.to_f64(), y0: p0y.to_f64(), x1: p1x.to_f64(), y1: p1y.to_f64(),
+        x2: p2x.to_f64(), y2: p2y.to_f64(), x3: p3x.to_f64(), y3: p3y.to_f64(),
+    }
+    cubic_dist_sq_core(root, px.to_f64(), py.to_f64(), -1.0).to_f32()
+}
+
+/// True iff `(px, py)` lies within Euclidean distance `tol` of cubic Bezier `(p0, p1, p2, p3)`.
+pub fn hit_cubic_bezier(
+    px: f32, py: f32,
+    p0x: f32, p0y: f32, p1x: f32, p1y: f32, p2x: f32, p2y: f32, p3x: f32, p3y: f32,
+    tol: f32,
+) -> bool {
+    if tol < 0.0 || std.f32.is_nan(tol) {
+        return false
+    }
+    let root = CubicFrame {
+        x0: p0x.to_f64(), y0: p0y.to_f64(), x1: p1x.to_f64(), y1: p1y.to_f64(),
+        x2: p2x.to_f64(), y2: p2y.to_f64(), x3: p3x.to_f64(), y3: p3y.to_f64(),
+    }
+    let tol64 = tol.to_f64()
+    cubic_dist_sq_core(root, px.to_f64(), py.to_f64(), tol64) <= tol64 * tol64
+}

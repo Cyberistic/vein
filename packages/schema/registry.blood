@@ -1,0 +1,341 @@
+namespace vein.schema
+
+// Domain-agnostic typed port-graph schema registry and pure validators.
+
+/// Registry of value types, port specs, node kinds, coercions, and constraints.
+pub struct SchemaRegistry {
+    pub domain_id: DomainId
+    pub domain_name: str
+    priv types: Vec<ValueKind>
+    priv ports: Vec<PortSpec>
+    priv node_kinds: Vec<NodeKindSpec>
+    priv coercions: Vec<CoercionRule>
+    priv constraints: Vec<Constraint>
+}
+
+pub fn SchemaRegistry.new(domain_id: DomainId, domain_name: str) -> SchemaRegistry {
+    SchemaRegistry {
+        domain_id
+        domain_name: domain_name.clone()
+        types: []
+        ports: []
+        node_kinds: []
+        coercions: []
+        constraints: []
+    }
+}
+
+/// Intern a ValueKind and return its compact TypeId.
+pub fn SchemaRegistry.register_type(mut reg: SchemaRegistry, kind: ValueKind) -> TypeId {
+    for i in 0..reg.types.len() {
+        if reg.types[i] == kind { return TypeId.new(i.to_u32()) }
+    }
+    let id = TypeId.new(reg.types.len().to_u32())
+    reg.types.push(kind)
+    id
+}
+
+/// Register a PortSpec and return its compact PortSpecId.
+pub fn SchemaRegistry.add_port(mut reg: SchemaRegistry, move spec: PortSpec) -> PortSpecId {
+    let _tid = reg.register_type(spec.value_kind)
+    let id = PortSpecId.new(reg.ports.len().to_u32())
+    reg.ports.push(move spec)
+    id
+}
+
+/// Register a NodeKindSpec and return its compact NodeKindId.
+pub fn SchemaRegistry.add_node_kind(mut reg: SchemaRegistry, move spec: NodeKindSpec) -> NodeKindId {
+    let id = NodeKindId.new(reg.node_kinds.len().to_u32())
+    reg.node_kinds.push(move spec)
+    id
+}
+
+/// Register a CoercionRule and return its index.
+pub fn SchemaRegistry.add_coercion(mut reg: SchemaRegistry, rule: CoercionRule) -> u32 {
+    let _f = reg.register_type(rule.from_kind)
+    let _t = reg.register_type(rule.to_kind)
+    let idx = reg.coercions.len().to_u32()
+    reg.coercions.push(rule)
+    idx
+}
+
+/// Register a Constraint in the closed algebra (deduplicated).
+pub fn SchemaRegistry.add_constraint(mut reg: SchemaRegistry, c: Constraint) {
+    if !reg.has_constraint(c) {
+        reg.constraints.push(c)
+    }
+}
+
+pub fn SchemaRegistry.type_kind(reg: SchemaRegistry, id: TypeId) -> Option<ValueKind> {
+    reg.types.get_cloned(id.raw.to_u64())
+}
+
+pub fn SchemaRegistry.port(reg: SchemaRegistry, id: PortSpecId) -> Option<view PortSpec> {
+    reg.ports.get_view(id.raw.to_u64())
+}
+
+pub fn SchemaRegistry.node_kind(reg: SchemaRegistry, id: NodeKindId) -> Option<view NodeKindSpec> {
+    reg.node_kinds.get_view(id.raw.to_u64())
+}
+
+pub fn SchemaRegistry.coercion(reg: SchemaRegistry, idx: u32) -> Option<CoercionRule> {
+    reg.coercions.get_cloned(idx.to_u64())
+}
+
+pub fn SchemaRegistry.find_node_kind(reg: SchemaRegistry, name: str) -> Option<NodeKindId> {
+    for i in 0..reg.node_kinds.len() {
+        if reg.node_kinds[i].name == name { return .Some(NodeKindId.new(i.to_u32())) }
+    }
+    .None
+}
+
+pub fn SchemaRegistry.has_constraint(reg: SchemaRegistry, c: Constraint) -> bool {
+    for i in 0..reg.constraints.len() {
+        if reg.constraints[i] == c { return true }
+    }
+    false
+}
+
+pub fn SchemaRegistry.constraints_view(reg: SchemaRegistry) -> [Constraint] {
+    reg.constraints.view_of()
+}
+
+pub fn SchemaRegistry.type_count(reg: SchemaRegistry) -> u32 { reg.types.len().to_u32() }
+pub fn SchemaRegistry.port_count(reg: SchemaRegistry) -> u32 { reg.ports.len().to_u32() }
+pub fn SchemaRegistry.node_kind_count(reg: SchemaRegistry) -> u32 { reg.node_kinds.len().to_u32() }
+pub fn SchemaRegistry.coercion_count(reg: SchemaRegistry) -> u32 { reg.coercions.len().to_u32() }
+
+priv fn effective_max_fan_out(reg: SchemaRegistry, port_max: u16) -> u16 {
+    let best = port_max
+    for i in 0..reg.constraints.len() {
+        if reg.constraints[i] is .MaxFanOut(limit) && limit < best {
+            best = limit
+        }
+    }
+    best
+}
+
+priv fn effective_max_fan_in(reg: SchemaRegistry, port_max: u16) -> u16 {
+    let best = port_max
+    for i in 0..reg.constraints.len() {
+        if reg.constraints[i] is .MaxFanIn(limit) && limit < best {
+            best = limit
+        }
+    }
+    best
+}
+
+priv fn dir_compatible(src: PortDir, dst: PortDir) -> bool {
+    let can_emit = src is .Out | .InOut | .BiDir
+    let can_recv = dst is .In | .InOut | .BiDir
+    can_emit && can_recv
+}
+
+/// Pure, allocation-free, trap-free connection validator.
+pub fn SchemaRegistry.can_connect(
+    reg: SchemaRegistry,
+    src_port: PortSpecId,
+    dst_port: PortSpecId,
+    src_links: u16,
+    dst_links: u16,
+) -> ConnectVerdict {
+    let .Some(src) = reg.port(src_port) else {
+        return .Rejected(.MissingSourcePort(src_port))
+    }
+    let .Some(dst) = reg.port(dst_port) else {
+        return .Rejected(.MissingTargetPort(dst_port))
+    }
+
+    if !dir_compatible(src.dir, dst.dir) {
+        return .Rejected(.DirectionMismatch { src: src.dir, dst: dst.dir })
+    }
+
+    let max_out = effective_max_fan_out(reg, src.max_links)
+    if max_out != UNBOUNDED_LINKS && src_links >= max_out {
+        return .Rejected(.SourceFanOutExceeded { current: src_links, max: max_out })
+    }
+
+    let max_in = effective_max_fan_in(reg, dst.max_links)
+    if max_in != UNBOUNDED_LINKS && dst_links >= max_in {
+        return .Rejected(.TargetFanInExceeded { current: dst_links, max: max_in })
+    }
+
+    if src.value_kind == dst.value_kind {
+        return .Allowed
+    }
+
+    // Exact bit-width constraint takes precedence over any BitVec coercion.
+    if src.value_kind is .BitVec(sb) && dst.value_kind is .BitVec(db) {
+        if reg.has_constraint(.BitWidthExact) {
+            return .Rejected(.BitWidthMismatch { src_bits: sb, dst_bits: db })
+        }
+    }
+
+    if src.value_kind is .Any || dst.value_kind is .Any {
+        return .Allowed
+    }
+
+    // Search coercions: pick lowest-cost implicit rule, or remember first explicit rule.
+    let best_implicit: Option<u32> = .None
+    let best_cost: u16 = std.u16.MAX
+    let first_explicit: Option<u32> = .None
+
+    for i in 0..reg.coercions.len() {
+        let rule = reg.coercions[i]
+        if rule.from_kind == src.value_kind && rule.to_kind == dst.value_kind {
+            let idx = i.to_u32()
+            if rule.implicit {
+                if best_implicit.is_none() || rule.cost < best_cost {
+                    best_implicit = .Some(idx)
+                    best_cost = rule.cost
+                }
+            } else if first_explicit.is_none() {
+                first_explicit = .Some(idx)
+            }
+        }
+    }
+
+    if best_implicit is .Some(idx) {
+        return .Coerced(idx)
+    }
+    if first_explicit is .Some(idx) {
+        return .Rejected(.ExplicitCoercionRequired { rule_idx: idx })
+    }
+    if src.value_kind is .BitVec(sb) && dst.value_kind is .BitVec(db) {
+        return .Rejected(.BitWidthMismatch { src_bits: sb, dst_bits: db })
+    }
+    .Rejected(.IncompatibleTypes { src: src.value_kind, dst: dst.value_kind })
+}
+
+/// Pure, allocation-free, trap-free hierarchy containment validator.
+pub fn SchemaRegistry.can_contain(
+    reg: SchemaRegistry,
+    parent_kind: NodeKindId,
+    child_kind: NodeKindId,
+    ctx: ContainContext,
+) -> HierarchyVerdict {
+    let .Some(parent) = reg.node_kind(parent_kind) else {
+        return .Rejected(.MissingParentKind(parent_kind))
+    }
+    if reg.node_kind(child_kind).is_none() {
+        return .Rejected(.MissingChildKind(child_kind))
+    }
+    if !parent.allows_children {
+        return .Rejected(.ParentDisallowsChildren(parent_kind))
+    }
+    if reg.has_constraint(.SingleParent) && ctx.child_has_parent {
+        return .Rejected(.MultipleParentsNotAllowed)
+    }
+    if reg.has_constraint(.Acyclic) && ctx.creates_cycle {
+        return .Rejected(.CycleDetected)
+    }
+    .Allowed
+}
+
+/// Validate realized link count against port bounds and global fan-in/out constraints.
+pub fn SchemaRegistry.validate_port_links(
+    reg: SchemaRegistry,
+    port_id: PortSpecId,
+    link_count: u16,
+) fails { PortLinkError } {
+    let .Some(p) = reg.port(port_id) else {
+        fail .MissingPort(port_id)
+    }
+    if p.required && link_count == 0 {
+        fail .RequiredPortUnconnected(port_id)
+    }
+    if link_count < p.min_links {
+        fail .TooFewLinks { current: link_count, min: p.min_links }
+    }
+    let max_links = match p.dir {
+        .In => effective_max_fan_in(reg, p.max_links)
+        .Out => effective_max_fan_out(reg, p.max_links)
+        .InOut | .BiDir => {
+            let a = effective_max_fan_in(reg, p.max_links)
+            let b = effective_max_fan_out(reg, p.max_links)
+            if a < b { a } else { b }
+        }
+    }
+    if max_links != UNBOUNDED_LINKS && link_count > max_links {
+        fail .TooManyLinks { current: link_count, max: max_links }
+    }
+}
+
+/// Validate outgoing transition probabilities (each in [0, 1], finite, summing to 1 +/- tolerance).
+pub fn SchemaRegistry.validate_outgoing_probs(
+    reg: SchemaRegistry,
+    weights: [f64],
+    tolerance: f64,
+    allow_absorbing: bool,
+) fails { ProbError } {
+    if !reg.has_constraint(.OutgoingProbSumOne) {
+        return
+    }
+    if weights.len() == 0 {
+        if allow_absorbing { return }
+        fail .SumMismatch { sum: 0.0 }
+    }
+    let sum: f64 = 0.0
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if !std.f64.is_finite(w) || w < 0.0 || w > 1.0 {
+            fail .InvalidWeight { index: i }
+        }
+        sum += w
+    }
+    if std.f64.abs(sum - 1.0) > tolerance {
+        fail .SumMismatch { sum }
+    }
+}
+
+/// Validate internal consistency of a registered schema.
+pub fn SchemaRegistry.validate_schema(reg: SchemaRegistry) fails { SchemaError } {
+    if reg.domain_name.is_empty() {
+        fail .EmptyDomainName
+    }
+    let p_count = reg.ports.len()
+    for i in 0..p_count {
+        let pid = PortSpecId.new(i.to_u32())
+        let p = reg.ports[i]
+        if p.name.is_empty() {
+            fail .EmptyPortName(pid)
+        }
+        if p.max_links != UNBOUNDED_LINKS && p.min_links > p.max_links {
+            fail .InvalidPortBounds(pid)
+        }
+        if p.required && p.max_links == 0 {
+            fail .InvalidPortBounds(pid)
+        }
+    }
+    let nk_count = reg.node_kinds.len()
+    for i in 0..nk_count {
+        let nk_id = NodeKindId.new(i.to_u32())
+        let nk = reg.node_kinds[i]
+        if nk.name.is_empty() {
+            fail .EmptyNodeKindName(nk_id)
+        }
+        for j in 0..i {
+            if reg.node_kinds[j].name == nk.name {
+                fail .DuplicateNodeKindName(nk_id)
+            }
+        }
+        for pid in nk.ports {
+            if pid.raw.to_u64() >= p_count {
+                fail .DanglingPortRef { node_kind: nk_id, port: pid }
+            }
+        }
+    }
+    let c_count = reg.coercions.len()
+    for i in 0..c_count {
+        let r = reg.coercions[i]
+        if r.from_kind == r.to_kind {
+            fail .SelfCoercion { rule_idx: i.to_u32() }
+        }
+        for j in 0..i {
+            let prev = reg.coercions[j]
+            if prev.from_kind == r.from_kind && prev.to_kind == r.to_kind {
+                fail .DuplicateCoercion { rule_idx: i.to_u32() }
+            }
+        }
+    }
+}

@@ -1,0 +1,217 @@
+namespace vein.cpu6502
+
+// Golden behavioral reference 6502 interpreter for bit-for-bit verification of `GateCpu6502`.
+
+@overflow(wrap)
+priv fn wrap_add_u8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_u8(a: u8, b: u8) -> u8 { a - b }
+
+/// Reference single-lane behavioral 6502 CPU executing the exact same 64-byte ROM.
+@derive(Eq, Show)
+pub struct Oracle6502 {
+    pub rom: [u8; 64]
+    pub zp: [u8; 16]
+    pub a: u8
+    pub x: u8
+    pub y: u8
+    pub pc: u8
+    pub flag_z: bool
+    pub flag_c: bool
+    pub flag_n: bool
+    pub cycles: u64
+}
+
+/// Create a reset reference 6502 interpreter loaded with `rom`.
+pub fn Oracle6502.new(rom: [u8; 64]) -> Oracle6502 {
+    Oracle6502 {
+        rom,
+        zp: [0u8; 16],
+        a: 0u8,
+        x: 0u8,
+        y: 0u8,
+        pc: 0u8,
+        flag_z: false,
+        flag_c: false,
+        flag_n: false,
+        cycles: 0u64,
+    }
+}
+
+/// Pack `Z/C/N` flags into the ABI flags byte (`bit0=Z, bit1=C, bit2=N`).
+pub fn Oracle6502.flags_byte(o: Oracle6502) -> u8 {
+    let f: u8 = 0u8
+    if o.flag_z { f |= FLAG_Z_BIT }
+    if o.flag_c { f |= FLAG_C_BIT }
+    if o.flag_n { f |= FLAG_N_BIT }
+    f
+}
+
+priv fn set_zn(mut o: Oracle6502, val: u8) {
+    o.flag_z = val == 0u8
+    o.flag_n = (val & 0x80u8) != 0u8
+}
+
+/// Execute exactly one 6502 instruction (matching one rising clock edge of `GateCpu6502`).
+pub fn Oracle6502.step(mut o: Oracle6502) {
+    let op = o.rom[(o.pc & 0x3Fu8).to_u64()]
+    let arg = o.rom[(wrap_add_u8(o.pc, 1u8) & 0x3Fu8).to_u64()]
+    let zp_idx = (arg & 0x0Fu8).to_u64()
+    let pc1 = wrap_add_u8(o.pc, 1u8)
+    let pc2 = wrap_add_u8(o.pc, 2u8)
+    let next_pc = pc1
+
+    match op {
+        OP_LDA_IMM => {
+            o.a = arg
+            set_zn(mut o, arg)
+            next_pc = pc2
+        }
+        OP_LDX_IMM => {
+            o.x = arg
+            set_zn(mut o, arg)
+            next_pc = pc2
+        }
+        OP_LDY_IMM => {
+            o.y = arg
+            set_zn(mut o, arg)
+            next_pc = pc2
+        }
+        OP_LDA_ZP => {
+            let v = o.zp[zp_idx]
+            o.a = v
+            set_zn(mut o, v)
+            next_pc = pc2
+        }
+        OP_STA_ZP => {
+            o.zp[zp_idx] = o.a
+            next_pc = pc2
+        }
+        OP_ADC_IMM => {
+            let cin: u16 = if o.flag_c { 1u16 } else { 0u16 }
+            let sum = o.a.to_u16() + arg.to_u16() + cin
+            o.a = (sum & 0xFFu16).to_u8()
+            o.flag_c = sum > 0xFFu16
+            set_zn(mut o, o.a)
+            next_pc = pc2
+        }
+        OP_ADC_ZP => {
+            let cin: u16 = if o.flag_c { 1u16 } else { 0u16 }
+            let sum = o.a.to_u16() + o.zp[zp_idx].to_u16() + cin
+            o.a = (sum & 0xFFu16).to_u8()
+            o.flag_c = sum > 0xFFu16
+            set_zn(mut o, o.a)
+            next_pc = pc2
+        }
+        OP_SBC_IMM => {
+            let cin: u16 = if o.flag_c { 1u16 } else { 0u16 }
+            let inv = (~arg).to_u16()
+            let sum = o.a.to_u16() + inv + cin
+            o.a = (sum & 0xFFu16).to_u8()
+            o.flag_c = sum > 0xFFu16
+            set_zn(mut o, o.a)
+            next_pc = pc2
+        }
+        OP_AND_IMM => {
+            o.a = o.a & arg
+            set_zn(mut o, o.a)
+            next_pc = pc2
+        }
+        OP_ORA_IMM => {
+            o.a = o.a | arg
+            set_zn(mut o, o.a)
+            next_pc = pc2
+        }
+        OP_EOR_IMM => {
+            o.a = o.a ^ arg
+            set_zn(mut o, o.a)
+            next_pc = pc2
+        }
+        OP_ASL_A => {
+            o.flag_c = (o.a & 0x80u8) != 0u8
+            o.a = (o.a & 0x7Fu8) << 1u8
+            set_zn(mut o, o.a)
+            next_pc = pc1
+        }
+        OP_LSR_A => {
+            o.flag_c = (o.a & 0x01u8) != 0u8
+            o.a = o.a >> 1u8
+            set_zn(mut o, o.a)
+            next_pc = pc1
+        }
+        OP_INC_ZP => {
+            let v = wrap_add_u8(o.zp[zp_idx], 1u8)
+            o.zp[zp_idx] = v
+            set_zn(mut o, v)
+            next_pc = pc2
+        }
+        OP_DEC_ZP => {
+            let v = wrap_sub_u8(o.zp[zp_idx], 1u8)
+            o.zp[zp_idx] = v
+            set_zn(mut o, v)
+            next_pc = pc2
+        }
+        OP_INX => {
+            o.x = wrap_add_u8(o.x, 1u8)
+            set_zn(mut o, o.x)
+            next_pc = pc1
+        }
+        OP_INY => {
+            o.y = wrap_add_u8(o.y, 1u8)
+            set_zn(mut o, o.y)
+            next_pc = pc1
+        }
+        OP_TAX => {
+            o.x = o.a
+            set_zn(mut o, o.x)
+            next_pc = pc1
+        }
+        OP_TXA => {
+            o.a = o.x
+            set_zn(mut o, o.a)
+            next_pc = pc1
+        }
+        OP_TAY => {
+            o.y = o.a
+            set_zn(mut o, o.y)
+            next_pc = pc1
+        }
+        OP_TYA => {
+            o.a = o.y
+            set_zn(mut o, o.a)
+            next_pc = pc1
+        }
+        OP_CMP_IMM => {
+            let inv = (~arg).to_u16()
+            let sum = o.a.to_u16() + inv + 1u16
+            let res = (sum & 0xFFu16).to_u8()
+            o.flag_c = sum > 0xFFu16
+            set_zn(mut o, res)
+            next_pc = pc2
+        }
+        OP_BNE => {
+            next_pc = if !o.flag_z { wrap_add_u8(pc2, arg) } else { pc2 }
+        }
+        OP_BEQ => {
+            next_pc = if o.flag_z { wrap_add_u8(pc2, arg) } else { pc2 }
+        }
+        OP_JMP_ABS => {
+            next_pc = arg
+        }
+        OP_CLC => {
+            o.flag_c = false
+            next_pc = pc1
+        }
+        OP_SEC => {
+            o.flag_c = true
+            next_pc = pc1
+        }
+        _ => {
+            next_pc = pc1
+        }
+    }
+
+    o.pc = next_pc
+    o.cycles += 1u64
+}

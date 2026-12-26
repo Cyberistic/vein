@@ -1,0 +1,386 @@
+// Shared input, configuration, result, validation, and overlap-verification types for vein_layout.
+
+/// Typed failure returned when layout inputs or configuration parameters are malformed.
+@derive(Copy, Eq, Show)
+pub enum LayoutError {
+    SizeMismatch
+    EdgeMismatch
+    NodeOutOfBounds
+    InvalidDimension
+    InvalidConfig
+}
+
+/// Flat SoA layout input graph with node dimensions, directed edges, and optional hints.
+pub struct LayoutInput {
+    pub widths: Vec<f32>
+    pub heights: Vec<f32>
+    pub src: Vec<u32>
+    pub dst: Vec<u32>
+    pub port_order: Vec<u32>
+    pub src_port_offset: Vec<f32>
+    pub dst_port_offset: Vec<f32>
+    pub anchor_x: Vec<f32>
+    pub anchor_y: Vec<f32>
+}
+
+/// Construct an empty LayoutInput.
+pub fn LayoutInput.new() -> LayoutInput {
+    LayoutInput {
+        widths: [],
+        heights: [],
+        src: [],
+        dst: [],
+        port_order: [],
+        src_port_offset: [],
+        dst_port_offset: [],
+        anchor_x: [],
+        anchor_y: [],
+    }
+}
+
+/// Append a node with dimensions `(w, h)` and return its dense node index.
+pub fn LayoutInput.add_node(mut g: LayoutInput, w: f32, h: f32) -> u32 {
+    let id = g.widths.len().to_u32()
+    g.widths.push(w)
+    g.heights.push(h)
+    id
+}
+
+/// Append a directed edge `u -> v` (default port order 0).
+pub fn LayoutInput.add_edge(mut g: LayoutInput, u: u32, v: u32) {
+    g.src.push(u)
+    g.dst.push(v)
+    if g.port_order.len() > 0 {
+        g.port_order.push(0u32)
+    }
+    if g.src_port_offset.len() > 0 {
+        g.src_port_offset.push(0.0f32)
+    }
+    if g.dst_port_offset.len() > 0 {
+        g.dst_port_offset.push(0.0f32)
+    }
+}
+
+/// Append a directed edge `u -> v` with an explicit port order hint.
+pub fn LayoutInput.add_edge_with_port(mut g: LayoutInput, u: u32, v: u32, port: u32) {
+    while g.port_order.len() < g.src.len() {
+        g.port_order.push(0u32)
+    }
+    g.src.push(u)
+    g.dst.push(v)
+    g.port_order.push(port)
+    if g.src_port_offset.len() > 0 {
+        g.src_port_offset.push(0.0f32)
+    }
+    if g.dst_port_offset.len() > 0 {
+        g.dst_port_offset.push(0.0f32)
+    }
+}
+
+/// Append a directed edge `u -> v` with port order and horizontal port offsets relative to node centers.
+pub fn LayoutInput.add_edge_with_port_offsets(
+    mut g: LayoutInput,
+    u: u32,
+    v: u32,
+    port: u32,
+    src_offset: f32,
+    dst_offset: f32,
+) {
+    while g.port_order.len() < g.src.len() { g.port_order.push(0u32) }
+    while g.src_port_offset.len() < g.src.len() { g.src_port_offset.push(0.0f32) }
+    while g.dst_port_offset.len() < g.src.len() { g.dst_port_offset.push(0.0f32) }
+    g.src.push(u)
+    g.dst.push(v)
+    g.port_order.push(port)
+    g.src_port_offset.push(src_offset)
+    g.dst_port_offset.push(dst_offset)
+}
+
+/// Attach mental-map anchor positions for stability tie-breaking or warm-starting.
+pub fn LayoutInput.set_anchors(mut g: LayoutInput, move ax: Vec<f32>, move ay: Vec<f32>) {
+    g.anchor_x = move ax
+    g.anchor_y = move ay
+}
+
+/// Number of nodes in the layout input.
+pub fn LayoutInput.node_count(g: LayoutInput) -> u64 {
+    g.widths.len()
+}
+
+/// Number of edges in the layout input.
+pub fn LayoutInput.edge_count(g: LayoutInput) -> u64 {
+    g.src.len()
+}
+
+/// Configuration for Sugiyama / ELK-style layered DAG layout.
+@derive(Copy, Eq, Show)
+pub struct LayeredConfig {
+    pub node_gap: f32
+    pub layer_gap: f32
+    pub sweeps: u32
+    pub anchor_weight: f32
+}
+
+/// Sensible default layered layout parameters.
+pub fn LayeredConfig.default() -> LayeredConfig {
+    LayeredConfig {
+        node_gap: 24.0f32,
+        layer_gap: 48.0f32,
+        sweeps: 8u32,
+        anchor_weight: 0.0f32,
+    }
+}
+
+/// Configuration for O(n) Reingold-Tilford / Buchheim tidy tree layout.
+@derive(Copy, Eq, Show)
+pub struct TreeConfig {
+    pub sibling_gap: f32
+    pub subtree_gap: f32
+    pub level_gap: f32
+}
+
+/// Sensible default tidy tree layout parameters.
+pub fn TreeConfig.default() -> TreeConfig {
+    TreeConfig {
+        sibling_gap: 20.0f32,
+        subtree_gap: 32.0f32,
+        level_gap: 48.0f32,
+    }
+}
+
+/// Configuration for deterministic SGD stress majorization layout.
+@derive(Copy, Eq, Show)
+pub struct SgdConfig {
+    pub steps: u32
+    pub seed: u64
+    pub ideal_edge_len: f32
+    pub max_landmarks: u32
+}
+
+/// Sensible default SGD layout parameters.
+pub fn SgdConfig.default() -> SgdConfig {
+    SgdConfig {
+        steps: 30u32,
+        seed: 1u64,
+        ideal_edge_len: 100.0f32,
+        max_landmarks: 64u32,
+    }
+}
+
+/// Output of any Vein layout pass: top-left node coordinates, layers, crossings, and tight bounds.
+pub struct LayoutResult {
+    pub xs: Vec<f32>
+    pub ys: Vec<f32>
+    pub layers: Vec<u32>
+    pub crossings: u32
+    pub bounds: Aabb32
+}
+
+/// Construct an empty LayoutResult.
+pub fn LayoutResult.empty() -> LayoutResult {
+    LayoutResult {
+        xs: [],
+        ys: [],
+        layers: [],
+        crossings: 0u32,
+        bounds: Aabb32.empty(),
+    }
+}
+
+/// Validate structural consistency and finite non-negative dimensions of `input`.
+pub fn validate_input(input: LayoutInput) fails { LayoutError } {
+    let n = input.widths.len()
+    if input.heights.len() != n {
+        fail .SizeMismatch
+    }
+    if input.anchor_x.len() != 0 && input.anchor_x.len() != n {
+        fail .SizeMismatch
+    }
+    if input.anchor_y.len() != 0 && input.anchor_y.len() != n {
+        fail .SizeMismatch
+    }
+    let m = input.src.len()
+    if input.dst.len() != m {
+        fail .EdgeMismatch
+    }
+    if input.port_order.len() != 0 && input.port_order.len() != m {
+        fail .EdgeMismatch
+    }
+    if input.src_port_offset.len() != 0 && input.src_port_offset.len() != m {
+        fail .EdgeMismatch
+    }
+    if input.dst_port_offset.len() != 0 && input.dst_port_offset.len() != m {
+        fail .EdgeMismatch
+    }
+    for i in 0..input.src_port_offset.len() {
+        if !std.f32.is_finite(input.src_port_offset[i]) { fail .InvalidDimension }
+    }
+    for i in 0..input.dst_port_offset.len() {
+        if !std.f32.is_finite(input.dst_port_offset[i]) { fail .InvalidDimension }
+    }
+    for i in 0..n {
+        let w = input.widths[i]
+        let h = input.heights[i]
+        if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w < 0.0f32 || h < 0.0f32 {
+            fail .InvalidDimension
+        }
+    }
+    for i in 0..input.anchor_x.len() {
+        if !std.f32.is_finite(input.anchor_x[i]) {
+            fail .InvalidDimension
+        }
+    }
+    for i in 0..input.anchor_y.len() {
+        if !std.f32.is_finite(input.anchor_y[i]) {
+            fail .InvalidDimension
+        }
+    }
+    for e in 0..m {
+        if input.src[e].to_u64() >= n || input.dst[e].to_u64() >= n {
+            fail .NodeOutOfBounds
+        }
+    }
+}
+
+/// Normalize coordinates to origin `(0, 0)` and compute the tight enclosing `Aabb32`.
+priv fn finalize_result(
+    widths: [f32],
+    heights: [f32],
+    move xs: Vec<f32>,
+    move ys: Vec<f32>,
+    move layers: Vec<u32>,
+    crossings: u32,
+) -> LayoutResult {
+    let n = xs.len()
+    if n == 0 {
+        return LayoutResult.empty()
+    }
+    let min_x = xs[0]
+    let min_y = ys[0]
+    for i in 1..n {
+        if xs[i] < min_x { min_x = xs[i] }
+        if ys[i] < min_y { min_y = ys[i] }
+    }
+    let max_x = 0.0f32
+    let max_y = 0.0f32
+    for i in 0..n {
+        xs[i] = xs[i] - min_x
+        ys[i] = ys[i] - min_y
+        let rx = xs[i] + widths[i]
+        let ry = ys[i] + heights[i]
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+    }
+    LayoutResult {
+        xs: move xs,
+        ys: move ys,
+        layers: move layers,
+        crossings,
+        bounds: Aabb32.new(0.0f32, 0.0f32, max_x, max_y),
+    }
+}
+
+/// Exact pairwise non-overlap verifier: returns `true` iff any pair violates `min_gap`.
+pub fn has_overlap(input: LayoutInput, res: LayoutResult, min_gap: f32) -> bool {
+    let n = input.widths.len()
+    if n <= 1 || res.xs.len() != n || res.ys.len() != n {
+        return false
+    }
+    for i in 0..n {
+        let ax0 = res.xs[i]
+        let ay0 = res.ys[i]
+        let ax1 = ax0 + input.widths[i]
+        let ay1 = ay0 + input.heights[i]
+        for j in (i + 1)..n {
+            let bx0 = res.xs[j]
+            let by0 = res.ys[j]
+            let bx1 = bx0 + input.widths[j]
+            let by1 = by0 + input.heights[j]
+            if ax1 + min_gap > bx0 && bx1 + min_gap > ax0
+                && ay1 + min_gap > by0 && by1 + min_gap > ay0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Sentinel parent ID indicating a top-level node with no enclosing container.
+pub fn no_parent() -> u32 {
+    0xFFFF_FFFFu32
+}
+
+/// Configuration for recursive bottom-up compound / nested container layout.
+@derive(Copy, Eq, Show)
+pub struct CompoundConfig {
+    pub pad_x: f32
+    pub pad_y: f32
+    pub header_height: f32
+    pub layered: LayeredConfig
+}
+
+/// Sensible default compound container layout parameters.
+pub fn CompoundConfig.default() -> CompoundConfig {
+    CompoundConfig {
+        pad_x: 16.0f32,
+        pad_y: 16.0f32,
+        header_height: 28.0f32,
+        layered: LayeredConfig.default(),
+    }
+}
+
+/// Nested container graph input: `parent[i]` is the enclosing container node index, or `no_parent()`.
+pub struct CompoundInput {
+    pub base: LayoutInput
+    pub parent: Vec<u32>
+}
+
+/// Construct an empty `CompoundInput`.
+pub fn CompoundInput.new() -> CompoundInput {
+    CompoundInput { base: LayoutInput.new(), parent: [] }
+}
+
+/// Append a node with minimum dimensions `(w, h)` and enclosing `parent` (`no_parent()` for root).
+pub fn CompoundInput.add_node(mut g: CompoundInput, w: f32, h: f32, parent: u32) -> u32 {
+    let id = g.base.add_node(w, h)
+    g.parent.push(parent)
+    id
+}
+
+/// Append a directed edge `u -> v` (may cross arbitrary container boundaries).
+pub fn CompoundInput.add_edge(mut g: CompoundInput, u: u32, v: u32) {
+    g.base.add_edge(u, v)
+}
+
+/// Output of `layout_compound`: world top-left coordinates, final resized container dimensions, and tight bounds.
+pub struct CompoundResult {
+    pub xs: Vec<f32>
+    pub ys: Vec<f32>
+    pub widths: Vec<f32>
+    pub heights: Vec<f32>
+    pub bounds: Aabb32
+}
+
+/// Construct an empty `CompoundResult`.
+pub fn CompoundResult.empty() -> CompoundResult {
+    CompoundResult {
+        xs: [],
+        ys: [],
+        widths: [],
+        heights: [],
+        bounds: Aabb32.empty(),
+    }
+}
+
+/// User-pinned node anchor whose exact `(x, y)` top-left position is preserved during incremental relayout.
+@derive(Copy, Eq, Show)
+pub struct PinnedAnchor {
+    pub node: u32
+    pub x: f32
+    pub y: f32
+}
+
+/// Construct a `PinnedAnchor`.
+pub fn PinnedAnchor.new(node: u32, x: f32, y: f32) -> PinnedAnchor {
+    PinnedAnchor { node, x, y }
+}

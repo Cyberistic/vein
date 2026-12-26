@@ -1,0 +1,423 @@
+// Compound / nested container layout (recursive bottom-up Sugiyama with cross-boundary edge lifting)
+// and incremental pinned-node relayout (mental-map preservation + exact pin immobility).
+
+priv fn validate_compound_config(cfg: CompoundConfig) fails { LayoutError } {
+    if !std.f32.is_finite(cfg.pad_x) || !std.f32.is_finite(cfg.pad_y)
+        || !std.f32.is_finite(cfg.header_height)
+        || cfg.pad_x < 0.0f32 || cfg.pad_y < 0.0f32 || cfg.header_height < 0.0f32 {
+        fail .InvalidConfig
+    }
+}
+
+/// Climb ancestor chain from `node` until reaching a direct child of `container`
+/// (`container == n` represents the virtual top-level root). Returns `no_parent()` if not inside `container`.
+priv fn ancestor_child_of(node: u32, container: u64, n: u64, parent: [u32]) -> u32 {
+    let cur = node
+    let steps: u64 = 0
+    while cur != no_parent() && steps <= n {
+        let p = parent[cur.to_u64()]
+        if container == n {
+            if p == no_parent() { return cur }
+        } else if p != no_parent() && p.to_u64() == container {
+            return cur
+        }
+        cur = p
+        steps += 1
+    }
+    no_parent()
+}
+
+/// Recursive bottom-up compound / nested container layout.
+/// Computes child layouts inside each container, resizes containers to enclose all children with
+/// `pad_x` / `pad_y` / `header_height`, lifts cross-boundary edges to sibling containers, and
+/// guarantees strict child containment and sibling non-overlap at every nesting depth.
+pub fn layout_compound(input: CompoundInput, cfg: CompoundConfig) -> CompoundResult fails { LayoutError } {
+    validate_input(input.base)?
+    validate_compound_config(cfg)?
+    let n = input.base.widths.len()
+    if input.parent.len() != n {
+        fail .SizeMismatch
+    }
+    if n == 0 {
+        return CompoundResult.empty()
+    }
+
+    // Validate parent bounds and acyclicity, compute node depths, and build children lists.
+    // Index `n` is the virtual root holding all top-level nodes (`parent[i] == no_parent()`).
+    let children: Vec<Vec<u32>> = []
+    for _ in 0..(n + 1) { children.push([]) }
+
+    let depth = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let p = input.parent[i]
+        if p != no_parent() {
+            if p.to_u64() >= n { fail .NodeOutOfBounds }
+            if p.to_u64() == i { fail .InvalidConfig }
+            children[p.to_u64()].push(i.to_u32())
+        } else {
+            children[n].push(i.to_u32())
+        }
+        // Detect parent cycles via bounded ancestor walk.
+        let cur = p
+        let d: u32 = 0
+        while cur != no_parent() {
+            d += 1u32
+            if d.to_u64() > n { fail .InvalidConfig }
+            let next_p = input.parent[cur.to_u64()]
+            if next_p != no_parent() && next_p.to_u64() >= n { fail .NodeOutOfBounds }
+            cur = next_p
+        }
+        depth[i] = d
+    }
+
+    // Sort all containers (nodes with children) deepest-first, ending with virtual root `n`.
+    let container_order: Vec<(u32, u64)> = []
+    for i in 0..n {
+        if children[i].len() > 0 {
+            container_order.push((depth[i], i))
+        }
+    }
+    container_order.sort_by { a, b =>
+        let c0 = std.Ord.cmp(b.0, a.0)
+        if c0 != .Equal { c0 } else { std.Ord.cmp(a.1, b.1) }
+    }
+
+    let final_w = Vec.filled(n, 0.0f32)
+    let final_h = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        final_w[i] = input.base.widths[i]
+        final_h[i] = input.base.heights[i]
+    }
+    let local_x = Vec.filled(n, 0.0f32)
+    let local_y = Vec.filled(n, 0.0f32)
+    let local_idx = Vec.filled(n, 0xFFFF_FFFFu32)
+
+    // Bottom-up layout pass across real containers, then virtual root `n`.
+    let total_steps = container_order.len() + 1
+    for step in 0..total_steps {
+        let cid = if step < container_order.len() { container_order[step].1 } else { n }
+        let kids = children[cid].view_of()
+        let k = kids.len()
+        if k == 0 { continue }
+
+        let sub = LayoutInput.new()
+        for li in 0..k {
+            let child = kids[li].to_u64()
+            local_idx[child] = li.to_u32()
+            let _id = sub.add_node(final_w[child], final_h[child])
+        }
+
+        // Lift edges whose endpoints map to two distinct child subtrees of `cid`.
+        let seen_edges: Set<u64> = Set.new()
+        for e in 0..input.base.src.len() {
+            let su = ancestor_child_of(input.base.src[e], cid, n, input.parent.view_of())
+            let sv = ancestor_child_of(input.base.dst[e], cid, n, input.parent.view_of())
+            if su != no_parent() && sv != no_parent() && su != sv {
+                let lu = local_idx[su.to_u64()]
+                let lv = local_idx[sv.to_u64()]
+                let key = (lu.to_u64() << 32) | lv.to_u64()
+                if seen_edges.insert(key) {
+                    sub.add_edge(lu, lv)
+                }
+            }
+        }
+
+        let res = layout_layered(sub, cfg.layered)?
+        for li in 0..k {
+            let child = kids[li].to_u64()
+            local_x[child] = res.xs[li]
+            local_y[child] = res.ys[li]
+            local_idx[child] = 0xFFFF_FFFFu32
+        }
+
+        if cid < n {
+            let need_w = res.bounds.max_x + 2.0f32 * cfg.pad_x
+            let need_h = res.bounds.max_y + cfg.header_height + 2.0f32 * cfg.pad_y
+            if need_w > final_w[cid] { final_w[cid] = need_w }
+            if need_h > final_h[cid] { final_h[cid] = need_h }
+        }
+    }
+
+    // Top-down world coordinate accumulation (shallowest depth first).
+    let top_down: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(n)
+    for i in 0..n { top_down.push((depth[i], i)) }
+    top_down.sort_by { a, b =>
+        let c0 = std.Ord.cmp(a.0, b.0)
+        if c0 != .Equal { c0 } else { std.Ord.cmp(a.1, b.1) }
+    }
+
+    let world_x = Vec.filled(n, 0.0f32)
+    let world_y = Vec.filled(n, 0.0f32)
+    for item in top_down {
+        let i = item.1
+        let p = input.parent[i]
+        if p == no_parent() {
+            world_x[i] = local_x[i]
+            world_y[i] = local_y[i]
+        } else {
+            let pi = p.to_u64()
+            world_x[i] = world_x[pi] + cfg.pad_x + local_x[i]
+            world_y[i] = world_y[pi] + cfg.header_height + cfg.pad_y + local_y[i]
+        }
+    }
+
+    // Normalize world origin to (0, 0) and compute tight enclosing bounds.
+    let min_x = world_x[0]
+    let min_y = world_y[0]
+    for i in 1..n {
+        if world_x[i] < min_x { min_x = world_x[i] }
+        if world_y[i] < min_y { min_y = world_y[i] }
+    }
+    let max_x = 0.0f32
+    let max_y = 0.0f32
+    for i in 0..n {
+        world_x[i] -= min_x
+        world_y[i] -= min_y
+        let rx = world_x[i] + final_w[i]
+        let ry = world_y[i] + final_h[i]
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+    }
+
+    CompoundResult {
+        xs: move world_x,
+        ys: move world_y,
+        widths: move final_w,
+        heights: move final_h,
+        bounds: Aabb32.new(0.0f32, 0.0f32, max_x, max_y),
+    }
+}
+
+/// Verify strict compound layout invariants:
+/// 1) Every child lies strictly inside its parent container honoring `pad_x`, `pad_y`, `header_height`.
+/// 2) Every pair of siblings (same `parent`) is strictly non-overlapping by `min_gap`.
+pub fn is_valid_compound_layout(
+    input: CompoundInput,
+    res: CompoundResult,
+    cfg: CompoundConfig,
+    min_gap: f32,
+) -> bool {
+    let n = input.base.widths.len()
+    if res.xs.len() != n || res.ys.len() != n || res.widths.len() != n || res.heights.len() != n {
+        return false
+    }
+    let tol = 1e-3f32
+    for i in 0..n {
+        let p = input.parent[i]
+        if p != no_parent() {
+            let pi = p.to_u64()
+            if res.xs[i] + tol < res.xs[pi] + cfg.pad_x { return false }
+            if res.ys[i] + tol < res.ys[pi] + cfg.header_height + cfg.pad_y { return false }
+            if res.xs[i] + res.widths[i] > res.xs[pi] + res.widths[pi] - cfg.pad_x + tol { return false }
+            if res.ys[i] + res.heights[i] > res.ys[pi] + res.heights[pi] - cfg.pad_y + tol { return false }
+        }
+        for j in (i + 1)..n {
+            if input.parent[i] == input.parent[j] {
+                let ax0 = res.xs[i]
+                let ay0 = res.ys[i]
+                let ax1 = ax0 + res.widths[i]
+                let ay1 = ay0 + res.heights[i]
+                let bx0 = res.xs[j]
+                let by0 = res.ys[j]
+                let bx1 = bx0 + res.widths[j]
+                let by1 = by0 + res.heights[j]
+                if ax1 + min_gap > bx0 && bx1 + min_gap > ax0
+                    && ay1 + min_gap > by0 && by1 + min_gap > ay0 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Incremental pinned-node layered relayout.
+/// Preserves every `PinnedAnchor`'s exact `(x, y)` coordinates and mental-map ordering while
+/// laying out all unpinned nodes around them with zero unpinned-vs-any overlap.
+pub fn layout_layered_incremental(
+    input: LayoutInput,
+    cfg: LayeredConfig,
+    pins: [PinnedAnchor],
+) -> LayoutResult fails { LayoutError } {
+    validate_input(input)?
+    if !std.f32.is_finite(cfg.node_gap) || !std.f32.is_finite(cfg.layer_gap)
+        || !std.f32.is_finite(cfg.anchor_weight)
+        || cfg.node_gap < 0.0f32 || cfg.layer_gap < 0.0f32
+        || cfg.anchor_weight < 0.0f32 || cfg.anchor_weight > 1.0f32 {
+        fail .InvalidConfig
+    }
+    let n = input.widths.len()
+    if n == 0 {
+        return LayoutResult.empty()
+    }
+    if pins.len() == 0 {
+        return layout_layered(input, cfg)?
+    }
+
+    let pinned = Vec.filled(n, false)
+    let pin_x = Vec.filled(n, 0.0f32)
+    let pin_y = Vec.filled(n, 0.0f32)
+    for p in pins {
+        let ni = p.node.to_u64()
+        if ni >= n { fail .NodeOutOfBounds }
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { fail .InvalidDimension }
+        pinned[ni] = true
+        pin_x[ni] = p.x
+        pin_y[ni] = p.y
+    }
+
+    // Build anchored copy seeding mental-map order from pinned coordinates.
+    let anchored = LayoutInput {
+        widths: input.widths.clone(),
+        heights: input.heights.clone(),
+        src: input.src.clone(),
+        dst: input.dst.clone(),
+        port_order: input.port_order.clone(),
+        src_port_offset: input.src_port_offset.clone(),
+        dst_port_offset: input.dst_port_offset.clone(),
+        anchor_x: Vec.filled(n, 0.0f32),
+        anchor_y: Vec.filled(n, 0.0f32),
+    }
+    let has_ax = input.anchor_x.len() == n
+    let has_ay = input.anchor_y.len() == n
+    for i in 0..n {
+        if pinned[i] {
+            anchored.anchor_x[i] = pin_x[i]
+            anchored.anchor_y[i] = pin_y[i]
+        } else {
+            anchored.anchor_x[i] = if has_ax { input.anchor_x[i] } else { 0.0f32 }
+            anchored.anchor_y[i] = if has_ay { input.anchor_y[i] } else { 0.0f32 }
+        }
+    }
+
+    let eff_cfg = LayeredConfig {
+        node_gap: cfg.node_gap,
+        layer_gap: cfg.layer_gap,
+        sweeps: cfg.sweeps,
+        anchor_weight: if cfg.anchor_weight > 0.0f32 { cfg.anchor_weight } else { 0.25f32 },
+    }
+    let base = layout_layered(anchored, eff_cfg)?
+
+    // Translate unpinned layout so pinned centroid aligns with target pinned centroid.
+    let sum_dx = 0.0f32
+    let sum_dy = 0.0f32
+    let p_cnt: u64 = 0
+    for i in 0..n {
+        if pinned[i] {
+            sum_dx += pin_x[i] - base.xs[i]
+            sum_dy += pin_y[i] - base.ys[i]
+            p_cnt += 1
+        }
+    }
+    let shift_x = sum_dx / p_cnt.to_f32()
+    let shift_y = sum_dy / p_cnt.to_f32()
+
+    let xs = Vec.filled(n, 0.0f32)
+    let ys = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        if pinned[i] {
+            xs[i] = pin_x[i]
+            ys[i] = pin_y[i]
+        } else {
+            xs[i] = base.xs[i] + shift_x
+            ys[i] = base.ys[i] + shift_y
+        }
+    }
+
+    // Pin-respecting overlap resolution: ONLY unpinned nodes ever move.
+    let gap = cfg.node_gap
+    let eps = 0.05f32
+    for _iter in 0u32..64u32 {
+        let moved = false
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if pinned[i] && pinned[j] { continue }
+                let ci_x = xs[i] + 0.5f32 * input.widths[i]
+                let ci_y = ys[i] + 0.5f32 * input.heights[i]
+                let cj_x = xs[j] + 0.5f32 * input.widths[j]
+                let cj_y = ys[j] + 0.5f32 * input.heights[j]
+                let dx = cj_x - ci_x
+                let dy = cj_y - ci_y
+                let req_x = 0.5f32 * (input.widths[i] + input.widths[j]) + gap
+                let req_y = 0.5f32 * (input.heights[i] + input.heights[j]) + gap
+                let ox = req_x - std.f32.abs(dx)
+                let oy = req_y - std.f32.abs(dy)
+                if ox > 0.0f32 && oy > 0.0f32 {
+                    moved = true
+                    if ox <= oy {
+                        let push = ox + eps
+                        if pinned[i] {
+                            xs[j] += if dx >= 0.0f32 { push } else { -push }
+                        } else if pinned[j] {
+                            xs[i] += if dx >= 0.0f32 { -push } else { push }
+                        } else {
+                            let half = 0.5f32 * push
+                            xs[i] += if dx >= 0.0f32 { -half } else { half }
+                            xs[j] += if dx >= 0.0f32 { half } else { -half }
+                        }
+                    } else {
+                        let push = oy + eps
+                        if pinned[i] {
+                            ys[j] += if dy >= 0.0f32 { push } else { -push }
+                        } else if pinned[j] {
+                            ys[i] += if dy >= 0.0f32 { -push } else { push }
+                        } else {
+                            let half = 0.5f32 * push
+                            ys[i] += if dy >= 0.0f32 { -half } else { half }
+                            ys[j] += if dy >= 0.0f32 { half } else { -half }
+                        }
+                    }
+                }
+            }
+        }
+        if !moved { break }
+    }
+
+    // Hard guarantee fallback: push any still-conflicting unpinned node right past all blocking boxes.
+    for i in 0..n {
+        if pinned[i] { continue }
+        let changed = true
+        let guard: u64 = 0
+        while changed && guard <= n * 2 {
+            changed = false
+            guard += 1
+            for j in 0..n {
+                if i == j { continue }
+                let ax0 = xs[i]
+                let ay0 = ys[i]
+                let ax1 = ax0 + input.widths[i]
+                let ay1 = ay0 + input.heights[i]
+                let bx0 = xs[j]
+                let by0 = ys[j]
+                let bx1 = bx0 + input.widths[j]
+                let by1 = by0 + input.heights[j]
+                if ax1 + gap > bx0 && bx1 + gap > ax0 && ay1 + gap > by0 && by1 + gap > ay0 {
+                    xs[i] = bx1 + gap + eps
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Compute exact tight bounds without shifting pinned coordinates.
+    let min_x = xs[0]
+    let min_y = ys[0]
+    let max_x = xs[0] + input.widths[0]
+    let max_y = ys[0] + input.heights[0]
+    for i in 1..n {
+        if xs[i] < min_x { min_x = xs[i] }
+        if ys[i] < min_y { min_y = ys[i] }
+        let rx = xs[i] + input.widths[i]
+        let ry = ys[i] + input.heights[i]
+        if rx > max_x { max_x = rx }
+        if ry > max_y { max_y = ry }
+    }
+
+    LayoutResult {
+        xs: move xs,
+        ys: move ys,
+        layers: move base.layers,
+        crossings: base.crossings,
+        bounds: Aabb32.new(min_x, min_y, max_x, max_y),
+    }
+}

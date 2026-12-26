@@ -1,0 +1,23 @@
+Package {
+    name: "vein_bench"
+    entry: "benchmarks.main"
+    deps: [
+        Dep { name: "vein_core", source: .Path { path: "../packages/core" } }
+        Dep { name: "vein_schema", source: .Path { path: "../packages/schema" } }
+        Dep { name: "vein_spatial", source: .Path { path: "../packages/spatial" } }
+        Dep { name: "vein_graph", source: .Path { path: "../packages/graph" } }
+        Dep { name: "vein_lod", source: .Path { path: "../packages/lod" } }
+        Dep { name: "vein_layout", source: .Path { path: "../packages/layout" } }
+        Dep { name: "vein_exec", source: .Path { path: "../packages/exec" } }
+        Dep { name: "vein_crdt", source: .Path { path: "../packages/crdt" } }
+        Dep { name: "vein_sync", source: .Path { path: "../packages/sync" } }
+        Dep { name: "vein_render", source: .Path { path: "../packages/render" } }
+        Dep { name: "vein_routing", source: .Path { path: "../packages/routing" } }
+        Dep { name: "vein_session", source: .Path { path: "../packages/session" } }
+        Dep { name: "vein_pcb", source: .Path { path: "../packages/pcb" } }
+        Dep { name: "vein_city", source: .Path { path: "../packages/city" } }
+        Dep { name: "vein_fluid", source: .Path { path: "../packages/fluid" } }
+        Dep { name: "vein_cnn", source: .Path { path: "../packages/cnn" } }
+        Dep { name: "vein_render3d", source: .Path { path: "../packages/render3d" } }
+    ]
+}

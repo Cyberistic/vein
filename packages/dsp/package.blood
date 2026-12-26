@@ -1,0 +1,11 @@
+Package {
+    name: "vein_dsp"
+    entry: "vein.dsp.main"
+    caps: []
+    ffi: Ffi {
+        symbols: ["vein_dsp_*"]
+    }
+    deps: [
+        Dep { name: "vein_core" }
+    ]
+}

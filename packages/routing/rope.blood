@@ -1,0 +1,385 @@
+// Sebastian Lague-style Verlet rope wire physics, interactive rope-cinch bundling,
+// and exact 0/45/90-degree octilinear wire tidying.
+
+/// Configuration parameters for Verlet rope wire simulation.
+@derive(Copy, Eq, Show)
+pub struct RopeConfig {
+    pub segments: u32
+    pub gravity: f32
+    pub damping: f32
+    pub stiffness_iters: u32
+    pub slack_ratio: f32
+    pub snap_angle_45: bool
+}
+
+/// Standard tactile cable defaults for interactive graph wires.
+pub fn RopeConfig.default() -> RopeConfig {
+    RopeConfig {
+        segments: 12u32,
+        gravity: 180.0f32,
+        damping: 0.96f32,
+        stiffness_iters: 8u32,
+        slack_ratio: 1.08f32,
+        snap_angle_45: true,
+    }
+}
+
+/// Flat SoA Verlet rope connecting two pinned endpoints with optional user-dropped waypoint pins.
+pub struct WireRope {
+    priv xs: Vec<f32>
+    priv ys: Vec<f32>
+    priv prev_xs: Vec<f32>
+    priv prev_ys: Vec<f32>
+    priv pinned: Vec<bool>
+    priv seg_len: f32
+}
+
+@inline(always)
+priv fn finite_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+@inline(always)
+priv fn compute_seg_len(sx: f32, sy: f32, dx: f32, dy: f32, segs: u64, slack_ratio: f32) -> f32 {
+    let slack = std.f32.clamp(finite_or(slack_ratio, 1.05f32), 1.0f32, 2.5f32)
+    let rx = dx - sx
+    let ry = dy - sy
+    let dist = std.f32.sqrt(rx * rx + ry * ry)
+    (dist * slack) / segs.to_f64().to_f32()
+}
+
+/// Construct a `WireRope` spanning `(src_x, src_y)` to `(dst_x, dst_y)` with pinned endpoints.
+pub fn WireRope.new(src_x: f32, src_y: f32, dst_x: f32, dst_y: f32, cfg: RopeConfig) -> WireRope {
+    let sx = finite_or(src_x, 0.0f32)
+    let sy = finite_or(src_y, 0.0f32)
+    let dx = finite_or(dst_x, 0.0f32)
+    let dy = finite_or(dst_y, 0.0f32)
+    let segs: u64 = if cfg.segments == 0u32 {
+        1u64
+    } else if cfg.segments > 128u32 {
+        128u64
+    } else {
+        cfg.segments.to_u64()
+    }
+    let count = segs + 1u64
+    let xs: Vec<f32> = Vec.with_capacity<f32>(count)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(count)
+    let prev_xs: Vec<f32> = Vec.with_capacity<f32>(count)
+    let prev_ys: Vec<f32> = Vec.with_capacity<f32>(count)
+    let pinned: Vec<bool> = Vec.with_capacity<bool>(count)
+
+    let inv = 1.0f32 / segs.to_f64().to_f32()
+    for i in 0u64..count {
+        let t = i.to_f64().to_f32() * inv
+        let x = std.f32.lerp(sx, dx, t)
+        let y = std.f32.lerp(sy, dy, t)
+        xs.push(x)
+        ys.push(y)
+        prev_xs.push(x)
+        prev_ys.push(y)
+        pinned.push(i == 0u64 || i == segs)
+    }
+
+    WireRope {
+        xs,
+        ys,
+        prev_xs,
+        prev_ys,
+        pinned,
+        seg_len: compute_seg_len(sx, sy, dx, dy, segs, cfg.slack_ratio),
+    }
+}
+
+/// Number of Verlet particles (`segments + 1 >= 2`).
+pub fn WireRope.point_count(rope: WireRope) -> u64 { rope.xs.len() }
+
+/// Read-only view of particle X coordinates.
+pub fn WireRope.xs_view(rope: WireRope) -> [f32] { rope.xs.view_of() }
+
+/// Read-only view of particle Y coordinates.
+pub fn WireRope.ys_view(rope: WireRope) -> [f32] { rope.ys.view_of() }
+
+/// True if particle `idx` is currently pinned (endpoints `0` and `len - 1` are always pinned).
+pub fn WireRope.is_pinned(rope: WireRope, idx: u64) -> bool {
+    if idx >= rope.pinned.len() { false } else { rope.pinned[idx] }
+}
+
+/// Update pinned source/destination endpoint positions during live node dragging (zero heap allocations).
+pub fn WireRope.set_endpoints(
+    mut rope: WireRope,
+    src_x: f32,
+    src_y: f32,
+    dst_x: f32,
+    dst_y: f32,
+    slack_ratio: f32,
+) {
+    let n = rope.xs.len()
+    if n < 2u64
+        || !std.f32.is_finite(src_x)
+        || !std.f32.is_finite(src_y)
+        || !std.f32.is_finite(dst_x)
+        || !std.f32.is_finite(dst_y)
+    {
+        return
+    }
+    let last = n - 1u64
+    rope.xs[0] = src_x
+    rope.ys[0] = src_y
+    rope.prev_xs[0] = src_x
+    rope.prev_ys[0] = src_y
+    rope.xs[last] = dst_x
+    rope.ys[last] = dst_y
+    rope.prev_xs[last] = dst_x
+    rope.prev_ys[last] = dst_y
+    rope.seg_len = compute_seg_len(src_x, src_y, dst_x, dst_y, last, slack_ratio)
+}
+
+/// Pin an interior waypoint particle `idx` at finite `(x, y)`. Returns `false` for invalid index or non-finite coords.
+pub fn WireRope.pin_waypoint(mut rope: WireRope, idx: u64, x: f32, y: f32) -> bool {
+    let n = rope.xs.len()
+    if idx == 0u64 || idx + 1u64 >= n || !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return false
+    }
+    rope.xs[idx] = x
+    rope.ys[idx] = y
+    rope.prev_xs[idx] = x
+    rope.prev_ys[idx] = y
+    rope.pinned[idx] = true
+    true
+}
+
+/// Release an interior pinned waypoint `idx`. Endpoints `0` and `len - 1` cannot be unpinned.
+pub fn WireRope.unpin_waypoint(mut rope: WireRope, idx: u64) -> bool {
+    let n = rope.xs.len()
+    if idx == 0u64 || idx + 1u64 >= n {
+        return false
+    }
+    rope.pinned[idx] = false
+    true
+}
+
+/// Advance Verlet integration + distance-constraint relaxation by `dt_s`.
+/// Keeps all pinned points strictly immobile, clamps extreme impulses, and allocates zero heap memory.
+pub fn step_rope(mut rope: WireRope, cfg: RopeConfig, dt_s: f32) {
+    let n = rope.xs.len()
+    if n < 3u64 || !std.f32.is_finite(dt_s) || dt_s <= 0.0f32 {
+        return
+    }
+    let dt = std.f32.min(dt_s, 0.05f32)
+    let damp = std.f32.clamp(finite_or(cfg.damping, 0.96f32), 0.0f32, 0.999f32)
+    let grav = std.f32.clamp(finite_or(cfg.gravity, 0.0f32), -5000.0f32, 5000.0f32)
+    let grav_step = grav * dt * dt
+    let max_vel = std.f32.max(rope.seg_len * 4.0f32, 64.0f32)
+
+    // Phase 1: damped Verlet integration on unpinned interior particles.
+    for i in 1u64..(n - 1u64) {
+        if rope.pinned[i] {
+            continue
+        }
+        let x = rope.xs[i]
+        let y = rope.ys[i]
+        let vx = std.f32.clamp((x - rope.prev_xs[i]) * damp, -max_vel, max_vel)
+        let vy = std.f32.clamp((y - rope.prev_ys[i]) * damp, -max_vel, max_vel)
+        rope.prev_xs[i] = x
+        rope.prev_ys[i] = y
+        rope.xs[i] = x + vx
+        rope.ys[i] = y + vy + grav_step
+    }
+
+    // Phase 2: Gauss-Seidel distance-constraint relaxation.
+    let iters = if cfg.stiffness_iters > 32u32 { 32u32 } else { cfg.stiffness_iters }
+    let rest = if std.f32.is_finite(rope.seg_len) && rope.seg_len >= 0.0f32 { rope.seg_len } else { 0.0f32 }
+    for _ in 0u32..iters {
+        for i in 0u64..(n - 1u64) {
+            let j = i + 1u64
+            let p_i = rope.pinned[i]
+            let p_j = rope.pinned[j]
+            if p_i && p_j {
+                continue
+            }
+            let dx = rope.xs[j] - rope.xs[i]
+            let dy = rope.ys[j] - rope.ys[i]
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            if dist <= 1.0e-6f32 {
+                continue
+            }
+            let corr = (dist - rest) / dist
+            let ox = dx * corr
+            let oy = dy * corr
+            if !p_i && !p_j {
+                rope.xs[i] += ox * 0.5f32
+                rope.ys[i] += oy * 0.5f32
+                rope.xs[j] -= ox * 0.5f32
+                rope.ys[j] -= oy * 0.5f32
+            } else if !p_i {
+                rope.xs[i] += ox
+                rope.ys[i] += oy
+            } else {
+                rope.xs[j] -= ox
+                rope.ys[j] -= oy
+            }
+        }
+    }
+}
+
+/// Interactive rope-cinch bundler: pulls unpinned interior particles of ropes passing through
+/// circle `(cx, cy, radius)` toward parallel spaced bundle lanes separated by `bus_gap`.
+/// Returns the number of ropes cinched.
+pub fn cinch_ropes_to_corridor(
+    mut ropes: [WireRope],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    bus_gap: f32,
+    strength: f32,
+) -> u32 {
+    if !std.f32.is_finite(cx)
+        || !std.f32.is_finite(cy)
+        || !std.f32.is_finite(radius)
+        || radius <= 0.0f32
+    {
+        return 0u32
+    }
+    let gap = if std.f32.is_finite(bus_gap) && bus_gap >= 0.0f32 { bus_gap } else { 0.0f32 }
+    let alpha = std.f32.clamp(finite_or(strength, 0.5f32), 0.0f32, 1.0f32)
+    let r2 = radius * radius
+
+    // Pass 1: identify which ropes intersect the cinch circle and determine dominant travel axis.
+    let matched: Vec<u64> = []
+    let sum_dx: f32 = 0.0f32
+    let sum_dy: f32 = 0.0f32
+    for ri in 0u64..ropes.len() {
+        let n = ropes[ri].xs.len()
+        if n < 3u64 {
+            continue
+        }
+        let hit = for i in 1u64..(n - 1u64) {
+            if ropes[ri].pinned[i] {
+                continue
+            }
+            let ddx = ropes[ri].xs[i] - cx
+            let ddy = ropes[ri].ys[i] - cy
+            if ddx * ddx + ddy * ddy <= r2 {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            matched.push(ri)
+            sum_dx += std.f32.abs(ropes[ri].xs[n - 1u64] - ropes[ri].xs[0])
+            sum_dy += std.f32.abs(ropes[ri].ys[n - 1u64] - ropes[ri].ys[0])
+        }
+    }
+
+    let m = matched.len()
+    if m == 0u64 {
+        return 0u32
+    }
+    let horiz_trunk = sum_dx >= sum_dy
+    let half = 0.5f32 * (m - 1u64).to_f64().to_f32()
+
+    // Pass 2: smoothly pull interior points within the cinch zone toward their parallel lane.
+    for k in 0u64..m {
+        let ri = matched[k]
+        let lane_off = (k.to_f64().to_f32() - half) * gap
+        let n = ropes[ri].xs.len()
+        for i in 1u64..(n - 1u64) {
+            if ropes[ri].pinned[i] {
+                continue
+            }
+            let px = ropes[ri].xs[i]
+            let py = ropes[ri].ys[i]
+            let ddx = px - cx
+            let ddy = py - cy
+            let d2 = ddx * ddx + ddy * ddy
+            if d2 <= r2 {
+                let falloff = 1.0f32 - (std.f32.sqrt(d2) / radius) * 0.5f32
+                let w = std.f32.clamp(alpha * falloff, 0.0f32, 1.0f32)
+                if horiz_trunk {
+                    let ny = std.f32.lerp(py, cy + lane_off, w)
+                    ropes[ri].ys[i] = ny
+                    ropes[ri].prev_ys[i] = std.f32.lerp(ropes[ri].prev_ys[i], ny, w)
+                } else {
+                    let nx = std.f32.lerp(px, cx + lane_off, w)
+                    ropes[ri].xs[i] = nx
+                    ropes[ri].prev_xs[i] = std.f32.lerp(ropes[ri].prev_xs[i], nx, w)
+                }
+            }
+        }
+    }
+    m.to_u32()
+}
+
+priv fn push_octilinear_span(ax: f32, ay: f32, bx: f32, by: f32, start: u64, mut buf: PolylineBuffer) {
+    let dx = bx - ax
+    let dy = by - ay
+    let adx = std.f32.abs(dx)
+    let ady = std.f32.abs(dy)
+
+    // Ensure span starting point is present without duplicating previous vertex.
+    if buf.len() == start
+        || buf.xs_view()[buf.len() - 1u64] != ax
+        || buf.ys_view()[buf.len() - 1u64] != ay
+    {
+        buf.push_pt(ax, ay)
+    }
+
+    if adx <= 1.0e-5f32 && ady <= 1.0e-5f32 {
+        return
+    }
+    if adx <= 1.0e-5f32 || ady <= 1.0e-5f32 || std.f32.abs(adx - ady) <= 1.0e-4f32 {
+        buf.push_pt(bx, by)
+        return
+    }
+
+    if adx > ady {
+        // Horizontal -> exact 45-degree bevel -> horizontal.
+        let half_flat = 0.5f32 * (adx - ady)
+        let sx = if dx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let m1x = ax + sx * half_flat
+        let m2x = bx - sx * half_flat
+        buf.push_pt(m1x, ay)
+        buf.push_pt(m2x, by)
+        buf.push_pt(bx, by)
+    } else {
+        // Vertical -> exact 45-degree bevel -> vertical.
+        let half_flat = 0.5f32 * (ady - adx)
+        let sy = if dy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let m1y = ay + sy * half_flat
+        let m2y = by - sy * half_flat
+        buf.push_pt(ax, m1y)
+        buf.push_pt(bx, m2y)
+        buf.push_pt(bx, by)
+    }
+}
+
+/// Snap `rope` through its pinned endpoints and waypoints into crisp Sebastian Lague
+/// 0/45/90-degree octilinear segments, writing into `buf`. Zero heap allocations when pre-reserved.
+pub fn tidy_to_octilinear(rope: WireRope, mut buf: PolylineBuffer) -> PolylineRoute {
+    let start = buf.len()
+    let n = rope.xs.len()
+    if n < 2u64 {
+        return PolylineRoute { start: start.to_u32(), len: 0u32 }
+    }
+
+    let prev_x = rope.xs[0]
+    let prev_y = rope.ys[0]
+    buf.push_pt(prev_x, prev_y)
+    for i in 1u64..n {
+        if rope.pinned[i] || i == n - 1u64 {
+            let nx = rope.xs[i]
+            let ny = rope.ys[i]
+            push_octilinear_span(prev_x, prev_y, nx, ny, start, mut buf)
+            prev_x = nx
+            prev_y = ny
+        }
+    }
+
+    let len = buf.len() - start
+    if len == 1u64 {
+        buf.push_pt(prev_x, prev_y)
+        return PolylineRoute { start: start.to_u32(), len: 2u32 }
+    }
+    PolylineRoute { start: start.to_u32(), len: len.to_u32() }
+}

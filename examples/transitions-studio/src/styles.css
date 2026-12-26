@@ -1,0 +1,344 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.studio-stage {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  font-family: 'STIX Two Text', 'CMU Serif', 'Latin Modern Roman', Georgia, serif;
+}
+
+.palette-blackboard {
+  --chrome-bg: rgba(13, 17, 25, 0.8);
+  --chrome-border: rgba(88, 196, 221, 0.2);
+  --chrome-ink: #eceff4;
+  --chrome-muted: #8b97ad;
+  --chrome-active-bg: rgba(88, 196, 221, 0.18);
+  --chrome-active-ink: #58c4dd;
+  --accent-gold: #f0ac5f;
+  --accent-coral: #fc6255;
+  --accent-green: #83c167;
+  --track-bg: rgba(139, 151, 173, 0.22);
+  background: #0a0d12;
+  color: #eceff4;
+}
+
+.palette-paper {
+  --chrome-bg: rgba(255, 253, 249, 0.88);
+  --chrome-border: rgba(24, 28, 36, 0.14);
+  --chrome-ink: #181c24;
+  --chrome-muted: #5d6575;
+  --chrome-active-bg: rgba(30, 126, 156, 0.13);
+  --chrome-active-ink: #1e7e9c;
+  --accent-gold: #b86e18;
+  --accent-coral: #c83b32;
+  --accent-green: #3c7f34;
+  --track-bg: rgba(24, 28, 36, 0.14);
+  background: #faf8f3;
+  color: #181c24;
+}
+
+.studio-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Whisper-quiet top-left editorial serif title */
+.floating-title {
+  position: fixed;
+  top: 22px;
+  left: 28px;
+  pointer-events: none;
+  user-select: none;
+  max-width: 540px;
+}
+
+.floating-title h1 {
+  font-size: 24px;
+  font-weight: 500;
+  font-style: italic;
+  letter-spacing: 0.01em;
+  color: var(--chrome-ink);
+  line-height: 1.2;
+}
+
+.floating-title p {
+  margin-top: 4px;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--chrome-muted);
+  line-height: 1.35;
+}
+
+/* Whisper-quiet top-right pills */
+.floating-top-right {
+  position: fixed;
+  top: 22px;
+  right: 26px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.theme-pill,
+.wasm-status {
+  display: inline-flex;
+  align-items: center;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+}
+
+.theme-pill {
+  padding: 3px;
+  gap: 2px;
+}
+
+.theme-pill button {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.theme-pill button:hover {
+  color: var(--chrome-ink);
+}
+
+.theme-pill button.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.wasm-status {
+  padding: 6px 12px;
+  gap: 7px;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--chrome-muted);
+}
+
+.status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green);
+}
+
+.wasm-status.loading .status-dot {
+  background: var(--accent-gold);
+}
+
+.wasm-status.error .status-dot {
+  background: var(--accent-coral);
+}
+
+/* Master scrubbable timeline bar floating serenely above chapter dock */
+.timeline-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 76px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 14px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+}
+
+.timeline-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+
+.timeline-btn:hover {
+  color: var(--chrome-ink);
+  background: rgba(128, 128, 128, 0.1);
+}
+
+.timeline-btn.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.timeline-btn.gold {
+  color: var(--accent-gold);
+}
+
+.timeline-btn.gold.active {
+  background: rgba(240, 172, 95, 0.18);
+  color: var(--accent-gold);
+}
+
+.timeline-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 240px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--track-bg);
+  outline: none;
+  cursor: pointer;
+}
+
+.timeline-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--chrome-active-ink);
+  box-shadow: 0 0 10px rgba(88, 196, 221, 0.55);
+  cursor: pointer;
+  border: 2px solid var(--chrome-bg);
+}
+
+.timeline-readout {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  color: var(--chrome-ink);
+  min-width: 36px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.speed-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 10.5px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.speed-btn:hover {
+  color: var(--chrome-ink);
+}
+
+.speed-btn.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+.dock-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--chrome-border);
+}
+
+/* Bottom-center 6-chapter glass navigation dock */
+.floating-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.22);
+}
+
+.dock-btn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-muted);
+  font-family: 'STIX Two Text', Georgia, serif;
+  font-size: 13.8px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+}
+
+.dock-btn:hover {
+  color: var(--chrome-ink);
+  background: rgba(128, 128, 128, 0.09);
+}
+
+.dock-btn.active {
+  background: var(--chrome-active-bg);
+  color: var(--chrome-active-ink);
+}
+
+/* Subtle bottom-right animated easing & velocity phase plot card in studio mode */
+.phase-plot-card {
+  position: fixed;
+  right: 26px;
+  bottom: 24px;
+  padding: 9px 12px 7px 12px;
+  border-radius: 14px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--chrome-border);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
+  pointer-events: none;
+  user-select: none;
+}
+
+.phase-plot-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 10px;
+  color: var(--chrome-muted);
+}
+
+.phase-plot-val {
+  color: var(--accent-gold);
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,80 @@
+namespace vein_mcp_cli
+
+// Failure-first, DoS-bound, and O(N) line-framing tests for `vein-mcp` stdio server.
+
+test "vein-mcp skips blank lines and JSON-RPC 2.0 notifications without responding" {
+    let ws = vein.mcp.McpWorkspace.new()
+    assert(process_line(mut ws, "").is_none())
+    assert(process_line(mut ws, "   \t  \r ").is_none())
+    let n1 = process_line(mut ws, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert(n1.is_none())
+    let n2 = process_line(
+        mut ws,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}",
+    )
+    assert(n2.is_none())
+}
+
+test "vein-mcp returns -32700 on invalid UTF-8 and malformed JSON without trapping" {
+    let ws = vein.mcp.McpWorkspace.new()
+    let framer = LineFramer.new()
+    let out: Vec<str> = []
+    let raw: [u8; 3] = [0xFFu8, 0xFEu8, 10u8]
+    framer.feed(mut ws, raw, mut out)
+    assert(out.len() == 1u64 && out[0].contains("-32700"))
+
+    let bad = process_line(mut ws, "{broken json")
+    let .Some(resp) = bad else { assert(false); return }
+    assert(resp.contains("-32700"))
+}
+
+test "vein-mcp frames split chunks, CRLF, and unterminated EOF lines across full tool session" {
+    let ws = vein.mcp.McpWorkspace.new()
+    let framer = LineFramer.new()
+    let out: Vec<str> = []
+
+    // Split an initialize request across two chunks + follow with a notification + tools/list (CRLF).
+    let c1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,")
+    framer.feed(mut ws, c1.view_of(), mut out)
+    assert(out.is_empty())
+
+    let c2 = std.bytes.of_str(
+        "\"method\":\"initialize\",\"params\":{}}\r\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+    )
+    framer.feed(mut ws, c2.view_of(), mut out)
+    assert(out.len() == 1u64)
+    assert(out[0].contains("\"protocolVersion\":\"2026-07-28\""))
+
+    // Flush the final unterminated tools/list line on EOF.
+    out.clear()
+    framer.finish(mut ws, mut out)
+    assert(out.len() == 1u64)
+    assert(out[0].contains("graph_inspect") && out[0].contains("graph_drc"))
+}
+
+test "vein-mcp caps oversized lines cleanly without OOM and resumes on next newline" {
+    let ws = vein.mcp.McpWorkspace.new()
+    let framer = LineFramer.with_max_bytes(64u64)
+    let out: Vec<str> = []
+
+    // Stream 200 bytes across chunks with no newline: buffer MUST stay bounded (0 once discarding).
+    let flood: Vec<u8> = []
+    for _ in 0u64..100u64 { flood.push('A') }
+    framer.feed(mut ws, flood.view_of(), mut out)
+    assert(out.is_empty())
+    framer.feed(mut ws, flood.view_of(), mut out)
+    assert(out.is_empty())
+
+    // Terminate the oversized line, then immediately send a valid initialize request.
+    let tail = std.bytes.of_str("\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\"}\n")
+    framer.feed(mut ws, tail.view_of(), mut out)
+    assert(out.len() == 2u64)
+    assert(out[0].contains("-32600"))
+    assert(out[1].contains("\"id\":9") && out[1].contains("2026-07-28"))
+
+    // Also verify EOF while discarding an oversized unterminated line emits -32600 cleanly.
+    out.clear()
+    framer.feed(mut ws, flood.view_of(), mut out)
+    framer.finish(mut ws, mut out)
+    assert(out.len() == 1u64 && out[0].contains("-32600"))
+}

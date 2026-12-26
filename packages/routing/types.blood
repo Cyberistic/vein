@@ -1,0 +1,184 @@
+// Port anchors, shared polyline buffer, Bezier curves, and jump-over arc primitives.
+
+/// Cardinal side of a node from which a port wire exits or enters.
+@derive(Copy, Eq, Show)
+pub enum PortSide {
+    East
+    West
+    North
+    South
+}
+
+/// Outward X unit normal for `side`.
+@inline(always)
+pub fn PortSide.dx(side: PortSide) -> f32 {
+    match side {
+        PortSide.East => 1.0f32,
+        PortSide.West => -1.0f32,
+        _ => 0.0f32,
+    }
+}
+
+/// Outward Y unit normal for `side`.
+@inline(always)
+pub fn PortSide.dy(side: PortSide) -> f32 {
+    match side {
+        PortSide.South => 1.0f32,
+        PortSide.North => -1.0f32,
+        _ => 0.0f32,
+    }
+}
+
+/// True for `East` or `West` ports.
+@inline(always)
+pub fn PortSide.is_horizontal(side: PortSide) -> bool {
+    match side {
+        PortSide.East => true,
+        PortSide.West => true,
+        _ => false,
+    }
+}
+
+/// Port attachment point and outward normal direction.
+@derive(Copy, Eq, Show)
+pub struct RouteAnchor {
+    pub x: f32
+    pub y: f32
+    pub side: PortSide
+}
+
+/// Construct a `RouteAnchor`.
+@inline(always)
+pub fn RouteAnchor.new(x: f32, y: f32, side: PortSide) -> RouteAnchor {
+    RouteAnchor { x, y, side }
+}
+
+/// Span referencing a contiguous polyline inside a `PolylineBuffer`.
+@derive(Copy, Eq, Show)
+pub struct PolylineRoute {
+    pub start: u32
+    pub len: u32
+}
+
+/// Flat SoA coordinate buffer shared across routed polylines (`xs.len() == ys.len()` always).
+pub struct PolylineBuffer {
+    priv xs: Vec<f32>
+    priv ys: Vec<f32>
+}
+
+/// Create an empty `PolylineBuffer`.
+pub fn PolylineBuffer.new() -> PolylineBuffer {
+    PolylineBuffer { xs: [], ys: [] }
+}
+
+/// Create a `PolylineBuffer` with pre-reserved point capacity.
+pub fn PolylineBuffer.with_capacity(cap: u64) -> PolylineBuffer {
+    PolylineBuffer {
+        xs: Vec.with_capacity<f32>(cap),
+        ys: Vec.with_capacity<f32>(cap),
+    }
+}
+
+/// Clear all stored points while retaining allocated capacity.
+pub fn PolylineBuffer.clear(mut buf: PolylineBuffer) {
+    buf.xs.clear()
+    buf.ys.clear()
+}
+
+/// Total number of points currently stored in the buffer.
+pub fn PolylineBuffer.len(buf: PolylineBuffer) -> u64 {
+    buf.xs.len()
+}
+
+/// Append a single `(x, y)` point.
+@inline(always)
+pub fn PolylineBuffer.push_pt(mut buf: PolylineBuffer, x: f32, y: f32) {
+    buf.xs.push(x)
+    buf.ys.push(y)
+}
+
+/// Overwrite point `idx` in place (no-op if out of bounds).
+@inline(always)
+pub fn PolylineBuffer.set_pt(mut buf: PolylineBuffer, idx: u64, x: f32, y: f32) {
+    if idx < buf.xs.len() {
+        buf.xs[idx] = x
+        buf.ys[idx] = y
+    }
+}
+
+/// Read-only slice of all X coordinates.
+pub fn PolylineBuffer.xs_view(buf: PolylineBuffer) -> [f32] {
+    buf.xs.view_of()
+}
+
+/// Read-only slice of all Y coordinates.
+pub fn PolylineBuffer.ys_view(buf: PolylineBuffer) -> [f32] {
+    buf.ys.view_of()
+}
+
+/// Read-only slice of X coordinates for a specific `PolylineRoute` span (empty if out of bounds).
+pub fn PolylineBuffer.route_xs(buf: PolylineBuffer, r: PolylineRoute) -> [f32] {
+    let s = r.start.to_u64()
+    let e = s + r.len.to_u64()
+    if e > buf.xs.len() {
+        return buf.xs.view_of()[0u64..0u64]
+    }
+    buf.xs.view_of()[s..e]
+}
+
+/// Read-only slice of Y coordinates for a specific `PolylineRoute` span (empty if out of bounds).
+pub fn PolylineBuffer.route_ys(buf: PolylineBuffer, r: PolylineRoute) -> [f32] {
+    let s = r.start.to_u64()
+    let e = s + r.len.to_u64()
+    if e > buf.ys.len() {
+        return buf.ys.view_of()[0u64..0u64]
+    }
+    buf.ys.view_of()[s..e]
+}
+
+/// Cubic Bezier wire route with four control points.
+@derive(Copy, Eq, Show)
+pub struct BezierRoute {
+    pub p0: Vec2f
+    pub p1: Vec2f
+    pub p2: Vec2f
+    pub p3: Vec2f
+}
+
+/// Wire crossing bridge marker rendered as an arc/hop on the crossing wire.
+@derive(Copy, Eq, Show)
+pub struct JumpArc {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub horizontal: bool
+}
+
+/// Routing geometry configuration parameters.
+@derive(Copy, Eq, Show)
+pub struct RouteConfig {
+    pub stub_len: f32
+    pub obstacle_pad: f32
+    pub bus_gap: f32
+    pub jump_radius: f32
+}
+
+/// Standard default routing configuration.
+pub fn RouteConfig.default() -> RouteConfig {
+    RouteConfig {
+        stub_len: 16.0f32,
+        obstacle_pad: 4.0f32,
+        bus_gap: 6.0f32,
+        jump_radius: 5.0f32,
+    }
+}
+
+/// Typed failure returned by strict obstacle-avoiding orthogonal routing.
+@derive(Copy, Eq, Hash, Show)
+pub enum RouteError {
+    InvalidAnchor
+    BlockedStart
+    BlockedGoal
+    ExpansionBudgetExceeded
+    NoCollisionFreePath
+}

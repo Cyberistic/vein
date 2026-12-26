@@ -1,0 +1,452 @@
+namespace vein.state
+
+// Failure-first, behavioral, zero-allocation budget, and property fuzz tests for `vein_state`.
+
+// ============================================================================
+// Failure-First Validation Tests (Statechart + Markov Chain)
+// ============================================================================
+
+test "statechart rejects empty chart, cyclic hierarchy, bad initial, and dangling target" {
+    // 1. Empty chart
+    let empty = Statechart.new()
+    let r_empty = try StateMachine.start(empty)
+    assert(r_empty is .Err(.EmptyChart))
+
+    // 2. Direct 2-node parent cycle: 0 -> 1 -> 0
+    let cyclic = Statechart.new()
+    let s0 = cyclic.add_state(.Compound, 1u32, 1u32)
+    let s1 = cyclic.add_state(.Compound, s0, s0)
+    assert(s0 == 0u32 && s1 == 1u32)
+    let r_cyc = try StateMachine.start(cyclic)
+    assert(r_cyc is .Err(.CyclicHierarchy { .. }))
+
+    // 3. Atomic state cannot have children
+    let bad_parent = Statechart.new()
+    let a0 = bad_parent.add_state(.Atomic, STATE_NONE, STATE_NONE)
+    let _a1 = bad_parent.add_state(.Atomic, a0, STATE_NONE)
+    let r_bp = try StateMachine.start(bad_parent)
+    assert(r_bp is .Err(.InvalidParentKind { state: 0u32 }))
+
+    // 4. Compound state whose initial child is not its direct child
+    let bad_init = Statechart.new()
+    let root = bad_init.add_state(.Compound, STATE_NONE, STATE_NONE)
+    let c0 = bad_init.add_state(.Compound, root, STATE_NONE)
+    let leaf = bad_init.add_state(.Atomic, c0, STATE_NONE)
+    // Setting root's initial to grandchild `leaf` must fail!
+    let r_set = try bad_init.set_initial(root, leaf)
+    assert(r_set is .Ok(_))
+    let r_bi = try StateMachine.start(bad_init)
+    assert(r_bi is .Err(.InvalidInitialChild { parent: 0u32, child: 2u32 }))
+
+    // 5. Dangling transition target
+    let dangling = Statechart.new()
+    let d0 = dangling.add_state(.Atomic, STATE_NONE, STATE_NONE)
+    let _t = dangling.add_transition(TransitionSpec.new(d0, 1u32, .Always, 0i64, 99u32, 0i32))
+    let r_dang = try StateMachine.start(dangling)
+    assert(r_dang is .Err(.DanglingTarget { state: 99u32 }))
+}
+
+test "markov chain rejects zero dim, negative, NaN, Inf, non-unit rows, and small buffer" {
+    // 1. Zero states & dimension mismatch
+    let r_zero = try MarkovChain.from_matrix(0u32, [])
+    assert(r_zero is .Err(.InvalidMatrixDim { states: 0u32 }))
+    let r_dim = try MarkovChain.from_matrix(2u32, [1.0, 0.0, 1.0])
+    assert(r_dim is .Err(.InvalidMatrixDim { states: 2u32 }))
+
+    // 2. Negative probability
+    let r_neg = try MarkovChain.from_matrix(2u32, [-0.1, 1.1, 0.5, 0.5])
+    assert(r_neg is .Err(.InvalidProb { row: 0u32, col: 0u32 }))
+
+    // 3. NaN and Inf probabilities
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let r_nan = try MarkovChain.from_matrix(2u32, [1.0, 0.0, nan, 1.0])
+    assert(r_nan is .Err(.InvalidProb { row: 1u32, col: 0u32 }))
+    let r_inf = try MarkovChain.from_matrix(2u32, [1.0, 0.0, 0.0, inf])
+    assert(r_inf is .Err(.InvalidProb { row: 1u32, col: 1u32 }))
+
+    // 4. Non-unit row sum (outside 1.0 ± 1e-4)
+    let r_low = try MarkovChain.from_matrix(2u32, [0.5, 0.5, 0.4, 0.4])
+    assert(r_low is .Err(.ProbSumInvalid { row: 1u32 }))
+    let r_high = try MarkovChain.from_matrix(2u32, [0.6, 0.5, 0.5, 0.5])
+    assert(r_high is .Err(.ProbSumInvalid { row: 0u32 }))
+
+    // 5. Valid chain rejects invalid start_state and undersized visit buffer
+    let .Ok(mc) = try MarkovChain.from_matrix(2u32, [0.8, 0.2, 0.4, 0.6]) else {
+        assert(false)
+        return
+    }
+    assert(mc.state_count() == 2u32)
+    let .Ok(p01) = try mc.prob(0u32, 1u32) else { assert(false); return }
+    assert((p01 - 0.2).abs() < 1e-12)
+    let r_bad_p = try mc.prob(2u32, 0u32)
+    assert(r_bad_p is .Err(.InvalidState { id: 2u32 }))
+    let r_noconv = try solve_stationary(mc, 0u32, 1e-10)
+    assert(r_noconv is .Err(.NotConverged { iters: 0u32 }))
+    let small: Vec<u64> = [0u64]
+    let r_small = try sample_steps_into(mc, 0u32, 10u64, 1u64, mut small)
+    assert(r_small is .Err(.BufferTooSmall { need: 2u32, got: 1u32 }))
+    let ok_buf: Vec<u64> = [0u64, 0u64]
+    let r_bad_st = try sample_steps_into(mc, 2u32, 10u64, 1u64, mut ok_buf)
+    assert(r_bad_st is .Err(.InvalidState { id: 2u32 }))
+}
+
+// ============================================================================
+// SCXML Hierarchical, LCA, Guarded, Self-Transition & Parallel Semantics
+// ============================================================================
+
+test "statechart enforces LCA exit-then-enter order, guards, priority, and self-transitions" {
+    // Hierarchy:
+    //   root (Compound, init=A)
+    //     A (Compound, init=A1)
+    //       A1 (Atomic)
+    //       A2 (Atomic)
+    //     B (Compound, init=B1)
+    //       B1 (Atomic)
+    //       B2 (Final)
+    let sc = Statechart.new()
+    let root = sc.add_state(.Compound, STATE_NONE, STATE_NONE)
+    let a = sc.add_state(.Compound, root, STATE_NONE)
+    let a1 = sc.add_state(.Atomic, a, STATE_NONE)
+    let a2 = sc.add_state(.Atomic, a, STATE_NONE)
+    let b = sc.add_state(.Compound, root, STATE_NONE)
+    let b1 = sc.add_state(.Atomic, b, STATE_NONE)
+    let b2 = sc.add_state(.Final, b, STATE_NONE)
+
+    // Guarded transition A1 -> A2 on event 1 when ctx >= 10 (stays inside A -> A must NOT exit!)
+    let _t0 = sc.add_transition(TransitionSpec.new(a1, 1u32, .Gte, 10i64, a2, 0i32))
+    // External self-transition on A2 on event 2 (must exit A2 then re-enter A2, A stays active!)
+    let _t1 = sc.add_transition(TransitionSpec.new(a2, 2u32, .Always, 0i64, a2, 0i32))
+    // Cross-branch transition A -> B2 on event 3 (exits A2 then A, enters B then B2!)
+    let _t2 = sc.add_transition(TransitionSpec.new(a, 3u32, .Always, 0i64, b2, 0i32))
+    // Lower-priority competing transition on A2 -> B1 on event 3 (A2 is deeper, so priority decides!)
+    let _t3 = sc.add_transition(TransitionSpec.new(a2, 3u32, .Always, 0i64, b1, -5i32))
+
+    let .Ok(m) = try StateMachine.start(sc) else {
+        assert(false)
+        return
+    }
+    assert(m.is_active(root) && m.is_active(a) && m.is_active(a1))
+    assert(!m.is_active(a2) && !m.is_active(b) && !m.has_active_final())
+
+    // Initial enter order must be outer-to-inner: root -> A -> A1
+    let init_log = m.log_view()
+    assert(init_log.len() == 3u64)
+    assert(init_log[0].kind == .Enter && init_log[0].state == root)
+    assert(init_log[1].kind == .Enter && init_log[1].state == a)
+    assert(init_log[2].kind == .Enter && init_log[2].state == a1)
+
+    // Guard fails when ctx=5 -> no transition, no log changes.
+    m.clear_log()
+    assert(!send_event(mut m, 1u32, 5i64))
+    assert(m.log_view().len() == 0u64 && m.is_active(a1))
+
+    // Guard succeeds when ctx=10 -> LCA is A, so only A1 exits and A2 enters (A untouched!).
+    assert(send_event(mut m, 1u32, 10i64))
+    assert(m.is_active(root) && m.is_active(a) && m.is_active(a2) && !m.is_active(a1))
+    let l1 = m.log_view()
+    assert(l1.len() == 3u64)
+    assert(l1[0].kind == .Exit && l1[0].state == a1)
+    assert(l1[1].kind == .Transition && l1[1].state == a2)
+    assert(l1[2].kind == .Enter && l1[2].state == a2)
+
+    // External self-transition on A2 -> Exit(A2), Transition(A2), Enter(A2).
+    m.clear_log()
+    assert(send_event(mut m, 2u32, 0i64))
+    let l2 = m.log_view()
+    assert(l2.len() == 3u64)
+    assert(l2[0].kind == .Exit && l2[0].state == a2)
+    assert(l2[1].kind == .Transition && l2[1].state == a2)
+    assert(l2[2].kind == .Enter && l2[2].state == a2)
+
+    // Cross-branch A -> B2 (higher priority 0 beats A2's -5):
+    // LCA is root, so Exit(A2), Exit(A), Transition(B2), Enter(B), Enter(B2)!
+    m.clear_log()
+    assert(send_event(mut m, 3u32, 0i64))
+    assert(m.is_active(root) && m.is_active(b) && m.is_active(b2))
+    assert(!m.is_active(a) && !m.is_active(a2) && !m.is_active(b1))
+    assert(m.has_active_final())
+    let l3 = m.log_view()
+    assert(l3.len() == 5u64)
+    assert(l3[0].kind == .Exit && l3[0].state == a2)
+    assert(l3[1].kind == .Exit && l3[1].state == a)
+    assert(l3[2].kind == .Transition && l3[2].state == b2)
+    assert(l3[3].kind == .Enter && l3[3].state == b)
+    assert(l3[4].kind == .Enter && l3[4].state == b2)
+}
+
+test "parallel statechart keeps orthogonal regions active simultaneously and transitions independently" {
+    // root (Parallel)
+    //   R1 (Compound, init=R1_A) -> R1_A, R1_B
+    //   R2 (Compound, init=R2_X) -> R2_X, R2_Y
+    let sc = Statechart.new()
+    let par = sc.add_state(.Parallel, STATE_NONE, STATE_NONE)
+    let r1 = sc.add_state(.Compound, par, STATE_NONE)
+    let r1_a = sc.add_state(.Atomic, r1, STATE_NONE)
+    let r1_b = sc.add_state(.Atomic, r1, STATE_NONE)
+    let r2 = sc.add_state(.Compound, par, STATE_NONE)
+    let r2_x = sc.add_state(.Atomic, r2, STATE_NONE)
+    let r2_y = sc.add_state(.Atomic, r2, STATE_NONE)
+
+    // Event 1 transitions R1_A -> R1_B only (R2 stays untouched).
+    let _t0 = sc.add_transition(TransitionSpec.new(r1_a, 1u32, .Always, 0i64, r1_b, 0i32))
+    // Event 2 transitions BOTH R1_B -> R1_A and R2_X -> R2_Y simultaneously!
+    let _t1 = sc.add_transition(TransitionSpec.new(r1_b, 2u32, .Always, 0i64, r1_a, 0i32))
+    let _t2 = sc.add_transition(TransitionSpec.new(r2_x, 2u32, .Always, 0i64, r2_y, 0i32))
+
+    let .Ok(m) = try StateMachine.start(sc) else {
+        assert(false)
+        return
+    }
+    assert(m.is_active(par) && m.is_active(r1) && m.is_active(r1_a) && m.is_active(r2) && m.is_active(r2_x))
+
+    m.clear_log()
+    assert(send_event(mut m, 1u32, 0i64))
+    assert(m.is_active(r1_b) && !m.is_active(r1_a))
+    // Orthogonal region R2 remained completely active and untouched.
+    assert(m.is_active(r2) && m.is_active(r2_x))
+    assert(m.log_view().len() == 3u64)
+
+    // Event 2 advances both orthogonal regions simultaneously!
+    m.clear_log()
+    assert(send_event(mut m, 2u32, 0i64))
+    assert(m.is_active(par) && m.is_active(r1_a) && m.is_active(r2_y))
+    assert(!m.is_active(r1_b) && !m.is_active(r2_x))
+    assert(m.log_view().len() == 6u64)
+
+    // Verify internal self-transition, guard_fn_id, set_initial_root, counts, and StateActionLog helpers.
+    let sc2 = Statechart.new()
+    let s0 = sc2.add_state(.Atomic, STATE_NONE, STATE_NONE)
+    let s1 = sc2.add_state(.Atomic, STATE_NONE, STATE_NONE)
+    let r_root = try sc2.set_initial_root(s1)
+    assert(r_root is .Ok(_))
+    let _ti = sc2.add_transition(TransitionSpec {
+        source: s1,
+        event_id: 9u32,
+        guard_fn_id: 1u32,
+        guard_op: .Always,
+        threshold: 0i64,
+        target: s1,
+        priority: 0i32,
+        internal: true,
+    })
+    assert(sc2.state_count() == 2u32 && sc2.transition_count() == 1u32)
+    let .Ok(m2) = try StateMachine.start(sc2) else { assert(false); return }
+    assert(m2.is_active(s1) && !m2.is_active(s0))
+    m2.clear_log()
+    // guard_fn_id == 1 requires even context_val: 3 fails, 4 succeeds without exiting/entering s1.
+    assert(!send_event(mut m2, 9u32, 3i64))
+    assert(send_event(mut m2, 9u32, 4i64))
+    assert(m2.log_view().len() == 1u64 && m2.log_view()[0].kind == .Transition)
+    let standalone = StateActionLog.new()
+    assert(standalone.len() == 0u64 && standalone.view().len() == 0u64)
+}
+
+// ============================================================================
+// Markov Stationary Distribution, Monte Carlo Convergence & 0-Alloc Budget
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_markov_sample(
+    chain: MarkovChain,
+    start_state: u32,
+    steps: u64,
+    seed: u64,
+    mut visits: Vec<u64>,
+) -> u64 {
+    let .Ok(_) = try sample_steps_into(chain, start_state, steps, seed, mut visits) else {
+        return 0u64
+    }
+    let total: u64 = 0u64
+    for i in 0u64..visits.len() { total += visits[i] }
+    total
+}
+
+test "markov stationary distribution satisfies pi * P == pi and Monte Carlo converges with 0 heap allocs" {
+    // 3-state ergodic weather Markov chain:
+    //   P = [[0.7, 0.2, 0.1],
+    //        [0.3, 0.4, 0.3],
+    //        [0.2, 0.3, 0.5]]
+    let .Ok(mc) = try MarkovChain.from_matrix(
+        3u32,
+        [
+            0.7, 0.2, 0.1,
+            0.3, 0.4, 0.3,
+            0.2, 0.3, 0.5,
+        ],
+    ) else {
+        assert(false)
+        return
+    }
+
+    let .Ok(pi) = try solve_stationary(mc, 10_000u32, 1e-10) else {
+        assert(false)
+        return
+    }
+    assert(pi.len() == 3u64)
+    let sum = pi[0] + pi[1] + pi[2]
+    assert((sum - 1.0).abs() < 1e-9)
+
+    let .Ok(res) = try stationary_residual_l1(mc, pi.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(res < 1e-9)
+
+    // Verify 2-state periodic chain also converges via damped power iteration!
+    let .Ok(flip) = try MarkovChain.from_matrix(2u32, [0.0, 1.0, 1.0, 0.0]) else {
+        assert(false)
+        return
+    }
+    let .Ok(pi_flip) = try solve_stationary(flip, 500u32, 1e-9) else {
+        assert(false)
+        return
+    }
+    assert((pi_flip[0] - 0.5).abs() < 1e-8 && (pi_flip[1] - 0.5).abs() < 1e-8)
+
+    // Run zero-allocation Monte Carlo sampler for 20,000 steps and verify empirical convergence to pi.
+    let visits: Vec<u64> = [0u64, 0u64, 0u64]
+    let steps: u64 = 20_000u64
+    let total = zero_alloc_markov_sample(mc, 0u32, steps, 0xCAFE_BABEu64, mut visits)
+    assert(total == steps)
+
+    for s in 0u64..3u64 {
+        let empirical = visits[s].to_f64() / steps.to_f64()
+        assert((empirical - pi[s]).abs() < 0.025)
+    }
+}
+
+// ============================================================================
+// Property Fuzz Tests (`std.Tape`)
+// ============================================================================
+
+test "fuzz: random ergodic Markov chains satisfy pi * P == pi and empirical Monte Carlo convergence" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let n64 = random.uint_span(2u64, 5u64)
+    let n = n64.to_u32()
+    let probs: Vec<f64> = Vec.with_capacity<f64>(n64 * n64)
+    for _ in 0u64..n64 {
+        let row_w: Vec<f64> = Vec.with_capacity<f64>(n64)
+        let wsum = 0.0
+        for _ in 0u64..n64 {
+            // Strictly positive weights [1..20] guarantee ergodicity and unique stationary pi.
+            let w = random.uint_span(1u64, 20u64).to_f64()
+            row_w.push(w)
+            wsum += w
+        }
+        for c in 0u64..n64 {
+            probs.push(row_w[c] / wsum)
+        }
+    }
+
+    let .Ok(mc) = try MarkovChain.from_matrix(n, probs.view_of()) else {
+        assert(false)
+        return
+    }
+    let .Ok(pi) = try solve_stationary(mc, 2_000u32, 1e-8) else {
+        assert(false)
+        return
+    }
+    let .Ok(residual) = try stationary_residual_l1(mc, pi.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(residual < 1e-5)
+
+    let pi_sum = 0.0
+    for i in 0u64..n64 {
+        assert(pi[i] > 0.0 && pi[i] < 1.0)
+        pi_sum += pi[i]
+    }
+    assert((pi_sum - 1.0).abs() < 1e-6)
+
+    // Verify zero-alloc Monte Carlo sampling matches pi within generous finite-sample bound.
+    let visits: Vec<u64> = Vec.with_capacity<u64>(n64)
+    for _ in 0u64..n64 { visits.push(0u64) }
+    let start = random.uint_span(0u64, n64 - 1u64).to_u32()
+    let steps: u64 = 4_000u64
+    let total = zero_alloc_markov_sample(mc, start, steps, seed, mut visits)
+    assert(total == steps)
+
+    let l1_mc = 0.0
+    for i in 0u64..n64 {
+        let emp = visits[i].to_f64() / steps.to_f64()
+        l1_mc += (emp - pi[i]).abs()
+    }
+    assert(l1_mc < 0.15)
+}
+
+test "fuzz: hierarchical statechart maintains valid configuration invariant under arbitrary event streams" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    // 2-level compound chart with 3 regions/groups and 2 leaves each (10 states total).
+    let sc = Statechart.new()
+    let root = sc.add_state(.Compound, STATE_NONE, STATE_NONE)
+    let g0 = sc.add_state(.Compound, root, STATE_NONE)
+    let g0_a = sc.add_state(.Atomic, g0, STATE_NONE)
+    let g0_b = sc.add_state(.Atomic, g0, STATE_NONE)
+    let g1 = sc.add_state(.Compound, root, STATE_NONE)
+    let g1_a = sc.add_state(.Atomic, g1, STATE_NONE)
+    let g1_b = sc.add_state(.Atomic, g1, STATE_NONE)
+    let g2 = sc.add_state(.Parallel, root, STATE_NONE)
+    let p0 = sc.add_state(.Atomic, g2, STATE_NONE)
+    let p1 = sc.add_state(.Atomic, g2, STATE_NONE)
+
+    let all_states = [root, g0, g0_a, g0_b, g1, g1_a, g1_b, g2, p0, p1]
+    // Wire random guarded transitions among non-root states.
+    let tr_count = random.uint_span(6u64, 16u64)
+    for _ in 0u64..tr_count {
+        let s_idx = random.uint_span(1u64, 9u64)
+        let t_idx = random.uint_span(1u64, 9u64)
+        let ev = random.uint_span(1u64, 4u64).to_u32()
+        let thr = random.int_span(0i64, 10i64)
+        let prio = random.int_span(0i64, 3i64).to_i32()
+        let op = if (ev % 2u32) == 0u32 { GuardOp.Gte } else { GuardOp.Always }
+        let _idx = sc.add_transition(
+            TransitionSpec.new(all_states[s_idx], ev, op, thr, all_states[t_idx], prio),
+        )
+    }
+
+    let .Ok(m) = try StateMachine.start(sc) else {
+        assert(false)
+        return
+    }
+    let steps = random.uint_span(5u64, 20u64)
+    let _s = seed
+    for _ in 0u64..steps {
+        let ev = random.uint_span(1u64, 4u64).to_u32()
+        let ctx = random.int_span(0i64, 12i64)
+        let _fired = send_event(mut m, ev, ctx)
+
+        // Core hierarchical invariant: root is always active, and EXACTLY ONE of {g0, g1, g2} is active.
+        assert(m.is_active(root))
+        let top_active: u32 = (if m.is_active(g0) { 1u32 } else { 0u32 })
+            + (if m.is_active(g1) { 1u32 } else { 0u32 })
+            + (if m.is_active(g2) { 1u32 } else { 0u32 })
+        assert(top_active == 1u32)
+
+        // When a Compound child is active, EXACTLY ONE of its leaf children is active.
+        if m.is_active(g0) {
+            let c0: u32 = (if m.is_active(g0_a) { 1u32 } else { 0u32 }) + (if m.is_active(g0_b) { 1u32 } else { 0u32 })
+            assert(c0 == 1u32)
+        } else {
+            assert(!m.is_active(g0_a) && !m.is_active(g0_b))
+        }
+        if m.is_active(g1) {
+            let c1: u32 = (if m.is_active(g1_a) { 1u32 } else { 0u32 }) + (if m.is_active(g1_b) { 1u32 } else { 0u32 })
+            assert(c1 == 1u32)
+        } else {
+            assert(!m.is_active(g1_a) && !m.is_active(g1_b))
+        }
+        // When Parallel g2 is active, BOTH p0 and p1 are simultaneously active!
+        if m.is_active(g2) {
+            assert(m.is_active(p0) && m.is_active(p1))
+        } else {
+            assert(!m.is_active(p0) && !m.is_active(p1))
+        }
+    }
+    assert(m.active_states().len() >= 2u64)
+}

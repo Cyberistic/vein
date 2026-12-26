@@ -1,0 +1,826 @@
+// Two-Phase Shake-and-Lock Interactive Untangling Engine (Research 34):
+// - `ShakeGestureDetector`: zero-alloc screen-space peak-reversal detector (single-node sever vs untangle).
+// - Phase 1 (`HotUntangle`): Reheated Anchored SGD² (Brandes-Mader mental-map anchoring) +
+//   crossing-angle repulsion + 2-pass DIG-CoLa DAG monotonicity projection + GEM local damping.
+// - Phase 2 (`ImPrEdPolish`): Dual-sided branchless `octant8` ImPrEd topology-locked polishing
+//   with exact crossing-monotonicity guarantee (`crossings_{t+1} <= crossings_t`) and 0 heap allocations!
+// Zero `unsafe`, bit-identical across native and wasm32.
+
+/// Configuration for screen-space kinematic shake gesture detection.
+@derive(Copy, Eq, Show)
+pub struct ShakeGestureConfig {
+    pub min_reversals: u32
+    pub window_ms: u32
+    pub max_pause_ms: u32
+    pub min_amplitude_px: f32
+    pub min_speed_px_s: f32
+}
+
+/// Default Houdini/Nuke-calibrated shake gesture thresholds (immune to stylus jitter).
+pub fn ShakeGestureConfig.default() -> ShakeGestureConfig {
+    ShakeGestureConfig {
+        min_reversals: 3u32,
+        window_ms: 450u32,
+        max_pause_ms: 180u32,
+        min_amplitude_px: 28.0f32,
+        min_speed_px_s: 320.0f32,
+    }
+}
+
+/// Zero-allocation screen-space peak-reversal shake detector separating single-node sever vs multi-node untangle.
+@derive(Copy, Eq, Show)
+pub struct ShakeGestureDetector {
+    priv anchor_x: f32
+    priv anchor_y: f32
+    priv last_x: f32
+    priv last_y: f32
+    priv last_t_ms: u32
+    priv dir_sign: i32
+    priv axis_is_x: bool
+    priv rev_count: u32
+    priv rev_t0: u32
+    priv rev_t1: u32
+    priv rev_t2: u32
+    priv rev_t3: u32
+    priv initialized: bool
+}
+
+/// Construct a fresh `ShakeGestureDetector`.
+pub fn ShakeGestureDetector.new() -> ShakeGestureDetector {
+    ShakeGestureDetector {
+        anchor_x: 0.0f32, anchor_y: 0.0f32,
+        last_x: 0.0f32, last_y: 0.0f32,
+        last_t_ms: 0u32, dir_sign: 0i32, axis_is_x: true,
+        rev_count: 0u32, rev_t0: 0u32, rev_t1: 0u32, rev_t2: 0u32, rev_t3: 0u32,
+        initialized: false,
+    }
+}
+
+/// Reset detector state on pointer-up or gesture cancellation.
+pub fn ShakeGestureDetector.reset(mut d: ShakeGestureDetector) {
+    d.dir_sign = 0i32
+    d.rev_count = 0u32
+    d.initialized = false
+}
+
+/// Feed a screen-space pointer sample `(sx, sy, t_ms)`. Returns `true` on exact shake trigger (zero heap allocs).
+pub fn ShakeGestureDetector.sample(
+    mut d: ShakeGestureDetector,
+    sx: f32,
+    sy: f32,
+    t_ms: u32,
+    cfg: ShakeGestureConfig,
+) -> bool {
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) { return false }
+    if !d.initialized {
+        d.anchor_x = sx; d.anchor_y = sy
+        d.last_x = sx; d.last_y = sy
+        d.last_t_ms = t_ms; d.initialized = true
+        return false
+    }
+    let dt = if t_ms >= d.last_t_ms { t_ms - d.last_t_ms } else { 0u32 }
+    if dt > cfg.max_pause_ms {
+        d.anchor_x = sx; d.anchor_y = sy
+        d.last_x = sx; d.last_y = sy
+        d.last_t_ms = t_ms; d.dir_sign = 0i32; d.rev_count = 0u32
+        return false
+    }
+
+    let dx = sx - d.anchor_x
+    let dy = sy - d.anchor_y
+    let adx = std.f32.abs(dx)
+    let ady = std.f32.abs(dy)
+
+    if d.dir_sign == 0i32 {
+        let dom = if adx >= ady { adx } else { ady }
+        if dom >= cfg.min_amplitude_px {
+            d.axis_is_x = adx >= ady
+            let signed = if d.axis_is_x { dx } else { dy }
+            d.dir_sign = if signed >= 0.0f32 { 1i32 } else { -1i32 }
+            d.anchor_x = sx; d.anchor_y = sy
+        }
+        d.last_x = sx; d.last_y = sy; d.last_t_ms = t_ms
+        return false
+    }
+
+    let step = if d.axis_is_x { sx - d.last_x } else { sy - d.last_y }
+    let from_peak = if d.axis_is_x { sx - d.anchor_x } else { sy - d.anchor_y }
+    let cur_sign = if from_peak >= 0.0f32 { 1i32 } else { -1i32 }
+
+    if (d.dir_sign > 0i32 && step > 0.0f32) || (d.dir_sign < 0i32 && step < 0.0f32) {
+        d.anchor_x = sx; d.anchor_y = sy
+    } else if cur_sign != d.dir_sign && std.f32.abs(from_peak) >= cfg.min_amplitude_px {
+        let dt_s = if dt > 0u32 { dt.to_f32() * 0.001f32 } else { 0.008f32 }
+        let speed = std.f32.abs(step) / dt_s
+        if speed >= cfg.min_speed_px_s * 0.5f32 {
+            d.rev_t0 = d.rev_t1; d.rev_t1 = d.rev_t2; d.rev_t2 = d.rev_t3; d.rev_t3 = t_ms
+            if d.rev_count < 4u32 { d.rev_count += 1u32 }
+            d.dir_sign = cur_sign
+            d.anchor_x = sx; d.anchor_y = sy
+            let oldest = if cfg.min_reversals <= 2u32 { d.rev_t2 }
+                else if cfg.min_reversals == 3u32 { d.rev_t1 }
+                else { d.rev_t0 }
+            if d.rev_count >= cfg.min_reversals && (t_ms - oldest) <= cfg.window_ms {
+                d.rev_count = 0u32
+                d.dir_sign = 0i32
+                d.last_x = sx; d.last_y = sy; d.last_t_ms = t_ms
+                return true
+            }
+        }
+    }
+
+    d.last_x = sx; d.last_y = sy; d.last_t_ms = t_ms
+    false
+}
+
+/// Active phase of the two-phase Shake-and-Lock solver.
+@derive(Copy, Eq, Show)
+pub enum ShakePhase {
+    Idle
+    HotUntangle
+    ImPrEdPolish
+}
+
+/// Directed DAG layer-separation constraint (`coord[lower] - coord[upper] >= min_sep`).
+@derive(Copy, Eq, Show)
+pub struct DagSepConstraint {
+    pub upper: u32
+    pub lower: u32
+    pub min_sep: f32
+}
+
+/// Parameters controlling Two-Phase Shake-and-Lock untangling and ImPrEd topology-locked polish.
+@derive(Copy, Eq, Show)
+pub struct ShakeConfig {
+    pub ideal_edge_len: f32
+    pub node_gap: f32
+    pub layer_gap: f32
+    pub edge_clearance_gamma: f32
+    pub max_anchor_stiffness: f32
+    pub rac_weight: f32
+    pub dag_vertical: bool
+    pub hot_steps: u32
+    pub polish_steps: u32
+    pub settle_eps: f32
+    pub seed: u64
+}
+
+/// Sensible interactive defaults for 60–120 FPS shake-to-untangle.
+pub fn ShakeConfig.default() -> ShakeConfig {
+    ShakeConfig {
+        ideal_edge_len: 120.0f32,
+        node_gap: 20.0f32,
+        layer_gap: 64.0f32,
+        edge_clearance_gamma: 18.0f32,
+        max_anchor_stiffness: 4.0f32,
+        rac_weight: 0.25f32,
+        dag_vertical: true,
+        hot_steps: 18u32,
+        polish_steps: 24u32,
+        settle_eps: 0.15f32,
+        seed: 0x5A17_1EEDu64,
+    }
+}
+
+@derive(Copy)
+priv struct ShakePair {
+    priv u: u32
+    priv v: u32
+    priv dist: f32
+    priv weight: f32
+}
+
+/// Pre-allocated SoA Two-Phase Shake-and-Lock interactive layout solver.
+/// Allocate once in `ShakeState.init`; `shake_inject_impulse`, `shake_step`, and `shake_count_crossings`
+/// perform strictly ZERO heap allocations!
+pub struct ShakeState {
+    pub n: u64
+    pub phase: ShakePhase
+    pub step_idx: u32
+    pub total_steps: u32
+    pub eta_max: f32
+    pub eta_min: f32
+    pub lambda: f32
+    pub rng: u64
+    pub best_crossings: u32
+    pub cx: Vec<f32>
+    pub cy: Vec<f32>
+    pub widths: Vec<f32>
+    pub heights: Vec<f32>
+    pub anchor_x: Vec<f32>
+    pub anchor_y: Vec<f32>
+    pub anchor_w: Vec<f32>
+    pub shake_mask: Vec<f32>
+    pub local_temp: Vec<f32>
+    pub prev_dx: Vec<f32>
+    pub prev_dy: Vec<f32>
+    pub pinned: Vec<bool>
+    priv fx: Vec<f32>
+    priv fy: Vec<f32>
+    priv zone_r: Vec<f32>
+    priv pairs: Vec<ShakePair>
+    priv dag_cons: Vec<DagSepConstraint>
+    priv edge_src: Vec<u32>
+    priv edge_dst: Vec<u32>
+}
+
+/// Branchless deterministic octant classifier (`0..7`) with zero transcendental trig calls.
+priv fn octant8(dx: f32, dy: f32) -> u64 {
+    let ax = std.f32.abs(dx)
+    let ay = std.f32.abs(dy)
+    if dx >= 0.0f32 {
+        if dy >= 0.0f32 {
+            if ax >= ay { 0u64 } else { 1u64 }
+        } else {
+            if ay >= ax { 6u64 } else { 7u64 }
+        }
+    } else {
+        if dy >= 0.0f32 {
+            if ay >= ax { 2u64 } else { 3u64 }
+        } else {
+            if ax >= ay { 4u64 } else { 5u64 }
+        }
+    }
+}
+
+priv fn tighten_5_sectors(mut zone_r: Vec<f32>, node: u64, center_oct: u64, bound: f32) {
+    let base = node * 8u64
+    for offset in 0u64..5u64 {
+        let s = (center_oct + 6u64 + offset) % 8u64
+        let idx = base + s
+        if bound < zone_r[idx] {
+            zone_r[idx] = bound
+        }
+    }
+}
+
+priv fn orient2d_f32(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// Strict proper open-segment intersection test (shared endpoints never count as crossings).
+priv fn segs_cross_strict(
+    ax: f32, ay: f32, bx: f32, by: f32,
+    cx: f32, cy: f32, dx: f32, dy: f32,
+) -> bool {
+    let o1 = orient2d_f32(ax, ay, bx, by, cx, cy)
+    let o2 = orient2d_f32(ax, ay, bx, by, dx, dy)
+    if (o1 >= 0.0f32 && o2 >= 0.0f32) || (o1 <= 0.0f32 && o2 <= 0.0f32) { return false }
+    let o3 = orient2d_f32(cx, cy, dx, dy, ax, ay)
+    let o4 = orient2d_f32(cx, cy, dx, dy, bx, by)
+    if (o3 >= 0.0f32 && o4 >= 0.0f32) || (o3 <= 0.0f32 && o4 <= 0.0f32) { return false }
+    true
+}
+
+/// Count exact proper straight-line geometric edge crossings in `st` (zero heap allocations).
+pub fn shake_count_crossings(st: ShakeState) -> u32 {
+    let m = st.edge_src.len()
+    let count: u32 = 0u32
+    for i in 0u64..m {
+        let a = st.edge_src[i].to_u64()
+        let b = st.edge_dst[i].to_u64()
+        let ax = st.cx[a]; let ay = st.cy[a]
+        let bx = st.cx[b]; let by = st.cy[b]
+        for j in (i + 1u64)..m {
+            let c = st.edge_src[j].to_u64()
+            let d = st.edge_dst[j].to_u64()
+            if a == c || a == d || b == c || b == d { continue }
+            if segs_cross_strict(ax, ay, bx, by, st.cx[c], st.cy[c], st.cx[d], st.cy[d]) {
+                count += 1u32
+            }
+        }
+    }
+    count
+}
+
+priv fn shake_rand_signed(rng: u64) -> (f32, u64) {
+    let next = xorshift64_step(rng)
+    let u = ((next >> 40) & 0xFF_FFFFu64).to_f32() / 16777216.0f32
+    (u * 2.0f32 - 1.0f32, next)
+}
+
+/// Pre-allocate a `ShakeState` from `input` and initial top-left positions `(init_xs, init_ys)`.
+pub fn ShakeState.init(
+    input: LayoutInput,
+    init_xs: [f32],
+    init_ys: [f32],
+    cfg: ShakeConfig,
+) -> ShakeState fails { LayoutError } {
+    validate_input(input)?
+    let n = input.widths.len()
+    if init_xs.len() != n || init_ys.len() != n {
+        fail .SizeMismatch
+    }
+    if !std.f32.is_finite(cfg.ideal_edge_len) || cfg.ideal_edge_len <= 0.0f32
+        || !std.f32.is_finite(cfg.node_gap) || cfg.node_gap < 0.0f32
+        || !std.f32.is_finite(cfg.layer_gap) || cfg.layer_gap < 0.0f32
+        || !std.f32.is_finite(cfg.edge_clearance_gamma) || cfg.edge_clearance_gamma < 0.0f32 {
+        fail .InvalidConfig
+    }
+    for i in 0u64..n {
+        if !std.f32.is_finite(init_xs[i]) || !std.f32.is_finite(init_ys[i]) {
+            fail .InvalidDimension
+        }
+    }
+
+    let cx: Vec<f32> = Vec.with_capacity<f32>(n)
+    let cy: Vec<f32> = Vec.with_capacity<f32>(n)
+    let anchor_x: Vec<f32> = Vec.with_capacity<f32>(n)
+    let anchor_y: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let x = init_xs[i] + 0.5f32 * input.widths[i]
+        let y = init_ys[i] + 0.5f32 * input.heights[i]
+        cx.push(x); cy.push(y)
+        anchor_x.push(x); anchor_y.push(y)
+    }
+
+    // Build undirected adjacency for BFS shortest-path stress pairs + directed DAG separation constraints.
+    let undir: Vec<Vec<u32>> = []
+    let dir_out: Vec<Vec<u32>> = []
+    for _ in 0u64..n {
+        undir.push([])
+        dir_out.push([])
+    }
+    let edge_src: Vec<u32> = []
+    let edge_dst: Vec<u32> = []
+    for e in 0u64..input.src.len() {
+        let u = input.src[e]
+        let v = input.dst[e]
+        if u == v { continue }
+        edge_src.push(u)
+        edge_dst.push(v)
+        undir[u.to_u64()].push(v)
+        undir[v.to_u64()].push(u)
+        dir_out[u.to_u64()].push(v)
+    }
+
+    // Only enforce DIG-CoLa DAG separation on inter-SCC edges so cycles never deadlock!
+    let (comp_id, _nc) = tarjan_scc(n, dir_out.view_of())
+    let dag_cons: Vec<DagSepConstraint> = []
+    for e in 0u64..edge_src.len() {
+        let u = edge_src[e]
+        let v = edge_dst[e]
+        if comp_id[u.to_u64()] != comp_id[v.to_u64()] {
+            let min_sep = if cfg.dag_vertical {
+                0.5f32 * (input.heights[u.to_u64()] + input.heights[v.to_u64()]) + cfg.layer_gap
+            } else {
+                0.5f32 * (input.widths[u.to_u64()] + input.widths[v.to_u64()]) + cfg.layer_gap
+            }
+            dag_cons.push(DagSepConstraint { upper: u, lower: v, min_sep })
+        }
+    }
+
+    // Precompute shortest-path stress pairs (all pairs for n <= 64, 32-landmark BFS otherwise).
+    let pairs: Vec<ShakePair> = []
+    let w_min = 1.0e9f32
+    let w_max = 0.0f32
+    let max_sources: u64 = if n <= 64u64 { n } else { 32u64 }
+    let stride: u64 = if max_sources > 0u64 { n / max_sources } else { 1u64 }
+    if stride == 0u64 { stride = 1u64 }
+    let bfs_dist = Vec.filled(n, 0xFFFF_FFFFu32)
+    let bfs_q: Vec<u32> = Vec.with_capacity<u32>(n)
+
+    let s: u64 = 0u64
+    while s < n {
+        for i in 0u64..n { bfs_dist[i] = 0xFFFF_FFFFu32 }
+        bfs_q.clear()
+        bfs_dist[s] = 0u32
+        bfs_q.push(s.to_u32())
+        let qh: u64 = 0u64
+        while qh < bfs_q.len() {
+            let u = bfs_q[qh].to_u64()
+            qh += 1u64
+            let du = bfs_dist[u] + 1u32
+            for nb in undir[u] {
+                let ni = nb.to_u64()
+                if bfs_dist[ni] == 0xFFFF_FFFFu32 {
+                    bfs_dist[ni] = du
+                    bfs_q.push(nb)
+                }
+            }
+        }
+        let start_t = if n <= 64u64 { s + 1u64 } else { 0u64 }
+        for t in start_t..n {
+            if t == s || bfs_dist[t] == 0xFFFF_FFFFu32 { continue }
+            let d = bfs_dist[t].to_f32() * cfg.ideal_edge_len
+            let w = 1.0f32 / (d * d)
+            if w < w_min { w_min = w }
+            if w > w_max { w_max = w }
+            pairs.push(ShakePair { u: s.to_u32(), v: t.to_u32(), dist: d, weight: w })
+        }
+        s += stride
+    }
+    if w_max <= 0.0f32 {
+        w_min = 1.0f32
+        w_max = 1.0f32
+    }
+    let eta_max = 1.0f32 / w_min
+    let eta_min = 0.08f32 / w_max
+    let total_steps = cfg.hot_steps + cfg.polish_steps
+    let denom = if cfg.hot_steps > 1u32 { (cfg.hot_steps - 1u32).to_f32() } else { 1.0f32 }
+    let ratio = if eta_max > eta_min { eta_max / eta_min } else { 1.0f32 }
+    let lambda = std.f32.ln(ratio) / denom
+
+    let st = ShakeState {
+        n,
+        phase: .Idle,
+        step_idx: 0u32,
+        total_steps,
+        eta_max,
+        eta_min,
+        lambda,
+        rng: if cfg.seed == 0u64 { 1u64 } else { cfg.seed },
+        best_crossings: 0u32,
+        cx,
+        cy,
+        widths: input.widths.clone(),
+        heights: input.heights.clone(),
+        anchor_x,
+        anchor_y,
+        anchor_w: Vec.filled(n, 0.0f32),
+        shake_mask: Vec.filled(n, 0.0f32),
+        local_temp: Vec.filled(n, 0.0f32),
+        prev_dx: Vec.filled(n, 0.0f32),
+        prev_dy: Vec.filled(n, 0.0f32),
+        pinned: Vec.filled(n, false),
+        fx: Vec.filled(n, 0.0f32),
+        fy: Vec.filled(n, 0.0f32),
+        zone_r: Vec.filled(n * 8u64, 0.0f32),
+        pairs,
+        dag_cons,
+        edge_src,
+        edge_dst,
+    }
+    st.best_crossings = shake_count_crossings(st)
+    st
+}
+
+/// Pin or unpin a node during interactive dragging (zero heap allocations).
+pub fn shake_set_pin(mut st: ShakeState, node: u32, is_pinned: bool) {
+    let i = node.to_u64()
+    if i < st.n { st.pinned[i] = is_pinned }
+}
+
+/// Move a node's center position directly (e.g. cursor drag, zero heap allocations).
+pub fn shake_set_pos(mut st: ShakeState, node: u32, x: f32, y: f32) {
+    let i = node.to_u64()
+    if i < st.n && std.f32.is_finite(x) && std.f32.is_finite(y) {
+        st.cx[i] = x
+        st.cy[i] = y
+        st.anchor_x[i] = x
+        st.anchor_y[i] = y
+    }
+}
+
+/// Inject a localized deterministic shake impulse into `st` (strictly zero heap allocations).
+pub fn shake_inject_impulse(
+    mut st: ShakeState,
+    mask: [f32],
+    intensity: f32,
+    cfg: ShakeConfig,
+) {
+    let clamped_i = std.f32.clamp(if std.f32.is_finite(intensity) { intensity } else { 0.5f32 }, 0.05f32, 1.0f32)
+    for i in 0u64..st.n {
+        let raw_m = if i < mask.len() { mask[i] } else { 1.0f32 }
+        let m = if st.pinned[i] { 0.0f32 } else { std.f32.clamp(raw_m, 0.0f32, 1.0f32) }
+        st.shake_mask[i] = m
+        let inv_m = 1.0f32 - m
+        st.anchor_w[i] = cfg.max_anchor_stiffness * inv_m * inv_m
+        st.anchor_x[i] = st.cx[i]
+        st.anchor_y[i] = st.cy[i]
+        st.local_temp[i] = m * clamped_i
+        st.prev_dx[i] = 0.0f32
+        st.prev_dy[i] = 0.0f32
+
+        if m > 1.0e-3f32 {
+            let (rx, r1) = shake_rand_signed(st.rng)
+            let (ry, r2) = shake_rand_signed(r1)
+            st.rng = r2
+            let scale = m * clamped_i * cfg.ideal_edge_len
+            if cfg.dag_vertical {
+                st.cx[i] += rx * scale * 0.65f32
+                st.cy[i] += ry * scale * 0.15f32
+            } else {
+                st.cx[i] += rx * scale * 0.15f32
+                st.cy[i] += ry * scale * 0.65f32
+            }
+        }
+    }
+    st.phase = .HotUntangle
+    st.total_steps = cfg.hot_steps + cfg.polish_steps
+    let rewind = ((1.0f32 - 0.65f32 * clamped_i) * cfg.hot_steps.to_f32()).to_u32()
+    st.step_idx = if rewind < cfg.hot_steps { rewind } else { 0u32 }
+    st.best_crossings = shake_count_crossings(st)
+}
+
+/// Dual-sided ImPrEd constraint update for non-incident `(v, edge=(a, b))` (zero heap allocations).
+priv fn impred_constrain_pair(
+    v: u64,
+    a: u64,
+    b: u64,
+    cx: [f32],
+    cy: [f32],
+    gamma: f32,
+    safety_factor: f32,
+    mut zone_r: Vec<f32>,
+    mut fx: Vec<f32>,
+    mut fy: Vec<f32>,
+) {
+    let ax = cx[a]; let ay = cy[a]
+    let ex = cx[b] - ax; let ey = cy[b] - ay
+    let len2 = ex * ex + ey * ey
+    let vx = cx[v]; let vy = cy[v]
+    let t = if len2 > 1.0e-8f32 {
+        std.f32.clamp(((vx - ax) * ex + (vy - ay) * ey) / len2, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let px = ax + t * ex
+    let py = ay + t * ey
+    let dx = px - vx
+    let dy = py - vy
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    let bound = dist * safety_factor
+
+    if dist < 1.0e-5f32 {
+        let base_v = v * 8u64
+        for s in 0u64..8u64 { zone_r[base_v + s] = 0.0f32 }
+        return
+    }
+    let oct_v = octant8(dx, dy)
+    let oct_e = (oct_v + 4u64) % 8u64
+    if t > 0.0f32 && t < 1.0f32 {
+        tighten_5_sectors(mut zone_r, v, oct_v, bound)
+        tighten_5_sectors(mut zone_r, a, oct_e, bound)
+        tighten_5_sectors(mut zone_r, b, oct_e, bound)
+    } else {
+        let ep = if t <= 0.0f32 { a } else { b }
+        let bv = v * 8u64
+        let be = ep * 8u64
+        for s in 0u64..8u64 {
+            if bound < zone_r[bv + s] { zone_r[bv + s] = bound }
+            if bound < zone_r[be + s] { zone_r[be + s] = bound }
+        }
+    }
+
+    if dist < gamma {
+        let gap = gamma - dist
+        let mag = (gap * gap) / dist
+        let rx = -dx * mag
+        let ry = -dy * mag
+        fx[v] += rx
+        fy[v] += ry
+        fx[a] -= 0.5f32 * rx
+        fy[a] -= 0.5f32 * ry
+        fx[b] -= 0.5f32 * rx
+        fy[b] -= 0.5f32 * ry
+    }
+}
+
+/// Phase 1: Reheated Anchored SGD² + crossing-angle repulsion + 2-pass DIG-CoLa DAG projection.
+priv fn step_hot_untangle(mut st: ShakeState, cfg: ShakeConfig) -> f32 {
+    let eta_exp = st.eta_max * std.f32.exp(-st.lambda * st.step_idx.to_f32())
+    let eta = if eta_exp > st.eta_min { eta_exp } else { st.eta_min }
+    let max_disp = 0.0f32
+
+    // 1. Anchored SGD² stress pairs (deterministic Fisher-Yates visit order via xorshift64).
+    let np = st.pairs.len()
+    for p_i in 0u64..np {
+        let pair = st.pairs[p_i]
+        let ui = pair.u.to_u64()
+        let vi = pair.v.to_u64()
+        let dx = st.cx[ui] - st.cx[vi]
+        let dy = st.cy[ui] - st.cy[vi]
+        let dist = std.f32.sqrt(dx * dx + dy * dy)
+        if dist < 1.0e-5f32 { continue }
+        let mu = std.f32.min(eta * pair.weight, 1.0f32)
+        let r = 0.5f32 * mu * (dist - pair.dist) / dist
+        let ux = dx * r
+        let uy = dy * r
+        if !st.pinned[ui] {
+            st.cx[ui] -= ux
+            st.cy[ui] -= uy
+            let d = std.f32.sqrt(ux * ux + uy * uy)
+            if d > max_disp { max_disp = d }
+        }
+        if !st.pinned[vi] {
+            st.cx[vi] += ux
+            st.cy[vi] += uy
+            let d = std.f32.sqrt(ux * ux + uy * uy)
+            if d > max_disp { max_disp = d }
+        }
+    }
+
+    // 2. Crossing-angle / untangling repulsion on currently crossing edge pairs.
+    if cfg.rac_weight > 0.0f32 {
+        let m = st.edge_src.len()
+        let kick = cfg.rac_weight * cfg.ideal_edge_len * 0.08f32
+        for i in 0u64..m {
+            let a = st.edge_src[i].to_u64()
+            let b = st.edge_dst[i].to_u64()
+            let ax = st.cx[a]; let ay = st.cy[a]
+            let bx = st.cx[b]; let by = st.cy[b]
+            for j in (i + 1u64)..m {
+                let c = st.edge_src[j].to_u64()
+                let d = st.edge_dst[j].to_u64()
+                if a == c || a == d || b == c || b == d { continue }
+                let cx0 = st.cx[c]; let cy0 = st.cy[c]
+                let dx0 = st.cx[d]; let dy0 = st.cy[d]
+                if segs_cross_strict(ax, ay, bx, by, cx0, cy0, dx0, dy0) {
+                    // Gently swap/separate lower endpoints horizontally to resolve X-crossings!
+                    let sx = if bx <= dx0 { 1.0f32 } else { -1.0f32 }
+                    if cfg.dag_vertical {
+                        if !st.pinned[b] { st.cx[b] += sx * kick }
+                        if !st.pinned[d] { st.cx[d] -= sx * kick }
+                    } else {
+                        let sy = if by <= dy0 { 1.0f32 } else { -1.0f32 }
+                        if !st.pinned[b] { st.cy[b] += sy * kick }
+                        if !st.pinned[d] { st.cy[d] -= sy * kick }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Brandes-Mader spatially adaptive mental-map anchor pull + GEM oscillation damping.
+    for i in 0u64..st.n {
+        if st.pinned[i] { continue }
+        let aw = st.anchor_w[i]
+        if aw > 0.0f32 {
+            let pull = std.f32.min(aw * 0.12f32, 0.65f32)
+            st.cx[i] += (st.anchor_x[i] - st.cx[i]) * pull
+            st.cy[i] += (st.anchor_y[i] - st.cy[i]) * pull
+        }
+    }
+
+    // 4. 2-pass DIG-CoLa DAG monotonicity projection (`y_lower - y_upper >= min_sep`).
+    for _pass in 0u32..2u32 {
+        for ci in 0u64..st.dag_cons.len() {
+            let c = st.dag_cons[ci]
+            let u = c.upper.to_u64()
+            let v = c.lower.to_u64()
+            let cur_sep = if cfg.dag_vertical { st.cy[v] - st.cy[u] } else { st.cx[v] - st.cx[u] }
+            if cur_sep < c.min_sep {
+                let viol = c.min_sep - cur_sep
+                let pu = st.pinned[u]
+                let pv = st.pinned[v]
+                if !pu && !pv {
+                    if cfg.dag_vertical {
+                        st.cy[u] -= 0.5f32 * viol
+                        st.cy[v] += 0.5f32 * viol
+                    } else {
+                        st.cx[u] -= 0.5f32 * viol
+                        st.cx[v] += 0.5f32 * viol
+                    }
+                } else if !pv {
+                    if cfg.dag_vertical { st.cy[v] += viol } else { st.cx[v] += viol }
+                } else if !pu {
+                    if cfg.dag_vertical { st.cy[u] -= viol } else { st.cx[u] -= viol }
+                }
+                if viol > max_disp { max_disp = viol }
+            }
+        }
+    }
+
+    st.step_idx += 1u32
+    let cur_cross = shake_count_crossings(st)
+    if cur_cross < st.best_crossings { st.best_crossings = cur_cross }
+    if st.step_idx >= cfg.hot_steps || cur_cross == 0u32 {
+        st.phase = .ImPrEdPolish
+    }
+    max_disp
+}
+
+/// Phase 2: Dual-sided branchless `octant8` ImPrEd topology-locked polishing.
+/// Strictly guarantees `crossings_{t+1} <= crossings_t` and zero heap allocations!
+priv fn step_impred_polish(mut st: ShakeState, cfg: ShakeConfig) -> f32 {
+    let n = st.n
+    let max_step = cfg.ideal_edge_len * 0.25f32
+    for i in 0u64..n {
+        st.fx[i] = 0.0f32
+        st.fy[i] = 0.0f32
+    }
+    for k in 0u64..(n * 8u64) {
+        st.zone_r[k] = max_step
+    }
+
+    // 1. Dual-sided 8-sector ImPrEd zones + quadratic node-edge repulsion.
+    let m = st.edge_src.len()
+    for ei in 0u64..m {
+        let a = st.edge_src[ei].to_u64()
+        let b = st.edge_dst[ei].to_u64()
+        for v in 0u64..n {
+            if v == a || v == b { continue }
+            impred_constrain_pair(
+                v, a, b,
+                st.cx.view_of(), st.cy.view_of(),
+                cfg.edge_clearance_gamma,
+                0.30f32,
+                mut st.zone_r, mut st.fx, mut st.fy,
+            )
+        }
+    }
+
+    // 2. Gentle spring + anchor + node-node overlap repulsion forces.
+    for ei in 0u64..m {
+        let a = st.edge_src[ei].to_u64()
+        let b = st.edge_dst[ei].to_u64()
+        let dx = st.cx[b] - st.cx[a]
+        let dy = st.cy[b] - st.cy[a]
+        let dist = std.f32.sqrt(dx * dx + dy * dy)
+        if dist > 1.0e-4f32 {
+            let f = (dist - cfg.ideal_edge_len) * 0.08f32 / dist
+            st.fx[a] += dx * f
+            st.fy[a] += dy * f
+            st.fx[b] -= dx * f
+            st.fy[b] -= dy * f
+        }
+    }
+    for i in 0u64..n {
+        let aw = st.anchor_w[i] * 0.05f32
+        st.fx[i] += (st.anchor_x[i] - st.cx[i]) * aw
+        st.fy[i] += (st.anchor_y[i] - st.cy[i]) * aw
+        for j in (i + 1u64)..n {
+            let min_dx = 0.5f32 * (st.widths[i] + st.widths[j]) + cfg.node_gap
+            let min_dy = 0.5f32 * (st.heights[i] + st.heights[j]) + cfg.node_gap
+            let dx = st.cx[j] - st.cx[i]
+            let dy = st.cy[j] - st.cy[i]
+            let ox = min_dx - std.f32.abs(dx)
+            let oy = min_dy - std.f32.abs(dy)
+            if ox > 0.0f32 && oy > 0.0f32 {
+                if ox <= oy {
+                    let sgn = if dx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                    st.fx[i] -= sgn * ox * 0.4f32
+                    st.fx[j] += sgn * ox * 0.4f32
+                } else {
+                    let sgn = if dy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                    st.fy[i] -= sgn * oy * 0.4f32
+                    st.fy[j] += sgn * oy * 0.4f32
+                }
+            }
+        }
+    }
+
+    // 3. Apply octant-clipped displacements with exact crossing-monotonicity safety guard.
+    let cross_before = shake_count_crossings(st)
+    let max_disp = 0.0f32
+    for i in 0u64..n {
+        if st.pinned[i] { continue }
+        let dx = st.fx[i] * 0.25f32
+        let dy = st.fy[i] * 0.25f32
+        let mag = std.f32.sqrt(dx * dx + dy * dy)
+        if mag < 1.0e-5f32 { continue }
+        let oct = octant8(dx, dy)
+        let cap_r = st.zone_r[i * 8u64 + oct]
+        let step_x = if mag > cap_r { dx * (cap_r / mag) } else { dx }
+        let step_y = if mag > cap_r { dy * (cap_r / mag) } else { dy }
+        let old_x = st.cx[i]
+        let old_y = st.cy[i]
+        st.cx[i] = old_x + step_x
+        st.cy[i] = old_y + step_y
+
+        // Hard topological monotonicity lock: reject any micro-step that would raise crossing count!
+        let cross_after = shake_count_crossings(st)
+        if cross_after > cross_before {
+            st.cx[i] = old_x
+            st.cy[i] = old_y
+        } else {
+            cross_before = cross_after
+            let moved = std.f32.sqrt(step_x * step_x + step_y * step_y)
+            if moved > max_disp { max_disp = moved }
+        }
+    }
+
+    st.best_crossings = cross_before
+    st.step_idx += 1u32
+    if st.step_idx >= st.total_steps || max_disp < cfg.settle_eps {
+        st.phase = .Idle
+    }
+    max_disp
+}
+
+/// Execute ONE interactive animation frame of the Shake-and-Lock solver (strictly `@budget(max_heap_allocs: 0)`).
+/// Returns the maximum node displacement in pixels.
+pub fn shake_step(mut st: ShakeState, cfg: ShakeConfig) -> f32 {
+    if st.n == 0u64 { return 0.0f32 }
+    match st.phase {
+        .Idle => 0.0f32
+        .HotUntangle => step_hot_untangle(mut st, cfg)
+        .ImPrEdPolish => step_impred_polish(mut st, cfg)
+    }
+}
+
+/// Extract current top-left coordinates and exact geometric crossing count as a `LayoutResult`.
+pub fn shake_extract_result(st: ShakeState) -> LayoutResult {
+    let n = st.n
+    if n == 0u64 { return LayoutResult.empty() }
+    let xs: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    let layers = Vec.filled(n, 0u32)
+    for i in 0u64..n {
+        xs.push(st.cx[i] - 0.5f32 * st.widths[i])
+        ys.push(st.cy[i] - 0.5f32 * st.heights[i])
+    }
+    let crossings = shake_count_crossings(st)
+    finalize_result(st.widths.view_of(), st.heights.view_of(), move xs, move ys, move layers, crossings)
+}

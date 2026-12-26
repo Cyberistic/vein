@@ -1,0 +1,343 @@
+// Deterministic SGD Stress Majorization Layout (Zheng, Pawar, Goodman, IEEE TVCG 2019).
+// Uses all-pairs shortest paths for small components and evenly-spaced landmark BFS for larger ones.
+
+@derive(Copy, Eq, Show)
+priv struct StressPair {
+    priv u: u32
+    priv v: u32
+    priv dist: f32
+    priv weight: f32
+}
+
+priv fn rand_unit_signed(rng: u64) -> (f32, u64) {
+    let next = xorshift64_step(rng)
+    // Map upper 24 bits uniformly to [-1.0, 1.0].
+    let bits = (next >> 40).to_u32()
+    let unit = (bits.to_f32() / 16777216.0f32) * 2.0f32 - 1.0f32
+    (unit, next)
+}
+
+priv fn build_undirected_adj(n: u64, input: LayoutInput) -> Vec<Vec<u32>> {
+    let adj: Vec<Vec<u32>> = []
+    for _ in 0..n { adj.push([]) }
+    for e in 0..input.src.len() {
+        let u = input.src[e]
+        let v = input.dst[e]
+        if u == v { continue }
+        adj[u.to_u64()].push(v)
+        adj[v.to_u64()].push(u)
+    }
+    for i in 0..n {
+        adj[i].sort()
+        adj[i].dedup()
+    }
+    adj
+}
+
+priv fn bfs_distances(src: u32, n: u64, adj: [Vec<u32>]) -> Vec<i32> {
+    let dist = Vec.filled(n, -1i32)
+    dist[src.to_u64()] = 0i32
+    let queue: Vec<u32> = [src]
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let du = dist[u.to_u64()]
+        for v in adj[u.to_u64()] {
+            let vi = v.to_u64()
+            if dist[vi] < 0i32 {
+                dist[vi] = du + 1i32
+                queue.push(v)
+            }
+        }
+    }
+    dist
+}
+
+/// Run deterministic SGD stress majorization with exponential step-size annealing.
+pub fn layout_sgd(input: LayoutInput, cfg: SgdConfig) -> LayoutResult fails { LayoutError } {
+    validate_input(input)?
+    if !std.f32.is_finite(cfg.ideal_edge_len) || cfg.ideal_edge_len <= 0.0f32
+        || cfg.max_landmarks == 0u32 {
+        fail .InvalidConfig
+    }
+    let n = input.widths.len()
+    if n == 0 {
+        return LayoutResult.empty()
+    }
+
+    let adj = build_undirected_adj(n, input)
+    let comp_id = Vec.filled(n, 0xFFFF_FFFFu32)
+    let comps: Vec<Vec<u32>> = []
+    for i in 0..n {
+        if comp_id[i] != 0xFFFF_FFFFu32 { continue }
+        let cid = comps.len().to_u32()
+        let nodes: Vec<u32> = [i.to_u32()]
+        comp_id[i] = cid
+        let head: u64 = 0
+        while head < nodes.len() {
+            let u = nodes[head]
+            head += 1
+            for v in adj[u.to_u64()] {
+                let vi = v.to_u64()
+                if comp_id[vi] == 0xFFFF_FFFFu32 {
+                    comp_id[vi] = cid
+                    nodes.push(v)
+                }
+            }
+        }
+        nodes.sort()
+        comps.push(move nodes)
+    }
+
+    // Collect stress pairs (all-pairs when comp <= max_landmarks, landmark + edges otherwise).
+    let pairs: Vec<StressPair> = []
+    let max_lm = cfg.max_landmarks.to_u64()
+    for comp in comps {
+        let c = comp.len()
+        if c <= 1 { continue }
+        if c <= max_lm {
+            for idx in 0..c {
+                let src = comp[idx]
+                let dists = bfs_distances(src, n, adj.view_of())
+                for j in (idx + 1)..c {
+                    let dst = comp[j]
+                    let hops = dists[dst.to_u64()]
+                    if hops > 0i32 {
+                        let d = hops.to_f32() * cfg.ideal_edge_len
+                        pairs.push(StressPair { u: src, v: dst, dist: d, weight: 1.0f32 / (d * d) })
+                    }
+                }
+            }
+        } else {
+            let seen: Set<u64> = Set.new()
+            let stride = c / max_lm
+            for k in 0..max_lm {
+                let src = comp[k * stride]
+                let dists = bfs_distances(src, n, adj.view_of())
+                for dst in comp {
+                    if dst == src { continue }
+                    let a = if src < dst { src } else { dst }
+                    let b = if src < dst { dst } else { src }
+                    let key = (a.to_u64() << 32) | b.to_u64()
+                    if seen.insert(key) {
+                        let hops = dists[dst.to_u64()]
+                        if hops > 0i32 {
+                            let d = hops.to_f32() * cfg.ideal_edge_len
+                            pairs.push(StressPair { u: a, v: b, dist: d, weight: 1.0f32 / (d * d) })
+                        }
+                    }
+                }
+            }
+            for u in comp {
+                for v in adj[u.to_u64()] {
+                    if u < v {
+                        let key = (u.to_u64() << 32) | v.to_u64()
+                        if seen.insert(key) {
+                            let d = cfg.ideal_edge_len
+                            pairs.push(StressPair { u, v, dist: d, weight: 1.0f32 / (d * d) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic initial center positions.
+    let cx = Vec.filled(n, 0.0f32)
+    let cy = Vec.filled(n, 0.0f32)
+    let rng = xorshift64_step(cfg.seed)
+    let has_anchors = input.anchor_x.len() == n && input.anchor_y.len() == n
+    let spread = cfg.ideal_edge_len * std.f32.sqrt(n.to_f32())
+    for i in 0..n {
+        if has_anchors {
+            cx[i] = input.anchor_x[i] + 0.5f32 * input.widths[i]
+            cy[i] = input.anchor_y[i] + 0.5f32 * input.heights[i]
+        } else {
+            let rx = rand_unit_signed(rng)
+            rng = rx.1
+            let ry = rand_unit_signed(rng)
+            rng = ry.1
+            cx[i] = rx.0 * spread
+            cy[i] = ry.0 * spread
+        }
+    }
+
+    // Exponentially annealed SGD updates (Zheng et al. 2019).
+    if pairs.len() > 0 && cfg.steps > 0u32 {
+        let w_min = pairs[0].weight
+        let w_max = pairs[0].weight
+        for p in pairs {
+            if p.weight < w_min { w_min = p.weight }
+            if p.weight > w_max { w_max = p.weight }
+        }
+        let eta_max = 1.0f32 / w_min
+        let eta_min = 0.05f32 / w_max
+        let denom = if cfg.steps > 1u32 { (cfg.steps - 1u32).to_f32() } else { 1.0f32 }
+        let lambda = std.f32.ln(eta_max / eta_min) / denom
+
+        for step in 0..cfg.steps {
+            let eta = eta_max * std.f32.exp(-lambda * step.to_f32())
+            // Deterministic Fisher-Yates shuffle of pairs.
+            if pairs.len() > 1 {
+                let i = pairs.len() - 1
+                while i > 0 {
+                    rng = xorshift64_step(rng)
+                    let j = rng % (i + 1)
+                    pairs.swap(i, j)
+                    i -= 1
+                }
+            }
+            for p in pairs {
+                let ui = p.u.to_u64()
+                let vi = p.v.to_u64()
+                let mu = std.f32.min(p.weight * eta, 1.0f32)
+                let dx = cx[ui] - cx[vi]
+                let dy = cy[ui] - cy[vi]
+                let mag = std.f32.sqrt(dx * dx + dy * dy)
+                if mag < 1e-4f32 {
+                    let nudge = 0.5f32 * mu * p.dist
+                    cx[ui] += nudge
+                    cx[vi] -= nudge
+                } else {
+                    let r = 0.5f32 * mu * (mag - p.dist) / mag
+                    cx[ui] -= r * dx
+                    cy[ui] -= r * dy
+                    cx[vi] += r * dx
+                    cy[vi] += r * dy
+                }
+            }
+        }
+    }
+
+    // Convert centers to top-left coords, eliminate all intra-component node overlaps,
+    // and pack disconnected components cleanly side-by-side.
+    let overlap_gap = std.f32.max(4.0f32, std.f32.min(12.0f32, cfg.ideal_edge_len * 0.1f32))
+    for comp in comps {
+        remove_overlaps_comp(comp.view_of(), input.widths.view_of(), input.heights.view_of(), overlap_gap, mut cx, mut cy)
+    }
+
+    let xs = Vec.filled(n, 0.0f32)
+    let ys = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        xs[i] = cx[i] - 0.5f32 * input.widths[i]
+        ys[i] = cy[i] - 0.5f32 * input.heights[i]
+    }
+    let cursor_x = 0.0f32
+    for comp in comps {
+        let min_x = xs[comp[0].to_u64()]
+        let min_y = ys[comp[0].to_u64()]
+        let max_x = min_x + input.widths[comp[0].to_u64()]
+        for u in comp {
+            let ui = u.to_u64()
+            if xs[ui] < min_x { min_x = xs[ui] }
+            if ys[ui] < min_y { min_y = ys[ui] }
+            let rx = xs[ui] + input.widths[ui]
+            if rx > max_x { max_x = rx }
+        }
+        let dx = cursor_x - min_x
+        for u in comp {
+            let ui = u.to_u64()
+            xs[ui] += dx
+            ys[ui] -= min_y
+        }
+        cursor_x = (max_x + dx) + std.f32.max(cfg.ideal_edge_len, overlap_gap)
+    }
+
+    let layers = Vec.filled(n, 0u32)
+    finalize_result(
+        input.widths.view_of(),
+        input.heights.view_of(),
+        move xs,
+        move ys,
+        move layers,
+        0u32,
+    )
+}
+
+/// Deterministic two-phase overlap removal for one connected component:
+/// Phase 1: iterative minimum-penetration isotropic separation preserving SGD shape.
+/// Phase 2: guaranteed X-sweep fallback resolving any lingering dense cluster overlaps.
+priv fn remove_overlaps_comp(
+    comp: [u32],
+    widths: [f32],
+    heights: [f32],
+    gap: f32,
+    mut cx: Vec<f32>,
+    mut cy: Vec<f32>,
+) {
+    let c = comp.len()
+    if c <= 1 { return }
+
+    let eps = 0.05f32
+    for _iter in 0u32..64u32 {
+        let moved = false
+        for i in 0..c {
+            let ui = comp[i].to_u64()
+            for j in (i + 1)..c {
+                let vi = comp[j].to_u64()
+                let dx = cx[vi] - cx[ui]
+                let dy = cy[vi] - cy[ui]
+                let req_x = 0.5f32 * (widths[ui] + widths[vi]) + gap
+                let req_y = 0.5f32 * (heights[ui] + heights[vi]) + gap
+                let ox = req_x - std.f32.abs(dx)
+                let oy = req_y - std.f32.abs(dy)
+                if ox > 0.0f32 && oy > 0.0f32 {
+                    moved = true
+                    if ox <= oy {
+                        let shift = 0.5f32 * ox + eps
+                        if dx >= 0.0f32 {
+                            cx[ui] -= shift
+                            cx[vi] += shift
+                        } else {
+                            cx[ui] += shift
+                            cx[vi] -= shift
+                        }
+                    } else {
+                        let shift = 0.5f32 * oy + eps
+                        if dy >= 0.0f32 {
+                            cy[ui] -= shift
+                            cy[vi] += shift
+                        } else {
+                            cy[ui] += shift
+                            cy[vi] -= shift
+                        }
+                    }
+                }
+            }
+        }
+        if !moved { return }
+    }
+
+    // Hard guarantee fallback: sort by left edge and push right whenever Y-intervals overlap.
+    let order: Vec<u32> = Vec.with_capacity<u32>(c)
+    for u in comp { order.push(u) }
+    order.sort_by { a, b =>
+        let xa = cx[a.to_u64()] - 0.5f32 * widths[a.to_u64()]
+        let xb = cx[b.to_u64()] - 0.5f32 * widths[b.to_u64()]
+        let c0 = cmp_f32_total(xa, xb)
+        if c0 != .Equal { return c0 }
+        let ya = cy[a.to_u64()]
+        let yb = cy[b.to_u64()]
+        let c1 = cmp_f32_total(ya, yb)
+        if c1 != .Equal { c1 } else { std.Ord.cmp(a, b) }
+    }
+    for i in 1..c {
+        let vi = order[i].to_u64()
+        let v_top = cy[vi] - 0.5f32 * heights[vi]
+        let v_bot = cy[vi] + 0.5f32 * heights[vi]
+        let v_left = cx[vi] - 0.5f32 * widths[vi]
+        for j in 0..i {
+            let ui = order[j].to_u64()
+            let u_top = cy[ui] - 0.5f32 * heights[ui]
+            let u_bot = cy[ui] + 0.5f32 * heights[ui]
+            if v_bot + gap > u_top && u_bot + gap > v_top {
+                let min_left = cx[ui] + 0.5f32 * widths[ui] + gap + eps
+                if v_left < min_left {
+                    v_left = min_left
+                }
+            }
+        }
+        cx[vi] = v_left + 0.5f32 * widths[vi]
+    }
+}

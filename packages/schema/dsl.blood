@@ -1,0 +1,527 @@
+namespace vein.schema
+
+// Human- and AI-agent-friendly `.vn` diffable Graph DSL parser & canonical printer.
+// Grammar:
+//   node <id>: <kind> @(<x>,<y>) [shape=<shape>] { key=val, ... }
+//   wire <src>.<port> -> <dst>.<port> [net=<name>]
+
+/// Categorized syntax/semantic failure kind for `.vn` DSL parsing.
+@derive(Copy, Eq, Hash, Show)
+pub enum DslErrorKind {
+    UnexpectedEof
+    ExpectedToken
+    InvalidNumber
+    InvalidIdent
+    UnterminatedString
+    UnknownShape
+    DuplicateNodeId
+    UnknownKeyword
+}
+
+/// Exact source location and failure kind for a `.vn` parse error.
+@derive(Copy, Eq, Hash, Show)
+pub struct DslError {
+    pub line: u32
+    pub col: u32
+    pub kind: DslErrorKind
+}
+
+/// Key-value property attached to a `.vn` node declaration.
+@derive(Eq, Show)
+pub struct DslProp {
+    pub key: str
+    pub value: str
+}
+
+/// Parsed node declaration in a `.vn` document.
+@derive(Eq, Show)
+pub struct DslNode {
+    pub id: str
+    pub kind: str
+    pub x: f64
+    pub y: f64
+    pub shape: Option<ShapeHint>
+    pub props: Vec<DslProp>
+}
+
+/// Parsed wire declaration in a `.vn` document.
+@derive(Eq, Show)
+pub struct DslWire {
+    pub src_node: str
+    pub src_port: str
+    pub dst_node: str
+    pub dst_port: str
+    pub net: Option<str>
+}
+
+/// Parsed `.vn` graph document.
+@derive(Eq, Show)
+pub struct DslGraph {
+    pub nodes: Vec<DslNode>
+    pub wires: Vec<DslWire>
+}
+
+@derive(Copy)
+priv struct Lexer {
+    priv pos: u64
+    priv line: u32
+    priv col: u32
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == '/'
+}
+
+priv fn is_simple_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '-'
+}
+
+/// Return true iff `s` is a non-empty valid simple `.vn` identifier (`[A-Za-z0-9_-]+`).
+pub fn is_valid_simple_ident(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return false }
+    for i in 0..bytes.len() {
+        if !is_simple_ident_char(bytes[i]) { return false }
+    }
+    true
+}
+
+/// Return true iff `s` is a non-empty valid dotted/slashed `.vn` identifier (`[A-Za-z0-9_.-/]+`).
+pub fn is_valid_ident(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return false }
+    for i in 0..bytes.len() {
+        if !is_ident_char(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+priv fn skip_hws(bytes: [u8], mut lx: Lexer) {
+    while lx.pos < bytes.len() {
+        let b = bytes[lx.pos]
+        if b == ' ' || b == '\t' || b == '\r' {
+            lx.pos += 1
+            lx.col += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_ws_and_comments(bytes: [u8], mut lx: Lexer) {
+    while lx.pos < bytes.len() {
+        let b = bytes[lx.pos]
+        if b == ' ' || b == '\t' || b == '\r' {
+            lx.pos += 1
+            lx.col += 1
+        } else if b == '\n' {
+            lx.pos += 1
+            lx.line += 1
+            lx.col = 1
+        } else if b == '#' || (b == '/' && lx.pos + 1 < bytes.len() && bytes[lx.pos + 1] == '/') {
+            while lx.pos < bytes.len() && bytes[lx.pos] != '\n' {
+                lx.pos += 1
+                lx.col += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn expect_byte(bytes: [u8], mut lx: Lexer, want: u8) fails { DslError } {
+    skip_hws(bytes, mut lx)
+    if lx.pos >= bytes.len() {
+        fail DslError { line: lx.line, col: lx.col, kind: .UnexpectedEof }
+    }
+    if bytes[lx.pos] != want {
+        fail DslError { line: lx.line, col: lx.col, kind: .ExpectedToken }
+    }
+    lx.pos += 1
+    lx.col += 1
+}
+
+priv fn read_ident(bytes: [u8], mut lx: Lexer, allow_dot: bool) -> str fails { DslError } {
+    skip_hws(bytes, mut lx)
+    if lx.pos >= bytes.len() {
+        fail DslError { line: lx.line, col: lx.col, kind: .UnexpectedEof }
+    }
+    let start = lx.pos
+    let start_col = lx.col
+    while lx.pos < bytes.len() {
+        let b = bytes[lx.pos]
+        let ok = if allow_dot { is_ident_char(b) } else { is_simple_ident_char(b) }
+        if ok {
+            lx.pos += 1
+            lx.col += 1
+        } else {
+            break
+        }
+    }
+    if lx.pos == start {
+        fail DslError { line: lx.line, col: start_col, kind: .InvalidIdent }
+    }
+    std.text.from_utf8_slice(bytes[start..lx.pos]) catch {
+        std.Malformed { .. } => fail DslError { line: lx.line, col: start_col, kind: .InvalidIdent }
+    }
+}
+
+priv fn read_f64(bytes: [u8], mut lx: Lexer) -> f64 fails { DslError } {
+    skip_hws(bytes, mut lx)
+    if lx.pos >= bytes.len() {
+        fail DslError { line: lx.line, col: lx.col, kind: .UnexpectedEof }
+    }
+    let start = lx.pos
+    let start_col = lx.col
+    while lx.pos < bytes.len() && is_num_char(bytes[lx.pos]) {
+        lx.pos += 1
+        lx.col += 1
+    }
+    if lx.pos == start {
+        fail DslError { line: lx.line, col: start_col, kind: .InvalidNumber }
+    }
+    let s = std.text.from_utf8_slice(bytes[start..lx.pos]) catch {
+        std.Malformed { .. } => fail DslError { line: lx.line, col: start_col, kind: .InvalidNumber }
+    }
+    let v = std.num.parse_f64(s) catch {
+        std.Malformed { .. } => fail DslError { line: lx.line, col: start_col, kind: .InvalidNumber }
+    }
+    if !std.f64.is_finite(v) {
+        fail DslError { line: lx.line, col: start_col, kind: .InvalidNumber }
+    }
+    v
+}
+
+priv fn read_prop_value(bytes: [u8], mut lx: Lexer) -> str fails { DslError } {
+    skip_hws(bytes, mut lx)
+    if lx.pos >= bytes.len() {
+        fail DslError { line: lx.line, col: lx.col, kind: .UnexpectedEof }
+    }
+    if bytes[lx.pos] == '"' {
+        let open_line = lx.line
+        let open_col = lx.col
+        lx.pos += 1
+        lx.col += 1
+        let buf = std.bytes.Bytes.new()
+        while lx.pos < bytes.len() {
+            let b = bytes[lx.pos]
+            if b == '"' {
+                lx.pos += 1
+                lx.col += 1
+                return buf.to_str() catch {
+                    std.Malformed { .. } => fail DslError { line: open_line, col: open_col, kind: .UnterminatedString }
+                }
+            }
+            if b == '\n' {
+                fail DslError { line: open_line, col: open_col, kind: .UnterminatedString }
+            }
+            if b == '\\' {
+                lx.pos += 1
+                lx.col += 1
+                if lx.pos >= bytes.len() {
+                    fail DslError { line: open_line, col: open_col, kind: .UnterminatedString }
+                }
+                let esc = bytes[lx.pos]
+                let out_b = match esc {
+                    '"' => '"'
+                    '\\' => '\\'
+                    'n' => '\n'
+                    't' => '\t'
+                    'r' => '\r'
+                    other => other
+                }
+                buf.push_byte(out_b)
+                lx.pos += 1
+                lx.col += 1
+            } else {
+                buf.push_byte(b)
+                lx.pos += 1
+                lx.col += 1
+            }
+        }
+        fail DslError { line: open_line, col: open_col, kind: .UnterminatedString }
+    }
+    read_ident(bytes, mut lx, true)?
+}
+
+priv fn parse_shape_hint(name: str, line: u32, col: u32) -> ShapeHint fails { DslError } {
+    if name == "rect" { return .Rect }
+    if name == "rounded_rect" { return .RoundedRect }
+    if name == "circle" { return .Circle }
+    if name == "diamond" { return .Diamond }
+    if name == "pill" { return .Pill }
+    if name == "frame" { return .Frame }
+    if name == "gate" { return .Gate }
+    if name == "pin" { return .Pin }
+    if name == "state" { return .State }
+    fail DslError { line, col, kind: .UnknownShape }
+}
+
+priv fn shape_hint_name(s: ShapeHint) -> str {
+    match s {
+        .Rect => "rect"
+        .RoundedRect => "rounded_rect"
+        .Circle => "circle"
+        .Diamond => "diamond"
+        .Pill => "pill"
+        .Frame => "frame"
+        .Gate => "gate"
+        .Pin => "pin"
+        .State => "state"
+        .Custom(_) => "rect"
+    }
+}
+
+priv fn parse_node_stmt(bytes: [u8], mut lx: Lexer, seen_ids: Set<str>) -> DslNode fails { DslError } {
+    skip_hws(bytes, mut lx)
+    let id_line = lx.line
+    let id_col = lx.col
+    let id = read_ident(bytes, mut lx, false)?
+    if seen_ids.contains(id) {
+        fail DslError { line: id_line, col: id_col, kind: .DuplicateNodeId }
+    }
+    expect_byte(bytes, mut lx, ':')?
+    let kind = read_ident(bytes, mut lx, true)?
+    expect_byte(bytes, mut lx, '@')?
+    expect_byte(bytes, mut lx, '(')?
+    let x = read_f64(bytes, mut lx)?
+    expect_byte(bytes, mut lx, ',')?
+    let y = read_f64(bytes, mut lx)?
+    expect_byte(bytes, mut lx, ')')?
+
+    let shape: Option<ShapeHint> = .None
+    skip_hws(bytes, mut lx)
+    if lx.pos < bytes.len() && bytes[lx.pos] == '[' {
+        lx.pos += 1
+        lx.col += 1
+        let attr = read_ident(bytes, mut lx, false)?
+        if attr != "shape" {
+            fail DslError { line: lx.line, col: lx.col, kind: .ExpectedToken }
+        }
+        expect_byte(bytes, mut lx, '=')?
+        skip_hws(bytes, mut lx)
+        let s_col = lx.col
+        let s_name = read_ident(bytes, mut lx, false)?
+        shape = .Some(parse_shape_hint(s_name, lx.line, s_col)?)
+        expect_byte(bytes, mut lx, ']')?
+    }
+
+    let props: Vec<DslProp> = []
+    skip_hws(bytes, mut lx)
+    if lx.pos < bytes.len() && bytes[lx.pos] == '{' {
+        lx.pos += 1
+        lx.col += 1
+        let closed = false
+        while lx.pos < bytes.len() {
+            skip_hws(bytes, mut lx)
+            if lx.pos < bytes.len() && bytes[lx.pos] == '}' {
+                lx.pos += 1
+                lx.col += 1
+                closed = true
+                break
+            }
+            let k = read_ident(bytes, mut lx, false)?
+            expect_byte(bytes, mut lx, '=')?
+            let v = read_prop_value(bytes, mut lx)?
+            props.push(DslProp { key: move k, value: move v })
+            skip_hws(bytes, mut lx)
+            if lx.pos < bytes.len() && bytes[lx.pos] == ',' {
+                lx.pos += 1
+                lx.col += 1
+            } else if lx.pos < bytes.len() && bytes[lx.pos] == '}' {
+                lx.pos += 1
+                lx.col += 1
+                closed = true
+                break
+            } else if lx.pos >= bytes.len() {
+                fail DslError { line: lx.line, col: lx.col, kind: .UnexpectedEof }
+            } else {
+                fail DslError { line: lx.line, col: lx.col, kind: .ExpectedToken }
+            }
+        }
+        if !closed {
+            fail DslError { line: lx.line, col: lx.col, kind: .UnexpectedEof }
+        }
+    }
+
+    DslNode { id: move id, kind: move kind, x, y, shape, props: move props }
+}
+
+priv fn parse_wire_stmt(bytes: [u8], mut lx: Lexer) -> DslWire fails { DslError } {
+    let src_node = read_ident(bytes, mut lx, false)?
+    expect_byte(bytes, mut lx, '.')?
+    let src_port = read_ident(bytes, mut lx, false)?
+    expect_byte(bytes, mut lx, '-')?
+    expect_byte(bytes, mut lx, '>')?
+    let dst_node = read_ident(bytes, mut lx, false)?
+    expect_byte(bytes, mut lx, '.')?
+    let dst_port = read_ident(bytes, mut lx, false)?
+
+    let net: Option<str> = .None
+    skip_hws(bytes, mut lx)
+    if lx.pos < bytes.len() && bytes[lx.pos] == '[' {
+        lx.pos += 1
+        lx.col += 1
+        let attr = read_ident(bytes, mut lx, false)?
+        if attr != "net" {
+            fail DslError { line: lx.line, col: lx.col, kind: .ExpectedToken }
+        }
+        expect_byte(bytes, mut lx, '=')?
+        let net_name = read_ident(bytes, mut lx, true)?
+        expect_byte(bytes, mut lx, ']')?
+        net = .Some(move net_name)
+    }
+
+    DslWire {
+        src_node: move src_node
+        src_port: move src_port
+        dst_node: move dst_node
+        dst_port: move dst_port
+        net: move net
+    }
+}
+
+/// Parse a `.vn` Graph DSL source string into a `DslGraph` with exact line/column errors.
+pub fn parse_vn(src: str) -> DslGraph fails { DslError } {
+    let bytes: [u8] = src
+    let lx = Lexer { pos: 0, line: 1, col: 1 }
+    let nodes: Vec<DslNode> = []
+    let wires: Vec<DslWire> = []
+    let seen_ids = Set.new<str>()
+
+    while lx.pos < bytes.len() {
+        skip_ws_and_comments(bytes, mut lx)
+        if lx.pos >= bytes.len() { break }
+        let kw_line = lx.line
+        let kw_col = lx.col
+        let kw = read_ident(bytes, mut lx, false)?
+        if kw == "node" {
+            let nd = parse_node_stmt(bytes, mut lx, seen_ids)?
+            let _ins = seen_ids.insert(nd.id.clone())
+            nodes.push(move nd)
+        } else if kw == "wire" {
+            let w = parse_wire_stmt(bytes, mut lx)?
+            wires.push(move w)
+        } else {
+            fail DslError { line: kw_line, col: kw_col, kind: .UnknownKeyword }
+        }
+        skip_hws(bytes, mut lx)
+        if lx.pos < bytes.len() && bytes[lx.pos] != '\n' && bytes[lx.pos] != '#' {
+            if !(bytes[lx.pos] == '/' && lx.pos + 1 < bytes.len() && bytes[lx.pos + 1] == '/') {
+                fail DslError { line: lx.line, col: lx.col, kind: .ExpectedToken }
+            }
+        }
+    }
+
+    DslGraph { nodes: move nodes, wires: move wires }
+}
+
+priv fn push_quoted_val(mut out: str, s: str) {
+    if is_valid_ident(s) {
+        out.push(s)
+        return
+    }
+    let bytes: [u8] = s
+    let buf = std.bytes.Bytes.with_capacity(bytes.len() + 2u64)
+    buf.push_byte('"')
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' { buf.push_byte('\\'); buf.push_byte('"') }
+        else if b == '\\' { buf.push_byte('\\'); buf.push_byte('\\') }
+        else if b == '\n' { buf.push_byte('\\'); buf.push_byte('n') }
+        else if b == '\t' { buf.push_byte('\\'); buf.push_byte('t') }
+        else if b == '\r' { buf.push_byte('\\'); buf.push_byte('r') }
+        else { buf.push_byte(b) }
+    }
+    buf.push_byte('"')
+    let quoted = buf.to_str() catch { std.Malformed { .. } => "\"\"" }
+    out.push(quoted)
+}
+
+/// Print a `DslGraph` in lossless `.vn` text syntax (`parse_vn(print_vn(g)) == g`).
+pub fn print_vn(g: DslGraph) -> str {
+    let out: str = ""
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        out.push("node ")
+        out.push(nd.id)
+        out.push(": ")
+        out.push(nd.kind)
+        out.push(" @(${nd.x},${nd.y})")
+        if nd.shape is .Some(sh) {
+            out.push(" [shape=")
+            out.push(shape_hint_name(sh))
+            out.push("]")
+        }
+        if !nd.props.is_empty() {
+            out.push(" { ")
+            for p in 0..nd.props.len() {
+                if p > 0 { out.push(", ") }
+                out.push(nd.props[p].key)
+                out.push("=")
+                push_quoted_val(mut out, nd.props[p].value)
+            }
+            out.push(" }")
+        }
+        out.push("\n")
+    }
+    for i in 0..g.wires.len() {
+        let w = g.wires[i]
+        out.push("wire ")
+        out.push(w.src_node)
+        out.push(".")
+        out.push(w.src_port)
+        out.push(" -> ")
+        out.push(w.dst_node)
+        out.push(".")
+        out.push(w.dst_port)
+        if w.net is .Some(net_name) {
+            out.push(" [net=")
+            out.push(net_name)
+            out.push("]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Return a canonically sorted copy of `g` (nodes by `id`, props by `key`, wires by endpoints)
+/// so equivalent graphs diff identically in version control.
+pub fn canonicalize_vn(g: DslGraph) -> DslGraph {
+    let nodes: Vec<DslNode> = []
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i].clone()
+        nd.props.sort_by { a, b => a.key.cmp(b.key) }
+        nodes.push(move nd)
+    }
+    nodes.sort_by { a, b => a.id.cmp(b.id) }
+
+    let wires = g.wires.clone()
+    wires.sort_by { a, b =>
+        let c0 = a.src_node.cmp(b.src_node)
+        if !(c0 is .Equal) { return c0 }
+        let c1 = a.src_port.cmp(b.src_port)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = a.dst_node.cmp(b.dst_node)
+        if !(c2 is .Equal) { return c2 }
+        let c3 = a.dst_port.cmp(b.dst_port)
+        if !(c3 is .Equal) { return c3 }
+        match (a.net, b.net) {
+            (.None, .None) => .Equal
+            (.None, .Some(_)) => .Less
+            (.Some(_), .None) => .Greater
+            (.Some(na), .Some(nb)) => na.cmp(nb)
+        }
+    }
+    DslGraph { nodes: move nodes, wires: move wires }
+}

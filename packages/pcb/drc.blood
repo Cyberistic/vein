@@ -1,0 +1,251 @@
+namespace vein.pcb
+
+// Real-time BVH-accelerated PCB Design Rule Check (DRC):
+//   1. Board-edge courtyard overhang check
+//   2. BVH courtyard-vs-courtyard overlap detection (exact O(N log N) parity with O(N^2))
+//   3. Minimum copper trace width check
+//   4. BVH different-net copper pad/trace clearance check
+
+/// Configurable manufacturing clearance and trace-width DRC rules (in millimetres).
+@derive(Copy, Eq, Show)
+pub struct DrcRules {
+    pub min_clearance_mm: f32 = 0.15f32
+    pub min_edge_clearance_mm: f32 = 0.25f32
+    pub min_trace_width_mm: f32 = 0.12f32
+}
+
+/// Standard JLCPCB/OSH Park 2-layer PCB fabrication rules.
+pub fn DrcRules.default() -> DrcRules {
+    DrcRules {
+        min_clearance_mm: 0.15f32
+        min_edge_clearance_mm: 0.25f32
+        min_trace_width_mm: 0.12f32
+    }
+}
+
+/// Typed manufacturing violation reported by `run_drc`.
+@derive(Copy, Eq, Show)
+pub enum DrcViolation {
+    CourtyardOverlap { comp_a: u32, comp_b: u32 }
+    BoardEdgeOverhang { comp: u32 }
+    ClearanceViolation { net_a: u32, net_b: u32, dist_mm: f32 }
+    TraceTooNarrow { trace_idx: u32, width_mm: f32 }
+}
+
+@derive(Copy)
+priv struct CopperPrim {
+    priv net_idx: u32
+    priv layer: CopperLayer
+    priv is_seg: bool
+    priv ax: f32
+    priv ay: f32
+    priv bx: f32
+    priv by: f32
+    priv half_w: f32
+    priv box_b: SpatialBox
+}
+
+priv fn aabb_gap(a: SpatialBox, b: SpatialBox) -> f32 {
+    let dx = if a.max_x < b.min_x {
+        b.min_x - a.max_x
+    } else if b.max_x < a.min_x {
+        a.min_x - b.max_x
+    } else {
+        0.0f32
+    }
+    let dy = if a.max_y < b.min_y {
+        b.min_y - a.max_y
+    } else if b.max_y < a.min_y {
+        a.min_y - b.max_y
+    } else {
+        0.0f32
+    }
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn orient2d(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+priv fn segs_intersect(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) -> bool {
+    let o1 = orient2d(ax, ay, bx, by, cx, cy)
+    let o2 = orient2d(ax, ay, bx, by, dx, dy)
+    let o3 = orient2d(cx, cy, dx, dy, ax, ay)
+    let o4 = orient2d(cx, cy, dx, dy, bx, by)
+    ((o1 > 0.0f32 && o2 < 0.0f32) || (o1 < 0.0f32 && o2 > 0.0f32))
+        && ((o3 > 0.0f32 && o4 < 0.0f32) || (o3 < 0.0f32 && o4 > 0.0f32))
+}
+
+priv fn seg_seg_dist(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) -> f32 {
+    if segs_intersect(ax, ay, bx, by, cx, cy, dx, dy) {
+        return 0.0f32
+    }
+    let d0 = dist_sq_segment(ax, ay, cx, cy, dx, dy)
+    let d1 = dist_sq_segment(bx, by, cx, cy, dx, dy)
+    let d2 = dist_sq_segment(cx, cy, ax, ay, bx, by)
+    let d3 = dist_sq_segment(dx, dy, ax, ay, bx, by)
+    let m0 = std.f32.min(d0, d1)
+    let m1 = std.f32.min(d2, d3)
+    std.f32.sqrt(std.f32.min(m0, m1))
+}
+
+priv fn seg_box_dist(ax: f32, ay: f32, bx: f32, by: f32, box_b: SpatialBox) -> f32 {
+    if box_b.contains_point(ax, ay) || box_b.contains_point(bx, by) {
+        return 0.0f32
+    }
+    let d_top = seg_seg_dist(ax, ay, bx, by, box_b.min_x, box_b.min_y, box_b.max_x, box_b.min_y)
+    let d_bot = seg_seg_dist(ax, ay, bx, by, box_b.min_x, box_b.max_y, box_b.max_x, box_b.max_y)
+    let d_lft = seg_seg_dist(ax, ay, bx, by, box_b.min_x, box_b.min_y, box_b.min_x, box_b.max_y)
+    let d_rgt = seg_seg_dist(ax, ay, bx, by, box_b.max_x, box_b.min_y, box_b.max_x, box_b.max_y)
+    std.f32.min(std.f32.min(d_top, d_bot), std.f32.min(d_lft, d_rgt))
+}
+
+priv fn copper_gap_mm(a: CopperPrim, b: CopperPrim) -> f32 {
+    if !a.is_seg && !b.is_seg {
+        return aabb_gap(a.box_b, b.box_b)
+    }
+    if a.is_seg && b.is_seg {
+        let center_d = seg_seg_dist(a.ax, a.ay, a.bx, a.by, b.ax, b.ay, b.bx, b.by)
+        let g = center_d - a.half_w - b.half_w
+        return if g > 0.0f32 { g } else { 0.0f32 }
+    }
+    let (seg, pad) = if a.is_seg { (a, b) } else { (b, a) }
+    let g = seg_box_dist(seg.ax, seg.ay, seg.bx, seg.by, pad.box_b) - seg.half_w
+    if g > 0.0f32 { g } else { 0.0f32 }
+}
+
+/// Run real-time BVH-accelerated Design Rule Check over components, board bounds, and copper nets.
+pub fn run_drc(board: PcbBoard, rules: DrcRules) -> Vec<DrcViolation> {
+    let viols: Vec<DrcViolation> = []
+    let comps = board.components_view()
+    let n_comp = comps.len()
+
+    // 1. Component world courtyards + board-edge overhang check.
+    let safe_board = SpatialBox.new(
+        rules.min_edge_clearance_mm,
+        rules.min_edge_clearance_mm,
+        board.board_w_mm - rules.min_edge_clearance_mm,
+        board.board_h_mm - rules.min_edge_clearance_mm,
+    )
+    let courtyards: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(n_comp)
+    for i in 0..n_comp {
+        let c = comps[i]
+        let cb = footprint_world_courtyard(c.kind, c.x_mm, c.y_mm, c.rot_deg)
+        courtyards.push(cb)
+        if !safe_board.contains_box(cb) {
+            viols.push(.BoardEdgeOverhang { comp: i.to_u32() })
+        }
+    }
+
+    // 2. BVH-accelerated courtyard overlap detection (100% parity with O(N^2) pairwise check).
+    if n_comp > 1 {
+        let court_bvh = BvhIndex.build_slice(courtyards)
+        let hits: Vec<u32> = Vec.with_capacity<u32>(16)
+        for i in 0..n_comp {
+            hits.clear()
+            court_bvh.query_rect(courtyards[i], mut hits)
+            let i_u32 = i.to_u32()
+            for h in 0..hits.len() {
+                let j = hits[h]
+                if j > i_u32 {
+                    viols.push(.CourtyardOverlap { comp_a: i_u32, comp_b: j })
+                }
+            }
+        }
+    }
+
+    // 3. Minimum trace width check + gather all net-assigned copper primitives for clearance BVH.
+    let prims: Vec<CopperPrim> = []
+    let prim_boxes: Vec<SpatialBox> = []
+
+    let nets = board.nets_view()
+    for ni in 0..nets.len() {
+        let net = nets[ni]
+        for k in 0..net.pins.len() {
+            let np = net.pins[k]
+            let c = comps[np.comp_idx.to_u64()]
+            if find_footprint_pad(c.kind, np.pin_num) is .Some(pad) {
+                let pb = pad_world_box(pad, c.x_mm, c.y_mm, c.rot_deg)
+                prims.push(CopperPrim {
+                    net_idx: ni.to_u32()
+                    layer: pad.layer
+                    is_seg: false
+                    ax: 0.0f32, ay: 0.0f32, bx: 0.0f32, by: 0.0f32, half_w: 0.0f32
+                    box_b: pb
+                })
+                prim_boxes.push(pb)
+            }
+        }
+    }
+
+    let traces = board.traces_view()
+    for ti in 0..traces.len() {
+        let tr = traces[ti]
+        if tr.width_mm < rules.min_trace_width_mm {
+            viols.push(.TraceTooNarrow { trace_idx: ti.to_u32(), width_mm: tr.width_mm })
+        }
+        let xs = board.trace_xs(tr)
+        let ys = board.trace_ys(tr)
+        let hw = tr.width_mm * 0.5f32
+        for k in 1..xs.len() {
+            let ax = xs[k - 1]
+            let ay = ys[k - 1]
+            let bx = xs[k]
+            let by = ys[k]
+            let sb = SpatialBox.new(ax, ay, bx, by).expand(hw)
+            prims.push(CopperPrim {
+                net_idx: tr.net_idx
+                layer: tr.layer
+                is_seg: true
+                ax, ay, bx, by, half_w: hw
+                box_b: sb
+            })
+            prim_boxes.push(sb)
+        }
+    }
+
+    let vias = board.vias_view()
+    for vi in 0..vias.len() {
+        let v = vias[vi]
+        let r = v.pad_mm * 0.5f32
+        let vb = SpatialBox.new(v.x_mm - r, v.y_mm - r, v.x_mm + r, v.y_mm + r)
+        prims.push(CopperPrim {
+            net_idx: v.net_idx
+            layer: .ThroughHole
+            is_seg: false
+            ax: 0.0f32, ay: 0.0f32, bx: 0.0f32, by: 0.0f32, half_w: 0.0f32
+            box_b: vb
+        })
+        prim_boxes.push(vb)
+    }
+
+    // 4. BVH-accelerated different-net copper clearance check.
+    if prims.len() > 1 {
+        let cu_bvh = BvhIndex.build_slice(prim_boxes)
+        let hits: Vec<u32> = Vec.with_capacity<u32>(16)
+        for i in 0..prims.len() {
+            let pa = prims[i]
+            hits.clear()
+            cu_bvh.query_rect(prim_boxes[i].expand(rules.min_clearance_mm), mut hits)
+            let i_u32 = i.to_u32()
+            for h in 0..hits.len() {
+                let j = hits[h]
+                if j > i_u32 {
+                    let pb = prims[j.to_u64()]
+                    if pa.net_idx != pb.net_idx && layers_conflict(pa.layer, pb.layer) {
+                        let gap = copper_gap_mm(pa, pb)
+                        if gap < rules.min_clearance_mm {
+                            viols.push(.ClearanceViolation {
+                                net_a: pa.net_idx
+                                net_b: pb.net_idx
+                                dist_mm: gap
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    viols
+}

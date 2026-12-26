@@ -1,0 +1,11 @@
+Package {
+    name: "vein_demos"
+    caps: []
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_exec" }
+        Dep { name: "vein_crdt" }
+        Dep { name: "vein_sync" }
+        Dep { name: "vein_lod" }
+    ]
+}

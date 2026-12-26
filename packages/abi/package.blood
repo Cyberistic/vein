@@ -1,0 +1,22 @@
+Package {
+    name: "vein_abi"
+    entry: "vein.abi.main"
+    caps: []
+    ffi: Ffi {
+        symbols: ["vein_*"]
+    }
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_schema" }
+        Dep { name: "vein_spatial" }
+        Dep { name: "vein_lod" }
+        Dep { name: "vein_layout" }
+        Dep { name: "vein_routing" }
+        Dep { name: "vein_render" }
+        Dep { name: "vein_exec" }
+        Dep { name: "vein_state" }
+        Dep { name: "vein_demos" }
+        Dep { name: "vein_cnn" }
+        Dep { name: "vein_fluid" }
+    ]
+}

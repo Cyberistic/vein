@@ -1,0 +1,382 @@
+namespace vein.pcb
+
+// Physical PCB component footprints, millimetre pad geometry, courtyards,
+// and @repr(C) 3D package projection records.
+
+/// Physical PCB copper / fabrication layer.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CopperLayer {
+    FrontCu
+    BackCu
+    ThroughHole
+    Silkscreen
+    EdgeCuts
+}
+
+/// Supported electronic component package footprints (exact millimetre geometry).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FootprintKind {
+    Qfp32
+    Soic8
+    Smd0603Resistor
+    Smd0603Cap
+    Led0603
+    LedMatrix8x8
+    UsbC
+    Crystal
+    PinHeader
+    Esp32S3Wroom1
+    Sot223
+    TactSwitch
+}
+
+/// External 3D component library reference (e.g. LCSC/EasyEDA or KiCad packages3D).
+@derive(Eq, Show)
+pub struct ModelRef {
+    pub library: str
+    pub part_id: str
+}
+
+/// Default real-world LCSC/KiCad component model reference for each footprint.
+pub fn default_model_ref(kind: FootprintKind) -> ModelRef {
+    match kind {
+        .Qfp32 => ModelRef { library: "kicad-packages3D", part_id: "LQFP-32_7x7mm_P0.8mm" }
+        .Soic8 => ModelRef { library: "kicad-packages3D", part_id: "SOIC-8_3.9x4.9mm_P1.27mm" }
+        .Smd0603Resistor => ModelRef { library: "LCSC", part_id: "C21190" }
+        .Smd0603Cap => ModelRef { library: "LCSC", part_id: "C15849" }
+        .Led0603 => ModelRef { library: "LCSC", part_id: "C2286" }
+        .LedMatrix8x8 => ModelRef { library: "kicad-packages3D", part_id: "LED_Matrix_8x8_20x20mm" }
+        .UsbC => ModelRef { library: "LCSC", part_id: "C2765186" }
+        .Crystal => ModelRef { library: "LCSC", part_id: "C13738" }
+        .PinHeader => ModelRef { library: "LCSC", part_id: "C124375" }
+        .Esp32S3Wroom1 => ModelRef { library: "LCSC", part_id: "C2913202" }
+        .Sot223 => ModelRef { library: "LCSC", part_id: "C6186" }
+        .TactSwitch => ModelRef { library: "LCSC", part_id: "C318884" }
+    }
+}
+
+/// Numeric tag for a FootprintKind (for zero-copy 3D GPU buffers).
+pub fn FootprintKind.tag(kind: FootprintKind) -> u32 {
+    match kind {
+        .Qfp32 => 1
+        .Soic8 => 2
+        .Smd0603Resistor => 3
+        .Smd0603Cap => 4
+        .Led0603 => 5
+        .LedMatrix8x8 => 6
+        .UsbC => 7
+        .Crystal => 8
+        .PinHeader => 9
+        .Esp32S3Wroom1 => 10
+        .Sot223 => 11
+        .TactSwitch => 12
+    }
+}
+
+/// Decode a numeric footprint tag (`1..=12`) back into a `FootprintKind`.
+pub fn FootprintKind.from_tag(tag: u32) -> Option<FootprintKind> {
+    match tag {
+        1u32 => .Some(.Qfp32)
+        2u32 => .Some(.Soic8)
+        3u32 => .Some(.Smd0603Resistor)
+        4u32 => .Some(.Smd0603Cap)
+        5u32 => .Some(.Led0603)
+        6u32 => .Some(.LedMatrix8x8)
+        7u32 => .Some(.UsbC)
+        8u32 => .Some(.Crystal)
+        9u32 => .Some(.PinHeader)
+        10u32 => .Some(.Esp32S3Wroom1)
+        11u32 => .Some(.Sot223)
+        12u32 => .Some(.TactSwitch)
+        _ => .None
+    }
+}
+
+/// Single pad definition in component-local millimetres.
+@derive(Copy, Eq, Show)
+pub struct PadDef {
+    pub local_x_mm: f32
+    pub local_y_mm: f32
+    pub w_mm: f32
+    pub h_mm: f32
+    pub layer: CopperLayer
+    pub pin_num: u16
+}
+
+/// Physical 3D package extrusion dimensions and material hints (in millimetres).
+@derive(Copy, Eq, Show)
+pub struct Package3dSpec {
+    pub body_w_mm: f32
+    pub body_h_mm: f32
+    pub body_z_mm: f32
+    pub elevation_mm: f32
+    pub lead_style: u8
+    pub material_id: u8
+}
+
+/// Zero-copy C-ABI 3D physical PCB component instance (48 bytes).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct PcbPart3d {
+    pub comp_idx: u32
+    pub x_mm: f32
+    pub y_mm: f32
+    pub rot_deg: f32
+    pub body_w_mm: f32
+    pub body_h_mm: f32
+    pub body_z_mm: f32
+    pub elevation_mm: f32
+    pub footprint_tag: u32
+    pub lead_style: u32
+    pub material_id: u32
+    pub flags: u32
+}
+
+/// Return true if two copper layers can electrically short on the same XY coordinates.
+pub fn layers_conflict(a: CopperLayer, b: CopperLayer) -> bool {
+    match (a, b) {
+        (.FrontCu, .FrontCu) | (.BackCu, .BackCu) => true
+        (.ThroughHole, .FrontCu) | (.ThroughHole, .BackCu) | (.ThroughHole, .ThroughHole) => true
+        (.FrontCu, .ThroughHole) | (.BackCu, .ThroughHole) => true
+        _ => false
+    }
+}
+
+/// Rotate local point `(x, y)` counter-clockwise by `rot_deg` degrees (exact for 0/90/180/270).
+pub fn rotate_xy(x: f32, y: f32, rot_deg: f32) -> Vec2f {
+    let r = std.f32.rem_euclid(rot_deg, 360.0f32)
+    if std.f32.abs(r) < 1e-4f32 || std.f32.abs(r - 360.0f32) < 1e-4f32 {
+        return Vec2f.new(x, y)
+    }
+    if std.f32.abs(r - 90.0f32) < 1e-4f32 {
+        return Vec2f.new(-y, x)
+    }
+    if std.f32.abs(r - 180.0f32) < 1e-4f32 {
+        return Vec2f.new(-x, -y)
+    }
+    if std.f32.abs(r - 270.0f32) < 1e-4f32 {
+        return Vec2f.new(y, -x)
+    }
+    let rad = r * (std.f32.PI / 180.0f32)
+    let (s, c) = std.f32.sin_cos(rad)
+    Vec2f.new(x * c - y * s, x * s + y * c)
+}
+
+/// Compute the world-space center of `pad` on a component at `(comp_x, comp_y, rot_deg)`.
+pub fn pad_world_center(pad: PadDef, comp_x: f32, comp_y: f32, rot_deg: f32) -> Vec2f {
+    let off = rotate_xy(pad.local_x_mm, pad.local_y_mm, rot_deg)
+    Vec2f.new(comp_x + off.x, comp_y + off.y)
+}
+
+/// Compute the world-space AABB enclosing `pad` after component rotation and translation.
+pub fn pad_world_box(pad: PadDef, comp_x: f32, comp_y: f32, rot_deg: f32) -> SpatialBox {
+    let hw = pad.w_mm * 0.5f32
+    let hh = pad.h_mm * 0.5f32
+    let p0 = rotate_xy(pad.local_x_mm - hw, pad.local_y_mm - hh, rot_deg)
+    let p1 = rotate_xy(pad.local_x_mm + hw, pad.local_y_mm - hh, rot_deg)
+    let p2 = rotate_xy(pad.local_x_mm + hw, pad.local_y_mm + hh, rot_deg)
+    let p3 = rotate_xy(pad.local_x_mm - hw, pad.local_y_mm + hh, rot_deg)
+    let min_x = std.f32.min(std.f32.min(p0.x, p1.x), std.f32.min(p2.x, p3.x)) + comp_x
+    let max_x = std.f32.max(std.f32.max(p0.x, p1.x), std.f32.max(p2.x, p3.x)) + comp_x
+    let min_y = std.f32.min(std.f32.min(p0.y, p1.y), std.f32.min(p2.y, p3.y)) + comp_y
+    let max_y = std.f32.max(std.f32.max(p0.y, p1.y), std.f32.max(p2.y, p3.y)) + comp_y
+    SpatialBox.new(min_x, min_y, max_x, max_y)
+}
+
+/// Physical 3D package specification for any of the 9 supported footprints.
+pub fn footprint_3d_spec(kind: FootprintKind) -> Package3dSpec {
+    match kind {
+        .Qfp32 => Package3dSpec {
+            body_w_mm: 7.0f32, body_h_mm: 7.0f32, body_z_mm: 1.4f32,
+            elevation_mm: 0.1f32, lead_style: 0, material_id: 0,
+        }
+        .Soic8 => Package3dSpec {
+            body_w_mm: 3.9f32, body_h_mm: 4.9f32, body_z_mm: 1.5f32,
+            elevation_mm: 0.1f32, lead_style: 0, material_id: 0,
+        }
+        .Smd0603Resistor => Package3dSpec {
+            body_w_mm: 1.6f32, body_h_mm: 0.8f32, body_z_mm: 0.45f32,
+            elevation_mm: 0.0f32, lead_style: 1, material_id: 1,
+        }
+        .Smd0603Cap => Package3dSpec {
+            body_w_mm: 1.6f32, body_h_mm: 0.8f32, body_z_mm: 0.8f32,
+            elevation_mm: 0.0f32, lead_style: 1, material_id: 2,
+        }
+        .Led0603 => Package3dSpec {
+            body_w_mm: 1.6f32, body_h_mm: 0.8f32, body_z_mm: 0.6f32,
+            elevation_mm: 0.0f32, lead_style: 1, material_id: 3,
+        }
+        .LedMatrix8x8 => Package3dSpec {
+            body_w_mm: 20.0f32, body_h_mm: 20.0f32, body_z_mm: 6.2f32,
+            elevation_mm: 0.2f32, lead_style: 4, material_id: 3,
+        }
+        .UsbC => Package3dSpec {
+            body_w_mm: 9.0f32, body_h_mm: 7.3f32, body_z_mm: 3.2f32,
+            elevation_mm: 0.0f32, lead_style: 3, material_id: 4,
+        }
+        .Crystal => Package3dSpec {
+            body_w_mm: 3.2f32, body_h_mm: 2.5f32, body_z_mm: 0.7f32,
+            elevation_mm: 0.0f32, lead_style: 1, material_id: 5,
+        }
+        .PinHeader => Package3dSpec {
+            body_w_mm: 10.16f32, body_h_mm: 2.54f32, body_z_mm: 8.5f32,
+            elevation_mm: 0.0f32, lead_style: 2, material_id: 6,
+        }
+        .Esp32S3Wroom1 => Package3dSpec {
+            body_w_mm: 18.0f32, body_h_mm: 25.5f32, body_z_mm: 3.1f32,
+            elevation_mm: 0.0f32, lead_style: 0, material_id: 4,
+        }
+        .Sot223 => Package3dSpec {
+            body_w_mm: 6.5f32, body_h_mm: 3.5f32, body_z_mm: 1.6f32,
+            elevation_mm: 0.05f32, lead_style: 0, material_id: 0,
+        }
+        .TactSwitch => Package3dSpec {
+            body_w_mm: 6.0f32, body_h_mm: 3.5f32, body_z_mm: 2.5f32,
+            elevation_mm: 0.0f32, lead_style: 1, material_id: 6,
+        }
+    }
+}
+
+/// Generate exact millimetre pad definitions for all 9 supported component footprints.
+pub fn footprint_pads(kind: FootprintKind) -> Vec<PadDef> {
+    let pads: Vec<PadDef> = []
+    match kind {
+        .Qfp32 => {
+            // 32-pin LQFP: 8 pins per side @ 0.8 mm pitch, 4.2 mm from center.
+            for i in 0..8u16 {
+                let off = -2.8f32 + i.to_f32() * 0.8f32
+                pads.push(PadDef { local_x_mm: -4.2f32, local_y_mm: off, w_mm: 1.2f32, h_mm: 0.45f32, layer: .FrontCu, pin_num: 1 + i })
+            }
+            for i in 0..8u16 {
+                let off = -2.8f32 + i.to_f32() * 0.8f32
+                pads.push(PadDef { local_x_mm: off, local_y_mm: 4.2f32, w_mm: 0.45f32, h_mm: 1.2f32, layer: .FrontCu, pin_num: 9 + i })
+            }
+            for i in 0..8u16 {
+                let off = 2.8f32 - i.to_f32() * 0.8f32
+                pads.push(PadDef { local_x_mm: 4.2f32, local_y_mm: off, w_mm: 1.2f32, h_mm: 0.45f32, layer: .FrontCu, pin_num: 17 + i })
+            }
+            for i in 0..8u16 {
+                let off = 2.8f32 - i.to_f32() * 0.8f32
+                pads.push(PadDef { local_x_mm: off, local_y_mm: -4.2f32, w_mm: 0.45f32, h_mm: 1.2f32, layer: .FrontCu, pin_num: 25 + i })
+            }
+        }
+        .Soic8 => {
+            for i in 0..4u16 {
+                let y = -1.905f32 + i.to_f32() * 1.27f32
+                pads.push(PadDef { local_x_mm: -2.7f32, local_y_mm: y, w_mm: 1.5f32, h_mm: 0.6f32, layer: .FrontCu, pin_num: 1 + i })
+            }
+            for i in 0..4u16 {
+                let y = 1.905f32 - i.to_f32() * 1.27f32
+                pads.push(PadDef { local_x_mm: 2.7f32, local_y_mm: y, w_mm: 1.5f32, h_mm: 0.6f32, layer: .FrontCu, pin_num: 5 + i })
+            }
+        }
+        .Smd0603Resistor | .Smd0603Cap | .Led0603 => {
+            pads.push(PadDef { local_x_mm: -0.8f32, local_y_mm: 0.0f32, w_mm: 0.8f32, h_mm: 0.95f32, layer: .FrontCu, pin_num: 1 })
+            pads.push(PadDef { local_x_mm: 0.8f32, local_y_mm: 0.0f32, w_mm: 0.8f32, h_mm: 0.95f32, layer: .FrontCu, pin_num: 2 })
+        }
+        .LedMatrix8x8 => {
+            // 16 through-hole pins: 8 West (rows) + 8 East (cols) @ 2.0 mm pitch.
+            for i in 0..8u16 {
+                let y = -7.0f32 + i.to_f32() * 2.0f32
+                pads.push(PadDef { local_x_mm: -10.8f32, local_y_mm: y, w_mm: 1.2f32, h_mm: 1.2f32, layer: .ThroughHole, pin_num: 1 + i })
+            }
+            for i in 0..8u16 {
+                let y = 7.0f32 - i.to_f32() * 2.0f32
+                pads.push(PadDef { local_x_mm: 10.8f32, local_y_mm: y, w_mm: 1.2f32, h_mm: 1.2f32, layer: .ThroughHole, pin_num: 9 + i })
+            }
+        }
+        .UsbC => {
+            // 6 East-facing power/CC/data pins @ 1.0 mm pitch.
+            for i in 0..6u16 {
+                let y = -2.5f32 + i.to_f32() * 1.0f32
+                pads.push(PadDef { local_x_mm: 4.2f32, local_y_mm: y, w_mm: 1.2f32, h_mm: 0.5f32, layer: .FrontCu, pin_num: 1 + i })
+            }
+        }
+        .Crystal => {
+            // 3225 4-pad SMD crystal oscillator.
+            pads.push(PadDef { local_x_mm: -1.1f32, local_y_mm: -0.85f32, w_mm: 1.0f32, h_mm: 0.8f32, layer: .FrontCu, pin_num: 1 })
+            pads.push(PadDef { local_x_mm: -1.1f32, local_y_mm: 0.85f32, w_mm: 1.0f32, h_mm: 0.8f32, layer: .FrontCu, pin_num: 2 })
+            pads.push(PadDef { local_x_mm: 1.1f32, local_y_mm: 0.85f32, w_mm: 1.0f32, h_mm: 0.8f32, layer: .FrontCu, pin_num: 3 })
+            pads.push(PadDef { local_x_mm: 1.1f32, local_y_mm: -0.85f32, w_mm: 1.0f32, h_mm: 0.8f32, layer: .FrontCu, pin_num: 4 })
+        }
+        .PinHeader => {
+            // 1x4 2.54 mm pitch through-hole pin header.
+            for i in 0..4u16 {
+                let x = -3.81f32 + i.to_f32() * 2.54f32
+                pads.push(PadDef { local_x_mm: x, local_y_mm: 0.0f32, w_mm: 1.7f32, h_mm: 1.7f32, layer: .ThroughHole, pin_num: 1 + i })
+            }
+        }
+        .Esp32S3Wroom1 => {
+            // 40-pin ESP32-S3-WROOM-1 castellated perimeter @ 1.27 mm pitch (14 W + 12 S + 14 E).
+            for i in 0..14u16 {
+                let y = -5.75f32 + i.to_f32() * 1.27f32
+                pads.push(PadDef { local_x_mm: -9.0f32, local_y_mm: y, w_mm: 1.5f32, h_mm: 0.85f32, layer: .FrontCu, pin_num: 1 + i })
+            }
+            for i in 0..12u16 {
+                let x = -6.985f32 + i.to_f32() * 1.27f32
+                pads.push(PadDef { local_x_mm: x, local_y_mm: 12.75f32, w_mm: 0.85f32, h_mm: 1.5f32, layer: .FrontCu, pin_num: 15 + i })
+            }
+            for i in 0..14u16 {
+                let y = 10.76f32 - i.to_f32() * 1.27f32
+                pads.push(PadDef { local_x_mm: 9.0f32, local_y_mm: y, w_mm: 1.5f32, h_mm: 0.85f32, layer: .FrontCu, pin_num: 27 + i })
+            }
+        }
+        .Sot223 => {
+            // SOT-223-3 regulator (AMS1117-3.3): 3 leads South @ 2.3 mm pitch + North thermal tab.
+            pads.push(PadDef { local_x_mm: -2.3f32, local_y_mm: 3.1f32, w_mm: 1.0f32, h_mm: 1.8f32, layer: .FrontCu, pin_num: 1 })
+            pads.push(PadDef { local_x_mm: 0.0f32, local_y_mm: 3.1f32, w_mm: 1.0f32, h_mm: 1.8f32, layer: .FrontCu, pin_num: 2 })
+            pads.push(PadDef { local_x_mm: 2.3f32, local_y_mm: 3.1f32, w_mm: 1.0f32, h_mm: 1.8f32, layer: .FrontCu, pin_num: 3 })
+            pads.push(PadDef { local_x_mm: 0.0f32, local_y_mm: -3.1f32, w_mm: 3.2f32, h_mm: 1.8f32, layer: .FrontCu, pin_num: 4 })
+        }
+        .TactSwitch => {
+            // 4-pad SMD tactile pushbutton (6.0 x 3.5 mm).
+            pads.push(PadDef { local_x_mm: -3.1f32, local_y_mm: -1.1f32, w_mm: 1.2f32, h_mm: 1.0f32, layer: .FrontCu, pin_num: 1 })
+            pads.push(PadDef { local_x_mm: -3.1f32, local_y_mm: 1.1f32, w_mm: 1.2f32, h_mm: 1.0f32, layer: .FrontCu, pin_num: 2 })
+            pads.push(PadDef { local_x_mm: 3.1f32, local_y_mm: 1.1f32, w_mm: 1.2f32, h_mm: 1.0f32, layer: .FrontCu, pin_num: 3 })
+            pads.push(PadDef { local_x_mm: 3.1f32, local_y_mm: -1.1f32, w_mm: 1.2f32, h_mm: 1.0f32, layer: .FrontCu, pin_num: 4 })
+        }
+    }
+    pads
+}
+
+/// Component-local IPC-7351 courtyard enclosing body, all pads, and 0.25 mm assembly margin.
+pub fn footprint_courtyard(kind: FootprintKind) -> SpatialBox {
+    let spec = footprint_3d_spec(kind)
+    let box_b = SpatialBox.new(
+        -spec.body_w_mm * 0.5f32,
+        -spec.body_h_mm * 0.5f32,
+        spec.body_w_mm * 0.5f32,
+        spec.body_h_mm * 0.5f32,
+    )
+    let pads = footprint_pads(kind)
+    for i in 0..pads.len() {
+        let pb = pad_world_box(pads[i], 0.0f32, 0.0f32, 0.0f32)
+        box_b = box_b.union_box(pb)
+    }
+    box_b.expand(0.25f32)
+}
+
+/// World-space courtyard AABB for a placed and rotated component.
+pub fn footprint_world_courtyard(kind: FootprintKind, x_mm: f32, y_mm: f32, rot_deg: f32) -> SpatialBox {
+    let local = footprint_courtyard(kind)
+    let c0 = rotate_xy(local.min_x, local.min_y, rot_deg)
+    let c1 = rotate_xy(local.max_x, local.min_y, rot_deg)
+    let c2 = rotate_xy(local.max_x, local.max_y, rot_deg)
+    let c3 = rotate_xy(local.min_x, local.max_y, rot_deg)
+    let min_x = std.f32.min(std.f32.min(c0.x, c1.x), std.f32.min(c2.x, c3.x)) + x_mm
+    let max_x = std.f32.max(std.f32.max(c0.x, c1.x), std.f32.max(c2.x, c3.x)) + x_mm
+    let min_y = std.f32.min(std.f32.min(c0.y, c1.y), std.f32.min(c2.y, c3.y)) + y_mm
+    let max_y = std.f32.max(std.f32.max(c0.y, c1.y), std.f32.max(c2.y, c3.y)) + y_mm
+    SpatialBox.new(min_x, min_y, max_x, max_y)
+}
+
+/// Find a pad definition by 1-based `pin_num` inside a footprint.
+pub fn find_footprint_pad(kind: FootprintKind, pin_num: u16) -> Option<PadDef> {
+    let pads = footprint_pads(kind)
+    for i in 0..pads.len() {
+        if pads[i].pin_num == pin_num {
+            return .Some(pads[i])
+        }
+    }
+    .None
+}

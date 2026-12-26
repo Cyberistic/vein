@@ -1,0 +1,500 @@
+namespace vein.cpu6502
+
+// Pure gate-level synthesis of an 8-bit MOS 6502 CPU onto `vein_exec.CircuitSim`.
+// Zero behavioral shortcuts inside the datapath: every instruction fetch, opcode decode,
+// ripple-carry full-adder bit, shift/bitwise op, flag update, branch adder, and 16x8 ZP RAM
+// cell is synthesized strictly from `Not`, `And`, `Or`, `Xor`, `Nor`, `Mux2`, and `Dff`.
+
+/// Fault-injectable datapath wire probe (Mux2 override controlled per-lane by `Val64` inputs).
+@derive(Copy, Eq, Hash, Show)
+pub struct FaultSite {
+    pub block_id: u8
+    pub bit_index: u8
+    pub probe_node: NodeId
+    pub fault_en: NodeId
+    pub fault_val: NodeId
+}
+
+/// Complete synthesized gate-level 6502 CPU netlist handles inside a `CircuitSim`.
+pub struct GateCpu6502 {
+    pub rst_in: NodeId
+    pub rom_bits: Vec<NodeId>
+    pub pc_dff: [NodeId; 8]
+    pub reg_a: [NodeId; 8]
+    pub reg_x: [NodeId; 8]
+    pub reg_y: [NodeId; 8]
+    pub flag_z: NodeId
+    pub flag_c: NodeId
+    pub flag_n: NodeId
+    pub zp_ram: Vec<NodeId>
+    pub sites: Vec<FaultSite>
+}
+
+priv fn add_fault_probe(
+    mut s: vein.exec.CircuitSim,
+    mut sites: Vec<FaultSite>,
+    block_id: u8,
+    bit_index: u8,
+    wire: NodeId,
+) -> NodeId fails { vein.exec.ExecError } {
+    let fault_en = s.add_input(vein.exec.Val64.zero())?
+    let fault_val = s.add_input(vein.exec.Val64.zero())?
+    let out = s.add_mux2(fault_en, wire, fault_val)?
+    sites.push(FaultSite { block_id, bit_index, probe_node: out, fault_en, fault_val })
+    out
+}
+
+priv fn build_mux8(
+    mut s: vein.exec.CircuitSim,
+    sel: NodeId,
+    d0: [NodeId; 8],
+    d1: [NodeId; 8],
+) -> [NodeId; 8] fails { vein.exec.ExecError } {
+    [
+        s.add_mux2(sel, d0[0], d1[0])?,
+        s.add_mux2(sel, d0[1], d1[1])?,
+        s.add_mux2(sel, d0[2], d1[2])?,
+        s.add_mux2(sel, d0[3], d1[3])?,
+        s.add_mux2(sel, d0[4], d1[4])?,
+        s.add_mux2(sel, d0[5], d1[5])?,
+        s.add_mux2(sel, d0[6], d1[6])?,
+        s.add_mux2(sel, d0[7], d1[7])?,
+    ]
+}
+
+priv fn build_add8(
+    mut s: vein.exec.CircuitSim,
+    a: [NodeId; 8],
+    b: [NodeId; 8],
+    cin: NodeId,
+) -> [NodeId; 8] fails { vein.exec.ExecError } {
+    let out = a
+    let carry = cin
+    for i in 0u64..8u64 {
+        let fa = vein.exec.build_full_adder(mut s, a[i], b[i], carry)?
+        out[i] = fa.sum
+        carry = fa.cout
+    }
+    out
+}
+
+priv fn build_mux16_bit(
+    mut s: vein.exec.CircuitSim,
+    sel: [NodeId; 4],
+    d: [NodeId; 16],
+) -> NodeId fails { vein.exec.ExecError } {
+    let m8: [NodeId; 8] = [
+        s.add_mux2(sel[0], d[0], d[1])?,
+        s.add_mux2(sel[0], d[2], d[3])?,
+        s.add_mux2(sel[0], d[4], d[5])?,
+        s.add_mux2(sel[0], d[6], d[7])?,
+        s.add_mux2(sel[0], d[8], d[9])?,
+        s.add_mux2(sel[0], d[10], d[11])?,
+        s.add_mux2(sel[0], d[12], d[13])?,
+        s.add_mux2(sel[0], d[14], d[15])?,
+    ]
+    let m4: [NodeId; 4] = [
+        s.add_mux2(sel[1], m8[0], m8[1])?,
+        s.add_mux2(sel[1], m8[2], m8[3])?,
+        s.add_mux2(sel[1], m8[4], m8[5])?,
+        s.add_mux2(sel[1], m8[6], m8[7])?,
+    ]
+    let m2_0 = s.add_mux2(sel[2], m4[0], m4[1])?
+    let m2_1 = s.add_mux2(sel[2], m4[2], m4[3])?
+    s.add_mux2(sel[3], m2_0, m2_1)?
+}
+
+priv fn build_rom_fetch_byte(
+    mut s: vein.exec.CircuitSim,
+    rom_bits: Vec<NodeId>,
+    addr6: [NodeId; 6],
+) -> [NodeId; 8] fails { vein.exec.ExecError } {
+    let z = rom_bits[0]
+    let out: [NodeId; 8] = [z; 8]
+    let s4: [NodeId; 4] = [addr6[0], addr6[1], addr6[2], addr6[3]]
+    for bit in 0u64..8u64 {
+        let q: [NodeId; 4] = [z; 4]
+        for bank in 0u64..4u64 {
+            let d16: [NodeId; 16] = [z; 16]
+            for off in 0u64..16u64 {
+                let addr = bank * 16u64 + off
+                d16[off] = rom_bits[addr * 8u64 + bit]
+            }
+            q[bank] = build_mux16_bit(mut s, s4, d16)?
+        }
+        let lo = s.add_mux2(addr6[4], q[0], q[1])?
+        let hi = s.add_mux2(addr6[4], q[2], q[3])?
+        out[bit] = s.add_mux2(addr6[5], lo, hi)?
+    }
+    out
+}
+
+priv fn build_eq8(
+    mut s: vein.exec.CircuitSim,
+    bits: [NodeId; 8],
+    inv_bits: [NodeId; 8],
+    pat: u8,
+) -> NodeId fails { vein.exec.ExecError } {
+    let t: [NodeId; 8] = bits
+    for i in 0u64..8u64 {
+        let want1 = ((pat.to_u64() >> i) & 1u64) != 0u64
+        t[i] = if want1 { bits[i] } else { inv_bits[i] }
+    }
+    let a01 = s.add_and(t[0], t[1])?
+    let a23 = s.add_and(t[2], t[3])?
+    let a45 = s.add_and(t[4], t[5])?
+    let a67 = s.add_and(t[6], t[7])?
+    let a03 = s.add_and(a01, a23)?
+    let a47 = s.add_and(a45, a67)?
+    s.add_and(a03, a47)?
+}
+
+priv fn or_many(mut s: vein.exec.CircuitSim, xs: [NodeId]) -> NodeId fails { vein.exec.ExecError } {
+    let acc = xs[0]
+    for i in 1u64..xs.len() {
+        acc = s.add_or(acc, xs[i])?
+    }
+    acc
+}
+
+/// Synthesize a full gate-level 8-bit 6502 CPU with 64 live fault-injectable probe sites.
+pub fn build_gate_cpu6502(mut s: vein.exec.CircuitSim) -> GateCpu6502 fails { vein.exec.ExecError } {
+    let zero_c = s.add_const(vein.exec.Val64.zero())?
+    let one_c = s.add_const(vein.exec.Val64.one())?
+    let rst_in = s.add_input(vein.exec.Val64.zero())?
+    let sites: Vec<FaultSite> = Vec.with_capacity<FaultSite>(FAULT_SITE_COUNT)
+
+    // 64x8 = 512 primary ROM inputs (allows zero-rebuild ROM swapping & fuzzing).
+    let rom_bits: Vec<NodeId> = Vec.with_capacity<NodeId>(ROM_SIZE * 8u64)
+    for _ in 0u64..(ROM_SIZE * 8u64) {
+        rom_bits.push(s.add_input(vein.exec.Val64.zero())?)
+    }
+
+    // Sequential state DFF banks: PC[8], A[8], X[8], Y[8], Z, C, N, ZP[16][8].
+    let z64 = vein.exec.Val64.zero()
+    let pc_dff: [NodeId; 8] = [
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+    ]
+    let reg_a: [NodeId; 8] = [
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+    ]
+    let reg_x: [NodeId; 8] = [
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+    ]
+    let reg_y: [NodeId; 8] = [
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+        s.add_dff_placeholder(z64)?, s.add_dff_placeholder(z64)?,
+    ]
+    let flag_z = s.add_dff_placeholder(z64)?
+    let flag_c = s.add_dff_placeholder(z64)?
+    let flag_n = s.add_dff_placeholder(z64)?
+    let zp_ram: Vec<NodeId> = Vec.with_capacity<NodeId>(ZP_SIZE * 8u64)
+    for _ in 0u64..(ZP_SIZE * 8u64) {
+        zp_ram.push(s.add_dff_placeholder(z64)?)
+    }
+
+    // ---- BLOCK 0: PC & ROM FETCH (Sites 0..5 on pc_q[0..5], Sites 6..11 on pc_next[0..5]) ----
+    let pc_q = pc_dff
+    for i in 0u64..6u64 {
+        pc_q[i] = add_fault_probe(mut s, mut sites, BLOCK_PC, i.to_u8(), pc_dff[i])?
+    }
+    let zero_byte: [NodeId; 8] = [zero_c; 8]
+    let pc_plus_1 = build_add8(mut s, pc_q, zero_byte, one_c)?
+    let pc_plus_2 = build_add8(mut s, pc_plus_1, zero_byte, one_c)?
+
+    let pc_addr6: [NodeId; 6] = [pc_q[0], pc_q[1], pc_q[2], pc_q[3], pc_q[4], pc_q[5]]
+    let pc1_addr6: [NodeId; 6] = [
+        pc_plus_1[0], pc_plus_1[1], pc_plus_1[2], pc_plus_1[3], pc_plus_1[4], pc_plus_1[5],
+    ]
+    let op_raw = build_rom_fetch_byte(mut s, rom_bits, pc_addr6)?
+    let arg_bus = build_rom_fetch_byte(mut s, rom_bits, pc1_addr6)?
+    let branch_target = build_add8(mut s, pc_plus_2, arg_bus, zero_c)?
+
+    // ---- BLOCK 1: OPCODE DECODER (Sites 12..24) ----
+    let op_bus = op_raw
+    for i in 0u64..8u64 {
+        op_bus[i] = add_fault_probe(mut s, mut sites, BLOCK_DECODER, i.to_u8(), op_raw[i])?
+    }
+    let op_inv: [NodeId; 8] = [
+        s.add_not(op_bus[0])?, s.add_not(op_bus[1])?, s.add_not(op_bus[2])?, s.add_not(op_bus[3])?,
+        s.add_not(op_bus[4])?, s.add_not(op_bus[5])?, s.add_not(op_bus[6])?, s.add_not(op_bus[7])?,
+    ]
+
+    let is_lda_imm = build_eq8(mut s, op_bus, op_inv, OP_LDA_IMM)?
+    let is_ldx_imm = build_eq8(mut s, op_bus, op_inv, OP_LDX_IMM)?
+    let is_ldy_imm = build_eq8(mut s, op_bus, op_inv, OP_LDY_IMM)?
+    let is_adc_imm = build_eq8(mut s, op_bus, op_inv, OP_ADC_IMM)?
+    let is_adc_zp = build_eq8(mut s, op_bus, op_inv, OP_ADC_ZP)?
+    let is_sbc_imm = build_eq8(mut s, op_bus, op_inv, OP_SBC_IMM)?
+    let is_and_imm = build_eq8(mut s, op_bus, op_inv, OP_AND_IMM)?
+    let is_ora_imm = build_eq8(mut s, op_bus, op_inv, OP_ORA_IMM)?
+    let is_eor_imm = build_eq8(mut s, op_bus, op_inv, OP_EOR_IMM)?
+    let is_asl_a = build_eq8(mut s, op_bus, op_inv, OP_ASL_A)?
+    let is_lsr_a = build_eq8(mut s, op_bus, op_inv, OP_LSR_A)?
+    let is_inc_zp = build_eq8(mut s, op_bus, op_inv, OP_INC_ZP)?
+    let is_dec_zp = build_eq8(mut s, op_bus, op_inv, OP_DEC_ZP)?
+    let is_inx = build_eq8(mut s, op_bus, op_inv, OP_INX)?
+    let is_iny = build_eq8(mut s, op_bus, op_inv, OP_INY)?
+    let is_tax = build_eq8(mut s, op_bus, op_inv, OP_TAX)?
+    let is_txa = build_eq8(mut s, op_bus, op_inv, OP_TXA)?
+    let is_tay = build_eq8(mut s, op_bus, op_inv, OP_TAY)?
+    let is_tya = build_eq8(mut s, op_bus, op_inv, OP_TYA)?
+    let is_cmp_imm = build_eq8(mut s, op_bus, op_inv, OP_CMP_IMM)?
+    let is_bne = build_eq8(mut s, op_bus, op_inv, OP_BNE)?
+    let is_beq = build_eq8(mut s, op_bus, op_inv, OP_BEQ)?
+    let is_jmp = build_eq8(mut s, op_bus, op_inv, OP_JMP_ABS)?
+    let is_sta_zp = build_eq8(mut s, op_bus, op_inv, OP_STA_ZP)?
+    let is_lda_zp = build_eq8(mut s, op_bus, op_inv, OP_LDA_ZP)?
+    let is_clc = build_eq8(mut s, op_bus, op_inv, OP_CLC)?
+    let is_sec = build_eq8(mut s, op_bus, op_inv, OP_SEC)?
+
+    // ---- BLOCK 3: REGISTER FILE OUTPUT PROBES (Sites 41..53, added after ALU for clean IDs?
+    // Wire probes in canonical block order later or right here — site indices 0..63 stay deterministic.) ----
+    // First finish Decoder control probes (Sites 20..24) + PC next-state probes (Sites 6..11).
+    let we_a_raw = or_many(mut s, [
+        is_lda_imm, is_lda_zp, is_adc_imm, is_adc_zp, is_sbc_imm,
+        is_and_imm, is_ora_imm, is_eor_imm, is_asl_a, is_lsr_a, is_txa, is_tya,
+    ])?
+    let we_x_raw = or_many(mut s, [is_ldx_imm, is_inx, is_tax])?
+    let we_y = or_many(mut s, [is_ldy_imm, is_iny, is_tay])?
+    let we_zp_raw = or_many(mut s, [is_sta_zp, is_inc_zp, is_dec_zp])?
+    let we_zn = or_many(mut s, [
+        we_a_raw, we_x_raw, we_y, is_inc_zp, is_dec_zp, is_cmp_imm,
+    ])?
+    let we_c = or_many(mut s, [
+        is_adc_imm, is_adc_zp, is_sbc_imm, is_cmp_imm, is_asl_a, is_lsr_a, is_clc, is_sec,
+    ])?
+    let is_len2_raw = or_many(mut s, [
+        is_lda_imm, is_ldx_imm, is_ldy_imm, is_adc_imm, is_adc_zp, is_sbc_imm,
+        is_and_imm, is_ora_imm, is_eor_imm, is_inc_zp, is_dec_zp, is_cmp_imm,
+        is_bne, is_beq, is_sta_zp, is_lda_zp,
+    ])?
+
+    // Probe REGFILE outputs (A[0..7], X[0..1], Z, C, N) for clean datapath fault injection.
+    let reg_a_p = reg_a
+    for i in 0u64..8u64 {
+        reg_a_p[i] = add_fault_probe(mut s, mut sites, BLOCK_REGFILE, i.to_u8(), reg_a[i])?
+    }
+    let reg_x_p = reg_x
+    reg_x_p[0] = add_fault_probe(mut s, mut sites, BLOCK_REGFILE, 0u8, reg_x[0])?
+    reg_x_p[1] = add_fault_probe(mut s, mut sites, BLOCK_REGFILE, 1u8, reg_x[1])?
+    let flag_z_p = add_fault_probe(mut s, mut sites, BLOCK_REGFILE, 2u8, flag_z)?
+    let flag_c_p = add_fault_probe(mut s, mut sites, BLOCK_REGFILE, 3u8, flag_c)?
+    let flag_n_p = add_fault_probe(mut s, mut sites, BLOCK_REGFILE, 4u8, flag_n)?
+
+    let not_z = s.add_not(flag_z_p)?
+    let bne_take = s.add_and(is_bne, not_z)?
+    let beq_take = s.add_and(is_beq, flag_z_p)?
+    let branch_taken_raw = s.add_or(bne_take, beq_take)?
+
+    // Decoder control fault probes (5 sites -> total 13 DECODER sites).
+    let we_a = add_fault_probe(mut s, mut sites, BLOCK_DECODER, 0u8, we_a_raw)?
+    let we_x = add_fault_probe(mut s, mut sites, BLOCK_DECODER, 1u8, we_x_raw)?
+    let we_zp = add_fault_probe(mut s, mut sites, BLOCK_DECODER, 2u8, we_zp_raw)?
+    let branch_taken = add_fault_probe(mut s, mut sites, BLOCK_DECODER, 3u8, branch_taken_raw)?
+    let is_len2 = add_fault_probe(mut s, mut sites, BLOCK_DECODER, 4u8, is_len2_raw)?
+
+    // Next-PC mux chain + 6 PC next-state fault probes (total 12 PC sites).
+    let pc_seq = build_mux8(mut s, is_len2, pc_plus_1, pc_plus_2)?
+    let pc_br = build_mux8(mut s, branch_taken, pc_seq, branch_target)?
+    let pc_next_raw = build_mux8(mut s, is_jmp, pc_br, arg_bus)?
+    let pc_next = pc_next_raw
+    for i in 0u64..6u64 {
+        pc_next[i] = add_fault_probe(mut s, mut sites, BLOCK_PC, (i + 6u64).to_u8(), pc_next_raw[i])?
+    }
+    for i in 0u64..8u64 {
+        let pc_d = s.add_mux2(rst_in, pc_next[i], zero_c)?
+        s.wire_dff(pc_dff[i], pc_d)?
+    }
+
+    // ---- BLOCK 4: ZERO-PAGE 16x8 RAM READ (Sites: 2 addr + 8 read = 10 ZP_RAM sites) ----
+    let zp_addr: [NodeId; 4] = [
+        add_fault_probe(mut s, mut sites, BLOCK_ZP_RAM, 0u8, arg_bus[0])?,
+        add_fault_probe(mut s, mut sites, BLOCK_ZP_RAM, 1u8, arg_bus[1])?,
+        arg_bus[2],
+        arg_bus[3],
+    ]
+    let zp_read_raw: [NodeId; 8] = [zero_c; 8]
+    for bit in 0u64..8u64 {
+        let col: [NodeId; 16] = [zero_c; 16]
+        for row in 0u64..16u64 {
+            col[row] = zp_ram[row * 8u64 + bit]
+        }
+        zp_read_raw[bit] = build_mux16_bit(mut s, zp_addr, col)?
+    }
+    let zp_read = zp_read_raw
+    for i in 0u64..8u64 {
+        zp_read[i] = add_fault_probe(mut s, mut sites, BLOCK_ZP_RAM, i.to_u8(), zp_read_raw[i])?
+    }
+
+    // ---- BLOCK 2: 8-BIT RIPPLE-CARRY ALU (Sites: 8 carry + 8 alu_res = 16 ALU sites) ----
+    let is_inc_or_dec = s.add_or(is_inc_zp, is_dec_zp)?
+    let is_inc_dec_xy = or_many(mut s, [is_inc_zp, is_dec_zp, is_inx, is_iny])?
+
+    // Adder operand A: INX->X, INY->Y, INC/DEC zp->zp_read, else->A
+    let add_a_0 = build_mux8(mut s, is_inc_or_dec, reg_a_p, zp_read)?
+    let add_a_1 = build_mux8(mut s, is_inx, add_a_0, reg_x_p)?
+    let add_a = build_mux8(mut s, is_iny, add_a_1, reg_y)?
+
+    // Adder operand B: ADC zp->zp_read, INC/DEC/INX/INY->0, else->arg_bus
+    let add_b_0 = build_mux8(mut s, is_adc_zp, arg_bus, zp_read)?
+    let add_b = build_mux8(mut s, is_inc_dec_xy, add_b_0, zero_byte)?
+
+    // Invert B for SBC, CMP, DEC zp
+    let inv_b = or_many(mut s, [is_sbc_imm, is_cmp_imm, is_dec_zp])?
+    // Carry-in: ADC/SBC -> flag_c_p; CMP/INC/INX/INY -> 1; DEC -> 0
+    let use_flag_c = or_many(mut s, [is_adc_imm, is_adc_zp, is_sbc_imm])?
+    let use_one_c = or_many(mut s, [is_cmp_imm, is_inc_zp, is_inx, is_iny])?
+    let cin_0 = s.add_mux2(use_one_c, zero_c, one_c)?
+    let add_cin = s.add_mux2(use_flag_c, cin_0, flag_c_p)?
+
+    // 8-bit ripple-carry full adder with fault probes on EVERY carry link!
+    let add_sum: [NodeId; 8] = [zero_c; 8]
+    let carry = add_cin
+    for i in 0u64..8u64 {
+        let b_eff = s.add_xor(add_b[i], inv_b)?
+        let fa = vein.exec.build_full_adder(mut s, add_a[i], b_eff, carry)?
+        add_sum[i] = fa.sum
+        carry = add_fault_probe(mut s, mut sites, BLOCK_ALU, i.to_u8(), fa.cout)?
+    }
+    let add_cout = carry
+
+    // Bitwise & shift units
+    let res_and: [NodeId; 8] = [zero_c; 8]
+    let res_ora: [NodeId; 8] = [zero_c; 8]
+    let res_eor: [NodeId; 8] = [zero_c; 8]
+    for i in 0u64..8u64 {
+        res_and[i] = s.add_and(reg_a_p[i], arg_bus[i])?
+        res_ora[i] = s.add_or(reg_a_p[i], arg_bus[i])?
+        res_eor[i] = s.add_xor(reg_a_p[i], arg_bus[i])?
+    }
+    let res_asl: [NodeId; 8] = [
+        zero_c, reg_a_p[0], reg_a_p[1], reg_a_p[2],
+        reg_a_p[3], reg_a_p[4], reg_a_p[5], reg_a_p[6],
+    ]
+    let res_lsr: [NodeId; 8] = [
+        reg_a_p[1], reg_a_p[2], reg_a_p[3], reg_a_p[4],
+        reg_a_p[5], reg_a_p[6], reg_a_p[7], zero_c,
+    ]
+
+    // Unified 8-bit ALU result mux (feeds A, X, Y, ZP_RAM, Z, N)
+    let is_ld_imm = or_many(mut s, [is_lda_imm, is_ldx_imm, is_ldy_imm])?
+    let is_use_add = or_many(mut s, [
+        is_adc_imm, is_adc_zp, is_sbc_imm, is_cmp_imm, is_inc_zp, is_dec_zp, is_inx, is_iny,
+    ])?
+    let r0 = build_mux8(mut s, is_ld_imm, reg_a_p, arg_bus)?
+    let r1 = build_mux8(mut s, is_lda_zp, r0, zp_read)?
+    let r2 = build_mux8(mut s, is_use_add, r1, add_sum)?
+    let r3 = build_mux8(mut s, is_and_imm, r2, res_and)?
+    let r4 = build_mux8(mut s, is_ora_imm, r3, res_ora)?
+    let r5 = build_mux8(mut s, is_eor_imm, r4, res_eor)?
+    let r6 = build_mux8(mut s, is_asl_a, r5, res_asl)?
+    let r7 = build_mux8(mut s, is_lsr_a, r6, res_lsr)?
+    let r8 = build_mux8(mut s, is_txa, r7, reg_x_p)?
+    let alu_res_raw = build_mux8(mut s, is_tya, r8, reg_y)?
+
+    let alu_res = alu_res_raw
+    for i in 0u64..8u64 {
+        alu_res[i] = add_fault_probe(mut s, mut sites, BLOCK_ALU, i.to_u8(), alu_res_raw[i])?
+    }
+
+    // ---- FLAGS: Z (NOR8 of alu_res), N (alu_res[7]), C (adder/shift/CLC/SEC) ----
+    let z01 = s.add_or(alu_res[0], alu_res[1])?
+    let z23 = s.add_or(alu_res[2], alu_res[3])?
+    let z45 = s.add_or(alu_res[4], alu_res[5])?
+    let z67 = s.add_or(alu_res[6], alu_res[7])?
+    let z03 = s.add_or(z01, z23)?
+    let z47 = s.add_or(z45, z67)?
+    let z_new = s.add_nor(z03, z47)?
+    let n_new = alu_res[7]
+
+    let c0 = s.add_mux2(is_asl_a, add_cout, reg_a_p[7])?
+    let c1 = s.add_mux2(is_lsr_a, c0, reg_a_p[0])?
+    let c2 = s.add_mux2(is_clc, c1, zero_c)?
+    let c_new = s.add_mux2(is_sec, c2, one_c)?
+
+    let z_next = s.add_mux2(we_zn, flag_z_p, z_new)?
+    let n_next = s.add_mux2(we_zn, flag_n_p, n_new)?
+    let c_next = s.add_mux2(we_c, flag_c_p, c_new)?
+    s.wire_dff(flag_z, s.add_mux2(rst_in, z_next, zero_c)?)?
+    s.wire_dff(flag_c, s.add_mux2(rst_in, c_next, zero_c)?)?
+    s.wire_dff(flag_n, s.add_mux2(rst_in, n_next, zero_c)?)?
+
+    // ---- WIRE A, X, Y DFF WRITEBACK ----
+    for i in 0u64..8u64 {
+        let a_next = s.add_mux2(we_a, reg_a_p[i], alu_res[i])?
+        s.wire_dff(reg_a[i], s.add_mux2(rst_in, a_next, zero_c)?)?
+
+        let x_next = s.add_mux2(we_x, reg_x_p[i], alu_res[i])?
+        s.wire_dff(reg_x[i], s.add_mux2(rst_in, x_next, zero_c)?)?
+
+        let y_next = s.add_mux2(we_y, reg_y[i], alu_res[i])?
+        s.wire_dff(reg_y[i], s.add_mux2(rst_in, y_next, zero_c)?)?
+    }
+
+    // ---- WIRE 16x8 ZERO-PAGE RAM WRITE DECODER & DFF WRITEBACK ----
+    let za_inv: [NodeId; 4] = [
+        s.add_not(zp_addr[0])?, s.add_not(zp_addr[1])?,
+        s.add_not(zp_addr[2])?, s.add_not(zp_addr[3])?,
+    ]
+    for row in 0u64..16u64 {
+        let b0 = if (row & 1u64) != 0u64 { zp_addr[0] } else { za_inv[0] }
+        let b1 = if (row & 2u64) != 0u64 { zp_addr[1] } else { za_inv[1] }
+        let b2 = if (row & 4u64) != 0u64 { zp_addr[2] } else { za_inv[2] }
+        let b3 = if (row & 8u64) != 0u64 { zp_addr[3] } else { za_inv[3] }
+        let m01 = s.add_and(b0, b1)?
+        let m23 = s.add_and(b2, b3)?
+        let row_match = s.add_and(m01, m23)?
+        let row_we = s.add_and(we_zp, row_match)?
+        for bit in 0u64..8u64 {
+            let cell = zp_ram[row * 8u64 + bit]
+            let cell_next = s.add_mux2(row_we, cell, alu_res[bit])?
+            s.wire_dff(cell, s.add_mux2(rst_in, cell_next, zero_c)?)?
+        }
+    }
+
+    s.compile()?
+    GateCpu6502 {
+        rst_in,
+        rom_bits,
+        pc_dff,
+        reg_a,
+        reg_x,
+        reg_y,
+        flag_z,
+        flag_c,
+        flag_n,
+        zp_ram,
+        sites,
+    }
+}
+
+/// Load a 64-byte ROM uniformly across all 64 lanes via primary ROM input nodes (zero allocs).
+pub fn GateCpu6502.load_rom(
+    cpu: GateCpu6502,
+    mut s: vein.exec.CircuitSim,
+    rom: [u8; 64],
+) fails { vein.exec.ExecError } {
+    for addr in 0u64..ROM_SIZE {
+        let byte = rom[addr].to_u64()
+        for bit in 0u64..8u64 {
+            let v = if ((byte >> bit) & 1u64) != 0u64 {
+                vein.exec.Val64.one()
+            } else {
+                vein.exec.Val64.zero()
+            }
+            s.set_input(cpu.rom_bits[addr * 8u64 + bit], v)?
+        }
+    }
+}

@@ -1,0 +1,328 @@
+// PACE 2024 exact One-Sided Crossing Minimization (OSCM), iterative Tarjan SCC decomposition,
+// and exact O(d_a + d_b) sorted-merge pairwise crossing counts (Research 33 & 36).
+// Zero `unsafe`, pure deterministic Blood.
+
+/// Exact O(d_a + d_b) pairwise crossing counts between two sorted neighbor-rank slices.
+/// Returns `(c_ab, c_ba)` where `c_ab` is crossings with `a` placed left of `b` and `c_ba` with `b` left of `a`.
+pub fn pair_cross_sorted(a: [u32], b: [u32]) -> (u32, u32) {
+    let na = a.len()
+    let nb = b.len()
+    if na == 0u64 || nb == 0u64 {
+        return (0u32, 0u32)
+    }
+    // O(1) disjoint-interval fast path.
+    if a[na - 1u64] <= b[0] {
+        return (0u32, (na * nb).to_u32())
+    }
+    if b[nb - 1u64] <= a[0] {
+        return ((na * nb).to_u32(), 0u32)
+    }
+
+    let c_ab: u64 = 0u64
+    let c_ba: u64 = 0u64
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < na && j < nb {
+        if a[i] < b[j] {
+            // a[i] is strictly less than b[j..nb] -> contributes to c_ba when b is left of a.
+            c_ba += nb - j
+            i += 1u64
+        } else if b[j] < a[i] {
+            // b[j] is strictly less than a[i..na] -> contributes to c_ab when a is left of b.
+            c_ab += na - i
+            j += 1u64
+        } else {
+            // Equal rank: skip runs of equal values simultaneously; neither crosses the other.
+            let val = a[i]
+            let ai_end = i
+            while ai_end < na && a[ai_end] == val { ai_end += 1u64 }
+            let bj_end = j
+            while bj_end < nb && b[bj_end] == val { bj_end += 1u64 }
+            let ca = ai_end - i
+            let cb = bj_end - j
+            c_ba += ca * (nb - bj_end)
+            c_ab += cb * (na - ai_end)
+            i = ai_end
+            j = bj_end
+        }
+    }
+    (c_ab.to_u32(), c_ba.to_u32())
+}
+
+/// Iterative (stack-safe) Tarjan Strongly Connected Components decomposition.
+/// Returns `(comp_id, num_comps)` where `comp_id[u]` is numbered in reverse topological order
+/// (for any inter-SCC edge `u -> v`, `comp_id[u] > comp_id[v]`).
+pub fn tarjan_scc(n: u64, adj: [Vec<u32>]) -> (Vec<u32>, u32) {
+    let unvisited: u32 = 0xFFFF_FFFFu32
+    let disc = Vec.filled(n, unvisited)
+    let low = Vec.filled(n, 0u32)
+    let on_stack = Vec.filled(n, false)
+    let comp_id = Vec.filled(n, 0u32)
+    let tarjan_stack: Vec<u32> = Vec.with_capacity<u32>(n)
+    let dfs_node: Vec<u32> = Vec.with_capacity<u32>(n)
+    let dfs_edge: Vec<u64> = Vec.with_capacity<u64>(n)
+    let timer: u32 = 0u32
+    let comp_count: u32 = 0u32
+
+    for start in 0u64..n {
+        if disc[start] != unvisited { continue }
+        disc[start] = timer
+        low[start] = timer
+        timer += 1u32
+        tarjan_stack.push(start.to_u32())
+        on_stack[start] = true
+        dfs_node.push(start.to_u32())
+        dfs_edge.push(0u64)
+
+        while !dfs_node.is_empty() {
+            let top = dfs_node.len() - 1u64
+            let u = dfs_node[top]
+            let ui = u.to_u64()
+            let ei = dfs_edge[top]
+            let deg = adj[ui].len()
+            if ei < deg {
+                dfs_edge[top] = ei + 1u64
+                let v = adj[ui][ei]
+                let vi = v.to_u64()
+                if disc[vi] == unvisited {
+                    disc[vi] = timer
+                    low[vi] = timer
+                    timer += 1u32
+                    tarjan_stack.push(v)
+                    on_stack[vi] = true
+                    dfs_node.push(v)
+                    dfs_edge.push(0u64)
+                } else if on_stack[vi] && disc[vi] < low[ui] {
+                    low[ui] = disc[vi]
+                }
+            } else {
+                let _p1 = dfs_node.try_pop()
+                let _p2 = dfs_edge.try_pop()
+                if low[ui] == disc[ui] {
+                    let cid = comp_count
+                    comp_count += 1u32
+                    while !tarjan_stack.is_empty() {
+                        let .Some(w) = tarjan_stack.try_pop() else { break }
+                        let wi = w.to_u64()
+                        on_stack[wi] = false
+                        comp_id[wi] = cid
+                        if w == u { break }
+                    }
+                }
+                if !dfs_node.is_empty() {
+                    let parent = dfs_node[dfs_node.len() - 1u64].to_u64()
+                    if low[ui] < low[parent] {
+                        low[parent] = low[ui]
+                    }
+                }
+            }
+        }
+    }
+    (move comp_id, comp_count)
+}
+
+/// Exact O(k * 2^k) Held-Karp bitmask DP for One-Sided Crossing Minimization on a single SCC (`k <= 14`).
+/// `c_mat` is row-major `k * k` where `c_mat[u * k + v]` = crossings with `u` left of `v`.
+/// Uses compact `u32` DP table (`<= 64 KB` at `k = 14`, zero auxiliary `k * 2^k` table!).
+pub fn solve_oscm_exact_dp(k: u64, c_mat: [u32]) -> Vec<u32> {
+    if k == 0u64 { return [] }
+    if k == 1u64 { return [0u32] }
+    let states = 1u64 << k
+    let inf: u32 = 0x7FFF_FFFFu32
+    let dp = Vec.filled(states, inf)
+    let choice = Vec.filled(states, 0u8)
+    dp[0] = 0u32
+
+    for mask in 0u64..states {
+        let base_cost = dp[mask]
+        if base_cost == inf { continue }
+        for u in 0u64..k {
+            let bit = 1u64 << u
+            if (mask & bit) != 0u64 { continue }
+            let add: u32 = 0u32
+            let m = mask
+            while m != 0u64 {
+                let v = m.trailing_zeros()
+                add += c_mat[v * k + u]
+                m &= m - 1u64
+            }
+            let cand = base_cost + add
+            let next_mask = mask | bit
+            if cand < dp[next_mask] {
+                dp[next_mask] = cand
+                choice[next_mask] = u.to_u8()
+            }
+        }
+    }
+
+    let rev: Vec<u32> = Vec.with_capacity<u32>(k)
+    let cur = states - 1u64
+    while cur != 0u64 {
+        let u = choice[cur].to_u64()
+        rev.push(u.to_u32())
+        cur ^= 1u64 << u
+    }
+    let perm: Vec<u32> = Vec.with_capacity<u32>(k)
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        perm.push(rev[idx])
+    }
+    perm
+}
+
+/// Fallback exact local sifting on a crossing matrix `c_mat` when an SCC exceeds `max_scc_dp`.
+priv fn sift_sub_matrix(k: u64, c_mat: [u32]) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity<u32>(k)
+    for i in 0u64..k { order.push(i.to_u32()) }
+    for u in 0u64..k {
+        let pos: u64 = 0u64
+        for p in 0u64..k {
+            if order[p] == u.to_u32() { pos = p; break }
+        }
+        let best_pos = pos
+        let best_delta: i64 = 0i64
+        let cur_delta: i64 = 0i64
+        let j = pos
+        while j > 0u64 {
+            j -= 1u64
+            let v = order[j].to_u64()
+            cur_delta += c_mat[u * k + v].to_i64() - c_mat[v * k + u].to_i64()
+            if cur_delta < best_delta {
+                best_delta = cur_delta
+                best_pos = j
+            }
+        }
+        cur_delta = 0i64
+        for r in (pos + 1u64)..k {
+            let w = order[r].to_u64()
+            cur_delta += c_mat[w * k + u].to_i64() - c_mat[u * k + w].to_i64()
+            if cur_delta < best_delta {
+                best_delta = cur_delta
+                best_pos = r
+            }
+        }
+        if best_pos < pos {
+            let idx = pos
+            while idx > best_pos {
+                order[idx] = order[idx - 1u64]
+                idx -= 1u64
+            }
+            order[best_pos] = u.to_u32()
+        } else if best_pos > pos {
+            for idx in pos..best_pos {
+                order[idx] = order[idx + 1u64]
+            }
+            order[best_pos] = u.to_u32()
+        }
+    }
+    order
+}
+
+/// PACE 2024 exact OSCM solver for one free layer against a fixed adjacent layer.
+/// `sorted_nbr_ranks[i]` holds the ascending neighbor ranks in the fixed layer for `layer[i]`.
+/// Decomposes via crossing-preference Tarjan SCCs and solves each SCC of size `<= max_scc_dp`
+/// (capped at 14) to provable global optimality via exact O(k * 2^k) bitmask DP!
+pub fn solve_oscm_layer(
+    layer: [u32],
+    sorted_nbr_ranks: [Vec<u32>],
+    max_scc_dp: u64,
+) -> Vec<u32> {
+    let m = layer.len()
+    if m <= 1u64 {
+        let out: Vec<u32> = []
+        if m == 1u64 { out.push(layer[0]) }
+        return out
+    }
+    let dp_cap = if max_scc_dp > 14u64 { 14u64 } else { max_scc_dp }
+
+    // 1. Freeze degree-0 vertices at their exact original slots; optimize connected vertices.
+    let active: Vec<u64> = Vec.with_capacity<u64>(m)
+    let is_free = Vec.filled(m, false)
+    for i in 0u64..m {
+        if sorted_nbr_ranks[i].len() > 0u64 {
+            active.push(i)
+            is_free[i] = true
+        }
+    }
+    let a_len = active.len()
+    if a_len <= 1u64 {
+        let copy: Vec<u32> = Vec.with_capacity<u32>(m)
+        for i in 0u64..m { copy.push(layer[i]) }
+        return copy
+    }
+
+    // 2. Build pairwise crossing matrix `c_mat` + crossing-preference graph `pref_adj`.
+    let c_mat = Vec.filled(a_len * a_len, 0u32)
+    let pref_adj: Vec<Vec<u32>> = []
+    for _ in 0u64..a_len { pref_adj.push([]) }
+
+    for i in 0u64..a_len {
+        let ni = sorted_nbr_ranks[active[i]].view_of()
+        for j in (i + 1u64)..a_len {
+            let nj = sorted_nbr_ranks[active[j]].view_of()
+            let (cij, cji) = pair_cross_sorted(ni, nj)
+            c_mat[i * a_len + j] = cij
+            c_mat[j * a_len + i] = cji
+            if cij < cji {
+                pref_adj[i].push(j.to_u32())
+            } else if cji < cij {
+                pref_adj[j].push(i.to_u32())
+            } else if cij > 0u32 {
+                // Tied positive crossing pair must stay in the same SCC for joint optimization.
+                pref_adj[i].push(j.to_u32())
+                pref_adj[j].push(i.to_u32())
+            }
+        }
+    }
+
+    // 3. Decompose preference graph via Tarjan SCCs (comp IDs are reverse topological!).
+    let (comp_id, num_comps) = tarjan_scc(a_len, pref_adj.view_of())
+    let comps: Vec<Vec<u64>> = []
+    for _ in 0u32..num_comps { comps.push([]) }
+    for i in 0u64..a_len {
+        comps[comp_id[i].to_u64()].push(i)
+    }
+
+    // 4. Emit SCCs in topological order (comp_id descending: `num_comps - 1` down to `0`).
+    let ordered_active: Vec<u32> = Vec.with_capacity<u32>(a_len)
+    let c_idx = num_comps.to_u64()
+    while c_idx > 0u64 {
+        c_idx -= 1u64
+        let members = comps[c_idx].view_of()
+        let k = members.len()
+        if k == 0u64 { continue }
+        if k == 1u64 {
+            ordered_active.push(layer[active[members[0]]])
+            continue
+        }
+        let sub_mat = Vec.filled(k * k, 0u32)
+        for p in 0u64..k {
+            let mp = members[p]
+            for q in 0u64..k {
+                sub_mat[p * k + q] = c_mat[mp * a_len + members[q]]
+            }
+        }
+        let perm = if k <= dp_cap {
+            solve_oscm_exact_dp(k, sub_mat.view_of())
+        } else {
+            sift_sub_matrix(k, sub_mat.view_of())
+        }
+        for p in perm {
+            ordered_active.push(layer[active[members[p.to_u64()]]])
+        }
+    }
+
+    // 5. Merge optimized active vertices back while keeping degree-0 vertices frozen in place.
+    let out: Vec<u32> = Vec.with_capacity<u32>(m)
+    let cursor: u64 = 0u64
+    for i in 0u64..m {
+        if is_free[i] {
+            out.push(ordered_active[cursor])
+            cursor += 1u64
+        } else {
+            out.push(layer[i])
+        }
+    }
+    out
+}

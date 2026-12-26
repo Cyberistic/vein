@@ -1,0 +1,557 @@
+// Failure-first and property fuzz tests for vein_lod.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cut(
+    tree: LodTree,
+    cam: Camera64,
+    policy: LodPolicy,
+    mut out_items: Vec<LodRenderItem>,
+    mut out_buses: Vec<LodBusItem>,
+    mut out_hydrate: Vec<u32>,
+) {
+    compute_lod_cut(tree, cam, policy, mut out_items, mut out_buses, mut out_hydrate)
+}
+
+priv fn contains_cluster(items: [LodRenderItem], id: u32) -> bool {
+    for i in 0u64..items.len() {
+        if items[i].cluster_id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_item(items: [LodRenderItem], id: u32) -> Option<LodRenderItem> {
+    for i in 0u64..items.len() {
+        if items[i].cluster_id == id {
+            return .Some(items[i])
+        }
+    }
+    .None
+}
+
+priv fn contains_u32(xs: [u32], val: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_covered_by_cut(tree: LodTree, leaf_id: u32, items: [LodRenderItem]) -> bool {
+    let cur = leaf_id
+    while cur != LOD_NIL {
+        if contains_cluster(items, cur) {
+            return true
+        }
+        let .Some(c) = tree.cluster(cur) else { return false }
+        cur = c.parent
+    }
+    false
+}
+
+test "lod empty tree invalid camera zero budget and bad parent errors" {
+    let tree = LodTree.new()
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(16u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let cam = Camera64.new(0.0, 0.0, 1.0, 1920.0, 1080.0)
+    let pol = LodPolicy.new(64.0, 32.0, 1024u32)
+
+    compute_lod_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 0u64
+    assert buses.len() == 0u64
+    assert hydrate.len() == 0u64
+
+    // Invalid parent fails with typed LodError.InvalidParent (never traps).
+    let bad = try tree.add_child(99u32, Aabb64.new(0.0, 0.0, 10.0, 10.0), 1u32, 0u32, .Hydrated, 0xFF00_00FFu32)
+    assert bad is .Err(LodError.InvalidParent)
+    assert !tree.set_hydration(99u32, .Hydrated)
+
+    // Invalid cameras and zero max_primitives produce empty cuts cleanly.
+    let _ = tree.add_root(Aabb64.new(-10.0, -10.0, 10.0, 10.0), 1u32, 0u32, .Hydrated, 0xFFFFFFFFu32)
+    tree.finalize()
+
+    compute_lod_cut(tree, Camera64.new(0.0, 0.0, 0.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 0u64
+
+    compute_lod_cut(tree, Camera64.new(0.0, 0.0, -2.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 0u64
+
+    compute_lod_cut(tree, Camera64.new(std.f64.NAN, 0.0, 1.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 0u64
+
+    compute_lod_cut(tree, cam, LodPolicy.new(64.0, 32.0, 0u32), mut items, mut buses, mut hydrate)
+    assert items.len() == 0u64
+}
+
+test "lod 12 orders of magnitude cpu to channel zoom precision and crossfade" {
+    // Nested 5-level hierarchy offset at (500_000, -750_000) spanning 1e6 down to 1e-3 (1e9x ratio; 1e12x area).
+    let ox = 500000.0
+    let oy = -750000.0
+    let tree = LodTree.new()
+    let cpu = tree.add_root(Aabb64.new(ox - 5.0e5, oy - 5.0e5, ox + 5.0e5, oy + 5.0e5), 1000000u32, 2000000u32, .Hydrated, 0x112233FFu32)
+    let alu = tree.add_child(cpu, Aabb64.new(ox - 5.0e3, oy - 5.0e3, ox + 5.0e3, oy + 5.0e3), 10000u32, 20000u32, .Hydrated, 0x223344FFu32)?
+    let gate = tree.add_child(alu, Aabb64.new(ox - 50.0, oy - 50.0, ox + 50.0, oy + 50.0), 100u32, 200u32, .Hydrated, 0x334455FFu32)?
+    let tx = tree.add_child(gate, Aabb64.new(ox - 0.5, oy - 0.5, ox + 0.5, oy + 0.5), 4u32, 6u32, .Hydrated, 0x445566FFu32)?
+    let ch = tree.add_child(tx, Aabb64.new(ox - 5.0e-4, oy - 5.0e-4, ox + 5.0e-4, oy + 5.0e-4), 1u32, 0u32, .Hydrated, 0x556677FFu32)?
+    tree.finalize()
+
+    let pol = LodPolicy.new(100.0, 50.0, 64u32)
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(16u64)
+
+    // Regime 1: CPU overview (zoom = 5e-5 -> CPU is 50 px <= 100 px -> render CPU proxy only).
+    compute_lod_cut(tree, Camera64.new(ox, oy, 5.0e-5, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].cluster_id == cpu
+    assert items[0].is_proxy
+    assert items[0].alpha == 1.0f32
+
+    // Regime 1.5: Mid-crossfade of CPU -> ALU (zoom = 1.25e-4 -> CPU is 125 px, halfway across 100..150 -> t = 0.5).
+    compute_lod_cut(tree, Camera64.new(ox, oy, 1.25e-4, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 2u64
+    let .Some(cpu_fade) = find_item(items, cpu) else { assert false; return }
+    let .Some(alu_fade) = find_item(items, alu) else { assert false; return }
+    assert std.f32.abs(cpu_fade.alpha - 0.5f32) < 0.01f32
+    assert std.f32.abs(alu_fade.alpha - 0.5f32) < 0.01f32
+
+    // Regime 2: ALU scale (zoom = 5e-3 -> CPU=5000px retired, ALU=50px proxy).
+    compute_lod_cut(tree, Camera64.new(ox, oy, 5.0e-3, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].cluster_id == alu
+
+    // Regime 3: Gate scale (zoom = 0.5 -> Gate=50px proxy).
+    compute_lod_cut(tree, Camera64.new(ox, oy, 0.5, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].cluster_id == gate
+
+    // Regime 4: Transistor scale (zoom = 50.0 -> Transistor=50px proxy).
+    compute_lod_cut(tree, Camera64.new(ox, oy, 50.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].cluster_id == tx
+
+    // Regime 5: Channel scale (zoom = 1e5 -> Channel is 100px wide centered at (ox, oy) -> local_bounds == [-50, 50]!).
+    compute_lod_cut(tree, Camera64.new(ox, oy, 1.0e5, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].cluster_id == ch
+    assert !items[0].is_proxy
+    assert std.f32.abs(items[0].local_bounds.min_x - (-50.0f32)) < 0.001f32
+    assert std.f32.abs(items[0].local_bounds.max_x - 50.0f32) < 0.001f32
+    assert std.f32.abs(items[0].local_bounds.min_y - (-50.0f32)) < 0.001f32
+    assert std.f32.abs(items[0].local_bounds.max_y - 50.0f32) < 0.001f32
+
+    // Spatial interop check: local_bounds converts cleanly to vein_spatial.SpatialBox.
+    let sbox = items[0].as_spatial_box()
+    assert sbox.contains_point(0.0f32, 0.0f32)
+}
+
+test "lod unloaded and summary clusters fall back to proxy and request hydration" {
+    let tree = LodTree.new()
+    let root = tree.add_root(Aabb64.new(0.0, 0.0, 1000.0, 1000.0), 100u32, 50u32, .Hydrated, 0x101010FFu32)
+    let alu = tree.add_child(root, Aabb64.new(0.0, 0.0, 400.0, 400.0), 50u32, 20u32, .Unloaded, 0x202020FFu32)?
+    let gate = tree.add_child(alu, Aabb64.new(10.0, 10.0, 100.0, 100.0), 10u32, 5u32, .Summary, 0x303030FFu32)?
+    let leaf = tree.add_child(gate, Aabb64.new(20.0, 20.0, 40.0, 40.0), 1u32, 0u32, .Hydrated, 0x404040FFu32)?
+    tree.finalize()
+
+    let cam = Camera64.new(50.0, 50.0, 2.0, 1280.0, 720.0)
+    let pol = LodPolicy.new(100.0, 0.0, 64u32)
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(16u64)
+
+    // ALU is Unloaded -> emits ALU proxy + requests ALU hydration (does not descend to Gate).
+    compute_lod_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+    assert contains_cluster(items, alu)
+    assert !contains_cluster(items, gate)
+    assert contains_u32(hydrate, alu)
+    assert !contains_u32(hydrate, gate)
+
+    // Hydrate ALU -> expands to Gate, which is Summary -> emits Gate proxy + requests Gate hydration.
+    assert tree.set_hydration(alu, .Hydrated)
+    compute_lod_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+    assert !contains_cluster(items, alu)
+    assert contains_cluster(items, gate)
+    assert contains_u32(hydrate, gate)
+    assert !contains_u32(hydrate, alu)
+
+    // Hydrate Gate -> expands to Leaf, zero pending hydrate requests.
+    assert tree.set_hydration(gate, .Hydrated)
+    compute_lod_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+    assert contains_cluster(items, leaf)
+    assert hydrate.len() == 0u64
+}
+
+test "lod bus proxies emit at active level and retire when zoomed past" {
+    let tree = LodTree.new()
+    let chip = tree.add_root(Aabb64.new(0.0, 0.0, 1000.0, 500.0), 200u32, 128u32, .Hydrated, 0x111111FFu32)
+    let alu_a = tree.add_child(chip, Aabb64.new(0.0, 0.0, 200.0, 200.0), 100u32, 64u32, .Hydrated, 0x222222FFu32)?
+    let alu_b = tree.add_child(chip, Aabb64.new(400.0, 0.0, 600.0, 200.0), 100u32, 64u32, .Hydrated, 0x333333FFu32)?
+    let g0 = tree.add_child(alu_a, Aabb64.new(10.0, 10.0, 50.0, 50.0), 1u32, 0u32, .Hydrated, 0x444444FFu32)?
+    let g1 = tree.add_child(alu_a, Aabb64.new(100.0, 10.0, 140.0, 50.0), 1u32, 0u32, .Hydrated, 0x555555FFu32)?
+    let _ = tree.add_bus(BusProxy { src_cluster: alu_a, dst_cluster: alu_b, wire_count: 64u32, signal_bits: 0x0Fu32, width_hint: 4.0f32 })
+    let _ = tree.add_bus(BusProxy { src_cluster: g0, dst_cluster: g1, wire_count: 8u32, signal_bits: 0x01u32, width_hint: 1.5f32 })
+    tree.finalize()
+
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let pol = LodPolicy.new(300.0, 0.0, 64u32)
+
+    // At zoom=1.0: chip=1000px expands -> alu_a (200px) & alu_b (200px) are active -> 64-wire ALU bus emitted!
+    compute_lod_cut(tree, Camera64.new(300.0, 100.0, 1.0, 1200.0, 800.0), pol, mut items, mut buses, mut hydrate)
+    assert buses.len() == 1u64
+    assert buses[0].src_cluster == alu_a
+    assert buses[0].dst_cluster == alu_b
+    assert buses[0].wire_count == 64u32
+    assert std.f32.abs(buses[0].src_pos.x - (-200.0f32)) < 0.01f32
+    assert std.f32.abs(buses[0].dst_pos.x - 200.0f32) < 0.01f32
+
+    // Zoom into alu_a (zoom=4.0 -> alu_a=800px expands to g0 & g1; alu_b offscreen & retired/inactive):
+    // g0<->g1 8-wire bus is emitted, ALU bus is retired.
+    compute_lod_cut(tree, Camera64.new(75.0, 30.0, 4.0, 800.0, 600.0), pol, mut items, mut buses, mut hydrate)
+    assert buses.len() == 1u64
+    assert buses[0].src_cluster == g0
+    assert buses[0].dst_cluster == g1
+    assert buses[0].wire_count == 8u32
+}
+
+test "lod max_primitives prioritizes largest screen-space error first" {
+    let tree = LodTree.new()
+    let big = tree.add_root(Aabb64.new(0.0, 0.0, 1000.0, 1000.0), 4u32, 0u32, .Hydrated, 0xFF0000FFu32)
+    let small = tree.add_root(Aabb64.new(1100.0, 0.0, 1300.0, 200.0), 4u32, 0u32, .Hydrated, 0x00FF00FFu32)
+    for i in 0u64..4u64 {
+        let off = i.to_f64() * 200.0
+        let _ = tree.add_child(big, Aabb64.new(off, 0.0, off + 100.0, 100.0), 1u32, 0u32, .Hydrated, 0xAA0000FFu32)?
+        let soff = 1100.0 + i.to_f64() * 40.0
+        let _ = tree.add_child(small, Aabb64.new(soff, 0.0, soff + 20.0, 20.0), 1u32, 0u32, .Hydrated, 0x00AA00FFu32)?
+    }
+    tree.finalize()
+
+    let cam = Camera64.new(650.0, 500.0, 1.0, 2000.0, 1500.0)
+    // Budget=5 allows expanding only 1 of the 2 roots (2 - 1 + 4 = 5).
+    let pol = LodPolicy.new(50.0, 0.0, 5u32)
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(16u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(16u64)
+
+    compute_lod_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+    assert items.len() == 5u64
+    assert !contains_cluster(items, big)
+    assert contains_cluster(items, small)
+
+    // Even when max_primitives < visible_roots (budget=1), strictly capped and picks `big`.
+    compute_lod_cut(tree, cam, LodPolicy.new(50.0, 0.0, 1u32), mut items, mut buses, mut hydrate)
+    assert items.len() == 1u64
+    assert items[0].cluster_id == big
+}
+
+test "lod zero heap allocations on steady-state compute_lod_cut" {
+    let tree = LodTree.new()
+    let root = tree.add_root(Aabb64.new(0.0, 0.0, 1000.0, 1000.0), 64u32, 32u32, .Hydrated, 0x123456FFu32)
+    for i in 0u64..8u64 {
+        let x = (i % 4u64).to_f64() * 250.0
+        let y = (i / 4u64).to_f64() * 500.0
+        let mid = tree.add_child(root, Aabb64.new(x, y, x + 200.0, y + 400.0), 8u32, 4u32, .Hydrated, 0x654321FFu32)?
+        for j in 0u64..4u64 {
+            let lx = x + j.to_f64() * 40.0
+            let _ = tree.add_child(mid, Aabb64.new(lx, y, lx + 30.0, y + 30.0), 1u32, 0u32, .Hydrated, 0x999999FFu32)?
+        }
+    }
+    let _ = tree.add_bus(BusProxy { src_cluster: 1u32, dst_cluster: 2u32, wire_count: 16u32, signal_bits: 0xFFu32, width_hint: 2.0f32 })
+    tree.finalize()
+
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let pol = LodPolicy.new(80.0, 40.0, 64u32)
+
+    zero_alloc_cut(tree, Camera64.new(500.0, 500.0, 0.5, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() > 0u64
+    zero_alloc_cut(tree, Camera64.new(200.0, 200.0, 2.0, 1920.0, 1080.0), pol, mut items, mut buses, mut hydrate)
+    assert items.len() > 0u64
+}
+
+test "lod fuzz coverage budget hydration and monotone zoom invariants" (seed: u64, mut random: std.Tape) {
+    let tree = LodTree.new()
+    let n_roots = random.pick(3u64) + 1u64
+    for _ in 0u64..n_roots {
+        let x = random.int_span(-500i64, 500i64).to_f64()
+        let y = random.int_span(-500i64, 500i64).to_f64()
+        let w = (random.pick(300u64) + 20u64).to_f64()
+        let h = (random.pick(300u64) + 20u64).to_f64()
+        let hyd = match random.pick(4u64) {
+            0u64 => HydrationState.Unloaded,
+            1u64 => HydrationState.Summary,
+            _ => HydrationState.Hydrated,
+        }
+        let _ = tree.add_root(Aabb64.new(x, y, x + w, y + h), 1u32, 0u32, hyd, 0xFFFFFFFFu32)
+    }
+
+    let extra = random.pick(30u64)
+    for _ in 0u64..extra {
+        let parent = random.pick(tree.cluster_count().to_u64()).to_u32()
+        let .Some(pb) = tree.cluster(parent) else { continue }
+        let px = pb.bounds.min_x + (random.pick(100u64).to_f64() / 100.0) * pb.bounds.width()
+        let py = pb.bounds.min_y + (random.pick(100u64).to_f64() / 100.0) * pb.bounds.height()
+        let cw = (random.pick(80u64) + 2u64).to_f64()
+        let ch = (random.pick(80u64) + 2u64).to_f64()
+        let hyd = match random.pick(5u64) {
+            0u64 => HydrationState.Unloaded,
+            1u64 => HydrationState.Summary,
+            _ => HydrationState.Hydrated,
+        }
+        let _ = tree.add_child(parent, Aabb64.new(px, py, px + cw, py + ch), 1u32, 1u32, hyd, 0xAABBCCFFu32)?
+    }
+
+    let n_buses = random.pick(8u64)
+    let cnt = tree.cluster_count().to_u64()
+    for _ in 0u64..n_buses {
+        let s = random.pick(cnt).to_u32()
+        let d = random.pick(cnt).to_u32()
+        let _ = tree.add_bus(BusProxy { src_cluster: s, dst_cluster: d, wire_count: 4u32, signal_bits: 1u32, width_hint: 1.0f32 })
+    }
+    tree.finalize()
+
+    let cx = random.int_span(-400i64, 400i64).to_f64()
+    let cy = random.int_span(-400i64, 400i64).to_f64()
+    let zoom = (random.pick(400u64) + 1u64).to_f64() * 0.02
+    let cam = Camera64.new(cx, cy, zoom, 1280.0, 720.0)
+    let frustum = cam.frustum()
+    let max_p = (random.pick(25u64) + n_roots).to_u32()
+    let expand_px = (random.pick(120u64) + 10u64).to_f64().to_f32()
+    let fade_px = (random.pick(60u64)).to_f64().to_f32()
+    let pol = LodPolicy.new(expand_px, fade_px, max_p)
+
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(32u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    compute_lod_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+
+    // 1. Hard budget enforcement.
+    assert items.len() <= max_p.to_u64()
+
+    // 2. Every emitted item is valid, finite, alpha in (0, 1], and intersects frustum.
+    for i in 0u64..items.len() {
+        let it = items[i]
+        assert it.alpha > 0.0f32 && it.alpha <= 1.0f32
+        assert std.f32.is_finite(it.local_bounds.min_x) && std.f32.is_finite(it.local_bounds.max_x)
+        let .Some(c) = tree.cluster(it.cluster_id) else { assert false; return }
+        assert frustum.intersects(c.bounds)
+    }
+
+    // 3. Every hydration request refers to a non-hydrated cluster.
+    for i in 0u64..hydrate.len() {
+        let .Some(c) = tree.cluster(hydrate[i]) else { assert false; return }
+        assert c.hydration != HydrationState.Hydrated
+    }
+
+    // 4. Frustum coverage soundness: every frustum-intersecting leaf has a covering item in the cut.
+    for id in 0u64..cnt {
+        let .Some(c) = tree.cluster(id.to_u32()) else { continue }
+        if c.is_leaf && frustum.intersects(c.bounds) {
+            assert is_covered_by_cut(tree, c.id, items)
+        }
+    }
+
+    // 5. Monotone zoom-in depth: doubling zoom with ample budget never coarsens any visible leaf.
+    let big_pol = LodPolicy.new(expand_px, 0.0, 256u32)
+    let items_lo: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let items_hi: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    compute_lod_cut(tree, cam, big_pol, mut items_lo, mut buses, mut hydrate)
+    let cam_hi = Camera64.new(cx, cy, zoom * 2.0, 1280.0, 720.0)
+    compute_lod_cut(tree, cam_hi, big_pol, mut items_hi, mut buses, mut hydrate)
+    let hi_frustum = cam_hi.frustum()
+    for id in 0u64..cnt {
+        let .Some(c) = tree.cluster(id.to_u32()) else { continue }
+        if c.is_leaf && hi_frustum.intersects(c.bounds) {
+            let depth_lo: u16 = 0u16
+            let found_lo = false
+            let cur = c.id
+            while cur != LOD_NIL {
+                if find_item(items_lo, cur) is .Some(it) {
+                    depth_lo = it.depth
+                    found_lo = true
+                    break
+                }
+                let .Some(cc) = tree.cluster(cur) else { break }
+                cur = cc.parent
+            }
+            let depth_hi: u16 = 0u16
+            let found_hi = false
+            cur = c.id
+            while cur != LOD_NIL {
+                if find_item(items_hi, cur) is .Some(it) {
+                    depth_hi = it.depth
+                    found_hi = true
+                    break
+                }
+                let .Some(cc) = tree.cluster(cur) else { break }
+                cur = cc.parent
+            }
+            assert found_lo && found_hi
+            assert depth_hi >= depth_lo
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_monotone_cut(
+    tree: LodTree,
+    cam: Camera64,
+    pol: LodPolicy,
+    mut items: Vec<LodRenderItem>,
+    mut hydrate: Vec<u32>,
+) -> MonotoneCutStats {
+    compute_lod_cut_monotone(tree, cam, pol, mut items, mut hydrate)
+}
+
+test "monotone error LOD tree enforces parent >= child error and skips subtrees in O(visited)" {
+    let tree = LodTree.new()
+    let root = tree.add_root(Aabb64.new(0.0, 0.0, 1000.0, 1000.0), 1000u32, 0u32, .Hydrated, 0x1111_11FFu32)
+    // Build 4 quadrants, each with 16 sub-clusters (69 total clusters).
+    for qy in 0u64..2u64 {
+        for qx in 0u64..2u64 {
+            let x0 = qx.to_f64() * 500.0
+            let y0 = qy.to_f64() * 500.0
+            let q = tree.add_child(root, Aabb64.new(x0, y0, x0 + 480.0, y0 + 480.0), 250u32, 0u32, .Hydrated, 0x2222_22FFu32)?
+            for sy in 0u64..4u64 {
+                for sx in 0u64..4u64 {
+                    let cx0 = x0 + sx.to_f64() * 110.0
+                    let cy0 = y0 + sy.to_f64() * 110.0
+                    let _leaf = tree.add_child(q, Aabb64.new(cx0, cy0, cx0 + 90.0, cy0 + 90.0), 10u32, 0u32, .Hydrated, 0x3333_33FFu32)?
+                }
+            }
+        }
+    }
+    // Give one deep leaf an explicit elevated self_error; finalize must propagate it monotonically to root!
+    assert tree.set_cluster_error(5u32, 600.0)
+    assert !tree.set_cluster_error(999u32, 10.0)
+    assert !tree.set_cluster_error(5u32, -1.0)
+    tree.finalize()
+
+    assert tree.cluster_self_error(5u32) == 600.0
+    assert tree.cluster_subtree_max_error(root) >= 1000.0
+    assert tree.cluster_parent_error(root) == std.f64.INFINITY
+
+    let n = tree.cluster_count()
+    for id in 0u32..n {
+        let .Some(c) = tree.cluster(id) else { continue }
+        if c.parent != LOD_NIL {
+            assert tree.cluster_subtree_max_error(c.parent) >= tree.cluster_subtree_max_error(id)
+            assert tree.cluster_parent_error(id) == tree.cluster_subtree_max_error(c.parent)
+        }
+    }
+
+    // Zoomed-out camera where root screen error (1000 * 0.02 = 20px) <= expand_px (48px):
+    // monotone early-out MUST visit ONLY 1 cluster (root) and prune all 68 descendants!
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(128u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let far_cam = Camera64.new(500.0, 500.0, 0.02, 1280.0f32, 720.0f32)
+    let pol = LodPolicy.new(48.0f32, 0.0f32, 64u32)
+    let st = zero_alloc_monotone_cut(tree, far_cam, pol, mut items, mut hydrate)
+    assert st.visited_clusters == 1u32
+    assert st.pruned_subtrees >= 1u32
+    assert st.emitted_items == 1u32
+    assert items[0].cluster_id == root
+}
+
+test "monotone LOD cut preserves full visibility coverage and parent >= child error under fuzzing" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let tree = LodTree.new()
+    let roots_n = random.uint_span(1, 3)
+    for _ in 0u64..roots_n {
+        let x = random.int_span(-300, 300).to_f64()
+        let y = random.int_span(-300, 300).to_f64()
+        let _r = tree.add_root(Aabb64.new(x, y, x + 200.0, y + 200.0), 10u32, 0u32, .Hydrated, 0xAAAA_AAFFu32)
+    }
+    let children_n = random.uint_span(8, 32)
+    for _ in 0u64..children_n {
+        let p = random.pick(tree.cluster_count().to_u64()).to_u32()
+        let .Some(pc) = tree.cluster(p) else { continue }
+        let dx = random.uint_span(0, 120).to_f64()
+        let dy = random.uint_span(0, 120).to_f64()
+        let sz = random.uint_span(10, 60).to_f64()
+        let hyd = if random.pick(5) == 0u64 { HydrationState.Unloaded } else { HydrationState.Hydrated }
+        let ch = tree.add_child(p, Aabb64.new(pc.bounds.min_x + dx, pc.bounds.min_y + dy, pc.bounds.min_x + dx + sz, pc.bounds.min_y + dy + sz), 2u32, 0u32, hyd, 0xBBBB_BBFFu32)?
+        let _ok = tree.set_cluster_error(ch, random.uint_span(1, 150).to_f64())
+    }
+    tree.finalize()
+
+    let cnt = tree.cluster_count()
+    for id in 0u32..cnt {
+        let .Some(c) = tree.cluster(id) else { continue }
+        if c.parent != LOD_NIL {
+            assert tree.cluster_subtree_max_error(c.parent) >= tree.cluster_subtree_max_error(id)
+        }
+    }
+
+    let cx = random.int_span(-400, 400).to_f64()
+    let cy = random.int_span(-400, 400).to_f64()
+    let zoom = random.uint_span(1, 500).to_f64() * 0.01
+    let cam = Camera64.new(cx, cy, zoom, 1280.0f32, 720.0f32)
+    let budget = random.uint_span(4, 32).to_u32()
+    let pol = LodPolicy.new(random.uint_span(16, 120).to_f32(), 0.0f32, budget)
+
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(64u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let st = zero_alloc_monotone_cut(tree, cam, pol, mut items, mut hydrate)
+    assert items.len() <= budget.to_u64()
+    assert st.emitted_items == items.len().to_u32()
+
+    // Every visible leaf must be covered by an emitted item in the monotone cut.
+    let frustum = cam.frustum()
+    for id in 0u32..cnt {
+        let .Some(c) = tree.cluster(id) else { continue }
+        if c.is_leaf && frustum.intersects(c.bounds) {
+            assert is_covered_by_cut(tree, id, items)
+        }
+    }
+}
+
+test "lod tree compact memory footprint <= 72 B/cluster with exact pre-allocation and 0-alloc cuts" {
+    let cap: u64 = 1365u64 // 1 + 4 + 16 + 64 + 256 + 1024 (6-level quadtree)
+    let tree = LodTree.with_capacity(cap)
+    let root = tree.add_root(Aabb64.new(0.0, 0.0, 4096.0, 4096.0), 1024u32, 0u32, .Hydrated, 0x112233FFu32)
+    let level: Vec<u32> = [root]
+    for _d in 0u64..5u64 {
+        let next: Vec<u32> = Vec.with_capacity<u32>(level.len() * 4u64)
+        for p in level {
+            let .Some(pc) = tree.cluster(p) else { assert false; return }
+            let hw = pc.bounds.width() * 0.5
+            let hh = pc.bounds.height() * 0.5
+            for qy in 0u64..2u64 {
+                for qx in 0u64..2u64 {
+                    let x0 = pc.bounds.min_x + qx.to_f64() * hw
+                    let y0 = pc.bounds.min_y + qy.to_f64() * hh
+                    let ch = tree.add_child(p, Aabb64.new(x0, y0, x0 + hw, y0 + hh), 1u32, 0u32, .Hydrated, 0x445566FFu32)?
+                    next.push(ch)
+                }
+            }
+        }
+        level = next
+    }
+    tree.finalize()
+    assert tree.cluster_count().to_u64() == cap
+    // Compact layout: 59 B SoA + 4 B child_ids + 8 B subtree_max_error = 71 B/cluster (down from 92 B).
+    let bytes = tree.approx_bytes()
+    assert bytes <= cap * 72u64
+    assert tree.cluster_parent_error(root) == std.f64.INFINITY
+
+    // Both `compute_lod_cut` (O(budget) fast path) and `compute_lod_cut_monotone` run with 0 heap allocs.
+    let cam = Camera64.new(2048.0, 2048.0, 0.5, 1280.0f32, 720.0f32)
+    let pol = LodPolicy.new(48.0f32, 16.0f32, 128u32)
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(128u64)
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(16u64)
+    let hydrate: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    zero_alloc_cut(tree, cam, pol, mut items, mut buses, mut hydrate)
+    assert items.len() > 0u64 && items.len() <= 128u64
+    // Deterministic ascending cluster_id order preserved by O(budget) fast path.
+    for i in 1u64..items.len() {
+        assert items[i - 1u64].cluster_id < items[i].cluster_id
+    }
+    let st = zero_alloc_monotone_cut(tree, cam, LodPolicy.new(48.0f32, 0.0f32, 128u32), mut items, mut hydrate)
+    assert st.emitted_items > 0u32 && st.visited_clusters < tree.cluster_count()
+}

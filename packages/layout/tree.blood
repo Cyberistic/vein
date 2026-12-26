@@ -1,0 +1,327 @@
+// O(n) Reingold-Tilford / Buchheim-Junger-Leipert tidy tree and forest layout.
+// Iterative (zero recursion) with variable node widths, heights, sibling/subtree/level gaps.
+
+priv const NO_NODE: u32 = 0xFFFF_FFFF
+
+priv struct TreeState {
+    priv children: Vec<Vec<u32>>
+    priv parent: Vec<u32>
+    priv left_sib: Vec<u32>
+    priv sib_idx: Vec<u32>
+    priv depth: Vec<u32>
+    priv widths: Vec<f32>
+    priv prelim: Vec<f32>
+    priv mod_val: Vec<f32>
+    priv thread: Vec<u32>
+    priv ancestor: Vec<u32>
+    priv change: Vec<f32>
+    priv shift: Vec<f32>
+}
+
+priv fn next_left(st: TreeState, v: u32) -> u32 {
+    let ch = st.children[v.to_u64()].view_of()
+    if ch.len() > 0 { ch[0] } else { st.thread[v.to_u64()] }
+}
+
+priv fn next_right(st: TreeState, v: u32) -> u32 {
+    let ch = st.children[v.to_u64()].view_of()
+    if ch.len() > 0 { ch[ch.len() - 1] } else { st.thread[v.to_u64()] }
+}
+
+priv fn move_subtree(mut st: TreeState, wl: u32, wr: u32, shift: f32) {
+    let r_idx = st.sib_idx[wr.to_u64()]
+    let l_idx = st.sib_idx[wl.to_u64()]
+    if r_idx <= l_idx { return }
+    let subtrees = (r_idx - l_idx).to_f32()
+    st.change[wr.to_u64()] -= shift / subtrees
+    st.shift[wr.to_u64()] += shift
+    st.change[wl.to_u64()] += shift / subtrees
+    st.prelim[wr.to_u64()] += shift
+    st.mod_val[wr.to_u64()] += shift
+}
+
+priv fn execute_shifts(mut st: TreeState, v: u32) {
+    let ch = st.children[v.to_u64()].view_of()
+    let shift = 0.0f32
+    let change = 0.0f32
+    let i = ch.len()
+    while i > 0 {
+        i -= 1
+        let w = ch[i].to_u64()
+        st.prelim[w] += shift
+        st.mod_val[w] += shift
+        change += st.change[w]
+        shift += st.shift[w] + change
+    }
+}
+
+priv fn pick_ancestor(st: TreeState, vil: u32, v: u32, default_anc: u32) -> u32 {
+    let anc = st.ancestor[vil.to_u64()]
+    if anc != NO_NODE && st.parent[anc.to_u64()] == st.parent[v.to_u64()] {
+        anc
+    } else {
+        default_anc
+    }
+}
+
+priv fn apportion(mut st: TreeState, v: u32, default_anc: u32, gap: f32) -> u32 {
+    let w = st.left_sib[v.to_u64()]
+    if w == NO_NODE { return default_anc }
+    let vir = v
+    let vor = v
+    let vil = w
+    let p = st.parent[v.to_u64()]
+    let vol = st.children[p.to_u64()][0]
+
+    let sir = st.mod_val[vir.to_u64()]
+    let sor = st.mod_val[vor.to_u64()]
+    let sil = st.mod_val[vil.to_u64()]
+    let sol = st.mod_val[vol.to_u64()]
+
+    let out_anc = default_anc
+    while next_right(st, vil) != NO_NODE && next_left(st, vir) != NO_NODE {
+        vil = next_right(st, vil)
+        vir = next_left(st, vir)
+        vol = next_left(st, vol)
+        vor = next_right(st, vor)
+        st.ancestor[vor.to_u64()] = v
+        let dist = 0.5f32 * st.widths[vil.to_u64()] + 0.5f32 * st.widths[vir.to_u64()] + gap
+        let shift = (st.prelim[vil.to_u64()] + sil) - (st.prelim[vir.to_u64()] + sir) + dist
+        if shift > 0.0f32 {
+            let anc = pick_ancestor(st, vil, v, out_anc)
+            move_subtree(mut st, anc, v, shift)
+            sir += shift
+            sor += shift
+        }
+        sil += st.mod_val[vil.to_u64()]
+        sir += st.mod_val[vir.to_u64()]
+        sol += st.mod_val[vol.to_u64()]
+        sor += st.mod_val[vor.to_u64()]
+    }
+
+    if next_right(st, vil) != NO_NODE && next_right(st, vor) == NO_NODE {
+        st.thread[vor.to_u64()] = next_right(st, vil)
+        st.mod_val[vor.to_u64()] += sil - sor
+    } else {
+        if next_left(st, vir) != NO_NODE && next_left(st, vol) == NO_NODE {
+            st.thread[vol.to_u64()] = next_left(st, vir)
+            st.mod_val[vol.to_u64()] += sir - sol
+        }
+        out_anc = v
+    }
+    out_anc
+}
+
+// Extract a deterministic spanning forest covering every node 0..n-1 exactly once.
+priv fn build_spanning_forest(n: u64, input: LayoutInput) -> (Vec<u32>, Vec<Vec<u32>>, Vec<u32>, Vec<u32>) {
+    let raw_adj: Vec<Vec<u32>> = []
+    for _ in 0..n { raw_adj.push([]) }
+    let in_deg = Vec.filled(n, 0u32)
+    for e in 0..input.src.len() {
+        let u = input.src[e]
+        let v = input.dst[e]
+        if u != v {
+            raw_adj[u.to_u64()].push(v)
+            in_deg[v.to_u64()] += 1u32
+        }
+    }
+
+    let visited = Vec.filled(n, false)
+    let roots: Vec<u32> = []
+    let children: Vec<Vec<u32>> = []
+    for _ in 0..n { children.push([]) }
+    let parent = Vec.filled(n, NO_NODE)
+    let depth = Vec.filled(n, 0u32)
+
+    // Pass 1: roots with in_deg == 0; Pass 2: remaining cycle components in node-ID order.
+    for pass in 0..2 {
+        for start in 0..n {
+            if visited[start] { continue }
+            if pass == 0 && in_deg[start] != 0u32 { continue }
+            roots.push(start.to_u32())
+            visited[start] = true
+            let queue: Vec<u32> = [start.to_u32()]
+            let head: u64 = 0
+            while head < queue.len() {
+                let u = queue[head]
+                head += 1
+                let du = depth[u.to_u64()]
+                for v in raw_adj[u.to_u64()] {
+                    let vi = v.to_u64()
+                    if !visited[vi] {
+                        visited[vi] = true
+                        parent[vi] = u
+                        depth[vi] = du + 1u32
+                        children[u.to_u64()].push(v)
+                        queue.push(v)
+                    }
+                }
+            }
+        }
+    }
+    (move roots, move children, move parent, move depth)
+}
+
+/// Run iterative O(n) Reingold-Tilford / Buchheim tidy layout on trees, forests, or general graphs.
+pub fn layout_tree(input: LayoutInput, cfg: TreeConfig) -> LayoutResult fails { LayoutError } {
+    validate_input(input)?
+    if !std.f32.is_finite(cfg.sibling_gap) || !std.f32.is_finite(cfg.subtree_gap)
+        || !std.f32.is_finite(cfg.level_gap)
+        || cfg.sibling_gap < 0.0f32 || cfg.subtree_gap < 0.0f32 || cfg.level_gap < 0.0f32 {
+        fail .InvalidConfig
+    }
+    let n = input.widths.len()
+    if n == 0 {
+        return LayoutResult.empty()
+    }
+
+    let forest = build_spanning_forest(n, input)
+    let roots = move forest.0
+    let children = move forest.1
+    let parent = move forest.2
+    let depth = move forest.3
+
+    let left_sib = Vec.filled(n, NO_NODE)
+    let sib_idx = Vec.filled(n, 0u32)
+    let ancestor: Vec<u32> = []
+    for i in 0..n { ancestor.push(i.to_u32()) }
+    for p in 0..n {
+        let ch = children[p].view_of()
+        for j in 0..ch.len() {
+            let c = ch[j].to_u64()
+            sib_idx[c] = j.to_u32()
+            if j > 0 { left_sib[c] = ch[j - 1] }
+        }
+    }
+
+    let st = TreeState {
+        children: move children,
+        parent: move parent,
+        left_sib: move left_sib,
+        sib_idx: move sib_idx,
+        depth: move depth,
+        widths: input.widths.clone(),
+        prelim: Vec.filled(n, 0.0f32),
+        mod_val: Vec.filled(n, 0.0f32),
+        thread: Vec.filled(n, NO_NODE),
+        ancestor: move ancestor,
+        change: Vec.filled(n, 0.0f32),
+        shift: Vec.filled(n, 0.0f32),
+    }
+
+    let contour_gap = std.f32.max(cfg.sibling_gap, cfg.subtree_gap)
+    let mid_arr = Vec.filled(n, 0.0f32)
+    let xs = Vec.filled(n, 0.0f32)
+    let cursor_x = 0.0f32
+
+    for root in roots {
+        // Iterative post-order traversal for exact Buchheim first_walk.
+        let order: Vec<u32> = []
+        let stack: Vec<u32> = [root]
+        while stack.len() > 0 {
+            if stack.try_pop() is .Some(u) {
+                order.push(u)
+                for c in st.children[u.to_u64()] {
+                    stack.push(c)
+                }
+            }
+        }
+        let idx = order.len()
+        while idx > 0 {
+            idx -= 1
+            let v = order[idx]
+            let ch = st.children[v.to_u64()].view_of()
+            if ch.len() > 0 {
+                let default_anc = ch[0]
+                for c in ch {
+                    let ci = c.to_u64()
+                    let ls = st.left_sib[ci]
+                    let c_has_kids = st.children[ci].len() > 0
+                    if ls != NO_NODE {
+                        let sep = 0.5f32 * st.widths[ls.to_u64()] + 0.5f32 * st.widths[ci] + cfg.sibling_gap
+                        st.prelim[ci] = st.prelim[ls.to_u64()] + sep
+                        if c_has_kids {
+                            st.mod_val[ci] = st.prelim[ci] - mid_arr[ci]
+                        }
+                    } else if c_has_kids {
+                        st.prelim[ci] = mid_arr[ci]
+                    }
+                    default_anc = apportion(mut st, c, default_anc, contour_gap)
+                }
+                execute_shifts(mut st, v)
+                mid_arr[v.to_u64()] = 0.5f32 * (st.prelim[ch[0].to_u64()] + st.prelim[ch[ch.len() - 1].to_u64()])
+            }
+        }
+        if st.children[root.to_u64()].len() > 0 {
+            st.prelim[root.to_u64()] = mid_arr[root.to_u64()]
+        }
+
+        // Iterative pre-order traversal for Buchheim second_walk.
+        let tree_nodes: Vec<u32> = []
+        let walk: Vec<(u32, f32)> = [(root, 0.0f32)]
+        let tree_min_x = 0.0f32
+        let tree_max_x = 0.0f32
+        let first_node = true
+        while walk.len() > 0 {
+            if walk.try_pop() is .Some(item) {
+                let u = item.0
+                let mod_sum = item.1
+                let ui = u.to_u64()
+                let cx = st.prelim[ui] + mod_sum
+                let x = cx - 0.5f32 * st.widths[ui]
+                xs[ui] = x
+                tree_nodes.push(u)
+                let rx = x + st.widths[ui]
+                if first_node {
+                    tree_min_x = x
+                    tree_max_x = rx
+                    first_node = false
+                } else {
+                    if x < tree_min_x { tree_min_x = x }
+                    if rx > tree_max_x { tree_max_x = rx }
+                }
+                let next_mod = mod_sum + st.mod_val[ui]
+                for c in st.children[ui] {
+                    walk.push((c, next_mod))
+                }
+            }
+        }
+
+        // Pack disjoint forest trees left-to-right separated by subtree_gap.
+        let dx = cursor_x - tree_min_x
+        for u in tree_nodes {
+            xs[u.to_u64()] += dx
+        }
+        cursor_x = (tree_max_x + dx) + cfg.subtree_gap
+    }
+
+    // Vertical placement by depth bands guaranteeing zero cross-level overlap.
+    let max_depth: u32 = 0
+    for i in 0..n {
+        if st.depth[i] > max_depth { max_depth = st.depth[i] }
+    }
+    let num_levels = (max_depth + 1u32).to_u64()
+    let band_h = Vec.filled(num_levels, 0.0f32)
+    for i in 0..n {
+        let d = st.depth[i].to_u64()
+        if input.heights[i] > band_h[d] { band_h[d] = input.heights[i] }
+    }
+    let y_top = Vec.filled(num_levels, 0.0f32)
+    for d in 1..num_levels {
+        y_top[d] = y_top[d - 1] + band_h[d - 1] + cfg.level_gap
+    }
+    let ys = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let d = st.depth[i].to_u64()
+        ys[i] = y_top[d] + 0.5f32 * (band_h[d] - input.heights[i])
+    }
+
+    finalize_result(
+        input.widths.view_of(),
+        input.heights.view_of(),
+        move xs,
+        move ys,
+        move st.depth,
+        0u32,
+    )
+}

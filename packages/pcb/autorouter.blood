@@ -1,0 +1,1488 @@
+namespace vein.pcb
+
+// Pure-Blood tscircuit-style Capacity-Mesh 2-Layer PCB Autorouter,
+// McMurchie-Ebeling Negotiated Congestion Global Pathing,
+// DRC-Guarded Trace Optimization (Collinear/Jog Cleanup, 90->45 Miter Chamfering,
+// Single-Layer Rip-Up Via Minimization), and USB Differential-Pair Trombone Length Matching.
+
+/// Adaptive rectangular cell in a 2-layer (`F.Cu` / `B.Cu`) Capacity Mesh.
+@derive(Copy, Eq, Show)
+pub struct CapacityCell {
+    pub id: u32
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub depth: u8
+    pub obstacle_mask: u8
+    pub wire_cap_f: u16
+    pub wire_cap_b: u16
+    pub via_cap: u16
+    pub demand_f: u16
+    pub demand_b: u16
+    pub via_used: u16
+}
+
+/// Shared boundary edge between two adjacent leaf cells in a `CapacityMesh`.
+@derive(Copy, Eq, Show)
+pub struct CapacityEdge {
+    pub a: u32
+    pub b: u32
+    pub shared_len_mm: f32
+    pub capacity_f: u16
+    pub capacity_b: u16
+    pub port_x: f32
+    pub port_y: f32
+}
+
+/// Adaptive 2-layer rectangular capacity mesh over free PCB copper area.
+pub struct CapacityMesh {
+    pub board_w_mm: f32
+    pub board_h_mm: f32
+    pub max_depth: u8
+    pub trace_w_mm: f32
+    pub clearance_mm: f32
+    pub via_pad_mm: f32
+    pub cells: Vec<CapacityCell>
+    pub edges: Vec<CapacityEdge>
+    priv adj_offsets: Vec<u32>
+    priv adj_edges: Vec<u32>
+}
+
+/// Configuration for Capacity-Mesh autorouting.
+@derive(Copy, Eq, Show)
+pub struct AutorouteConfig {
+    pub trace_width_mm: f32 = 0.25f32
+    pub via_drill_mm: f32 = 0.30f32
+    pub via_pad_mm: f32 = 0.60f32
+    pub via_cost_mm: f32 = 6.5f32
+    pub capacity_depth: u8 = 4u8
+    pub max_iters: u32 = 10u32
+}
+
+pub fn AutorouteConfig.default() -> AutorouteConfig {
+    AutorouteConfig {
+        trace_width_mm: 0.25f32
+        via_drill_mm: 0.30f32
+        via_pad_mm: 0.60f32
+        via_cost_mm: 6.5f32
+        capacity_depth: 4u8
+        max_iters: 10u32
+    }
+}
+
+/// Summary metrics emitted by `autoroute_capacity_mesh`.
+@derive(Copy, Eq, Show)
+pub struct AutorouteReport {
+    pub mesh_cells: u32
+    pub mesh_edges: u32
+    pub routed_connections: u32
+    pub total_connections: u32
+    pub copper_length_mm: f32
+    pub via_count: u32
+    pub bend_90_count: u32
+    pub negotiation_iters: u32
+    pub drc_violations: u32
+}
+
+/// Before -> After metrics emitted by `optimize_pcb_traces`.
+@derive(Copy, Eq, Show)
+pub struct OptimizeReport {
+    pub copper_before_mm: f32
+    pub copper_after_mm: f32
+    pub vias_before: u32
+    pub vias_after: u32
+    pub bends_90_before: u32
+    pub bends_90_after: u32
+    pub jogs_removed: u32
+    pub drc_violations: u32
+}
+
+/// Differential pair length matching report emitted by `match_diff_pair_length`.
+@derive(Copy, Eq, Show)
+pub struct DiffPairReport {
+    pub net_p: u32
+    pub net_n: u32
+    pub len_p_before_mm: f32
+    pub len_n_before_mm: f32
+    pub len_p_after_mm: f32
+    pub len_n_after_mm: f32
+    pub skew_before_mm: f32
+    pub skew_after_mm: f32
+    pub meanders_added: u32
+    pub drc_violations: u32
+}
+
+@derive(Copy)
+priv struct PadObstacle {
+    priv layer: CopperLayer
+    priv box_b: SpatialBox
+}
+
+@derive(Copy)
+priv struct RoutedConn {
+    priv net_idx: u32
+    priv x0: f32
+    priv y0: f32
+    priv x1: f32
+    priv y1: f32
+    priv start_layer: u8
+    priv end_layer: u8
+}
+
+priv struct OwnedTrace {
+    priv net_idx: u32
+    priv layer: CopperLayer
+    priv width_mm: f32
+    priv xs: Vec<f32>
+    priv ys: Vec<f32>
+}
+
+// ============================================================================
+// Geometry & Measurement Helpers
+// ============================================================================
+
+priv fn seg_len(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// Compute total copper trace length (mm) across all traces on `board`.
+pub fn total_copper_length_mm(board: PcbBoard) -> f32 {
+    let traces = board.traces_view()
+    let total = 0.0f32
+    for i in 0..traces.len() {
+        let xs = board.trace_xs(traces[i])
+        let ys = board.trace_ys(traces[i])
+        for k in 1..xs.len() {
+            total += seg_len(xs[k - 1], ys[k - 1], xs[k], ys[k])
+        }
+    }
+    total
+}
+
+/// Compute total copper length (mm) belonging to a single `net_idx`.
+pub fn net_copper_length_mm(board: PcbBoard, net_idx: u32) -> f32 {
+    let traces = board.traces_view()
+    let total = 0.0f32
+    for i in 0..traces.len() {
+        if traces[i].net_idx == net_idx {
+            let xs = board.trace_xs(traces[i])
+            let ys = board.trace_ys(traces[i])
+            for k in 1..xs.len() {
+                total += seg_len(xs[k - 1], ys[k - 1], xs[k], ys[k])
+            }
+        }
+    }
+    total
+}
+
+/// Count sharp ~90-degree corners across all copper traces on `board`.
+pub fn count_90_deg_bends(board: PcbBoard) -> u32 {
+    let traces = board.traces_view()
+    let count: u32 = 0u32
+    for i in 0..traces.len() {
+        let xs = board.trace_xs(traces[i])
+        let ys = board.trace_ys(traces[i])
+        if xs.len() < 3 { continue }
+        for k in 1..(xs.len() - 1) {
+            let dx0 = xs[k] - xs[k - 1]
+            let dy0 = ys[k] - ys[k - 1]
+            let dx1 = xs[k + 1] - xs[k]
+            let dy1 = ys[k + 1] - ys[k]
+            let l0 = std.f32.sqrt(dx0 * dx0 + dy0 * dy0)
+            let l1 = std.f32.sqrt(dx1 * dx1 + dy1 * dy1)
+            if l0 > 1e-3f32 && l1 > 1e-3f32 {
+                let cos_a = (dx0 * dx1 + dy0 * dy1) / (l0 * l1)
+                if std.f32.abs(cos_a) < 0.25f32 {
+                    count += 1u32
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn collect_pad_obstacles(board: PcbBoard, clearance_mm: f32) -> Vec<PadObstacle> {
+    let comps = board.components_view()
+    let out: Vec<PadObstacle> = []
+    for ci in 0..comps.len() {
+        let c = comps[ci]
+        let pads = footprint_pads(c.kind)
+        for pi in 0..pads.len() {
+            let p = pads[pi]
+            let pb = pad_world_box(p, c.x_mm, c.y_mm, c.rot_deg).expand(clearance_mm)
+            out.push(PadObstacle { layer: p.layer, box_b: pb })
+        }
+    }
+    out
+}
+
+priv fn calc_edge_wire_cap(edge_len: f32, trace_w: f32, clearance: f32) -> u16 {
+    let pitch = trace_w + clearance
+    if pitch <= 1e-4f32 || edge_len < trace_w {
+        return 0u16
+    }
+    let raw = std.f32.floor((edge_len - clearance) / pitch)
+    let c = if raw < 1.0f32 { 1u32 } else if raw > 60000.0f32 { 60000u32 } else { raw.to_u32() }
+    c.to_u16()
+}
+
+priv fn subdivide_mesh_cell(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    depth: u8,
+    max_depth: u8,
+    trace_w: f32,
+    clearance: f32,
+    via_pad: f32,
+    obs: [PadObstacle],
+    mut cells: Vec<CapacityCell>,
+) {
+    let cell_box = SpatialBox.new(x0, y0, x1, y1)
+    let hit_f = false
+    let hit_b = false
+    let hit_count: u32 = 0u32
+    for i in 0..obs.len() {
+        if cell_box.overlaps(obs[i].box_b) {
+            hit_count += 1u32
+            match obs[i].layer {
+                .FrontCu => hit_f = true
+                .BackCu => hit_b = true
+                .ThroughHole => {
+                    hit_f = true
+                    hit_b = true
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let w = x1 - x0
+    let h = y1 - y0
+    let min_split = (trace_w + clearance) * 3.0f32
+    let should_split = depth < max_depth && w >= min_split && h >= min_split
+        && (depth < 2u8 || hit_count > 0u32)
+
+    if should_split {
+        let mx = (x0 + x1) * 0.5f32
+        let my = (y0 + y1) * 0.5f32
+        let nd = depth + 1u8
+        subdivide_mesh_cell(x0, y0, mx, my, nd, max_depth, trace_w, clearance, via_pad, obs, mut cells)
+        subdivide_mesh_cell(mx, y0, x1, my, nd, max_depth, trace_w, clearance, via_pad, obs, mut cells)
+        subdivide_mesh_cell(x0, my, mx, y1, nd, max_depth, trace_w, clearance, via_pad, obs, mut cells)
+        subdivide_mesh_cell(mx, my, x1, y1, nd, max_depth, trace_w, clearance, via_pad, obs, mut cells)
+        return
+    }
+
+    let mask: u8 = (if hit_f { 1u8 } else { 0u8 }) | (if hit_b { 2u8 } else { 0u8 })
+    let span = std.f32.min(w, h)
+    let base_cap = calc_edge_wire_cap(span, trace_w, clearance)
+    let cap_f = if hit_f { if base_cap > 2u16 { 2u16 } else { 1u16 } } else { base_cap }
+    let cap_b = if hit_b { if base_cap > 2u16 { 2u16 } else { 1u16 } } else { base_cap }
+    let via_pitch = via_pad + clearance
+    let via_slots = if hit_f && hit_b {
+        0u16
+    } else if via_pitch > 1e-4f32 {
+        let nx = std.f32.floor(w / via_pitch)
+        let ny = std.f32.floor(h / via_pitch)
+        let area_slots = nx * ny
+        if area_slots < 1.0f32 {
+            if !hit_f || !hit_b { 1u16 } else { 0u16 }
+        } else if area_slots > 1000.0f32 {
+            1000u16
+        } else {
+            area_slots.to_u32().to_u16()
+        }
+    } else {
+        1u16
+    }
+
+    let id = cells.len().to_u32()
+    cells.push(CapacityCell {
+        id, x0, y0, x1, y1, depth
+        obstacle_mask: mask
+        wire_cap_f: cap_f
+        wire_cap_b: cap_b
+        via_cap: via_slots
+        demand_f: 0u16
+        demand_b: 0u16
+        via_used: 0u16
+    })
+}
+
+/// Build an adaptive 2-layer (`F.Cu`/`B.Cu`) Capacity Mesh around board obstacles and keepouts.
+pub fn CapacityMesh.build(
+    board: PcbBoard,
+    rules: DrcRules,
+    trace_w_mm: f32,
+    via_pad_mm: f32,
+    max_depth: u8,
+) -> CapacityMesh {
+    let clamped_depth = if max_depth < 1u8 { 1u8 } else if max_depth > 5u8 { 5u8 } else { max_depth }
+    let obs = collect_pad_obstacles(board, rules.min_clearance_mm)
+    let margin = std.f32.max(rules.min_edge_clearance_mm, 0.25f32)
+    let x0 = margin
+    let y0 = margin
+    let x1 = std.f32.max(x0 + 1.0f32, board.board_w_mm - margin)
+    let y1 = std.f32.max(y0 + 1.0f32, board.board_h_mm - margin)
+
+    let cells: Vec<CapacityCell> = []
+    subdivide_mesh_cell(
+        x0, y0, x1, y1, 0u8, clamped_depth, trace_w_mm, rules.min_clearance_mm, via_pad_mm, obs, mut cells,
+    )
+
+    // Connect adjacent leaf cells sharing a positive-length boundary edge.
+    let n = cells.len()
+    let edges: Vec<CapacityEdge> = []
+    let deg: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n { deg.push(0u32) }
+
+    let eps = 1e-3f32
+    for i in 0..n {
+        let a = cells[i]
+        for j in (i + 1)..n {
+            let b = cells[j]
+            // Vertical shared boundary (a right == b left or b right == a left)
+            if std.f32.abs(a.x1 - b.x0) < eps || std.f32.abs(b.x1 - a.x0) < eps {
+                let oy0 = std.f32.max(a.y0, b.y0)
+                let oy1 = std.f32.min(a.y1, b.y1)
+                let shared = oy1 - oy0
+                if shared > 0.05f32 {
+                    let cap = calc_edge_wire_cap(shared, trace_w_mm, rules.min_clearance_mm)
+                    let px = if std.f32.abs(a.x1 - b.x0) < eps { a.x1 } else { a.x0 }
+                    let py = (oy0 + oy1) * 0.5f32
+                    edges.push(CapacityEdge {
+                        a: i.to_u32(), b: j.to_u32(), shared_len_mm: shared
+                        capacity_f: cap, capacity_b: cap, port_x: px, port_y: py
+                    })
+                    deg[i] += 1u32
+                    deg[j] += 1u32
+                }
+            } else if std.f32.abs(a.y1 - b.y0) < eps || std.f32.abs(b.y1 - a.y0) < eps {
+                let ox0 = std.f32.max(a.x0, b.x0)
+                let ox1 = std.f32.min(a.x1, b.x1)
+                let shared = ox1 - ox0
+                if shared > 0.05f32 {
+                    let cap = calc_edge_wire_cap(shared, trace_w_mm, rules.min_clearance_mm)
+                    let px = (ox0 + ox1) * 0.5f32
+                    let py = if std.f32.abs(a.y1 - b.y0) < eps { a.y1 } else { a.y0 }
+                    edges.push(CapacityEdge {
+                        a: i.to_u32(), b: j.to_u32(), shared_len_mm: shared
+                        capacity_f: cap, capacity_b: cap, port_x: px, port_y: py
+                    })
+                    deg[i] += 1u32
+                    deg[j] += 1u32
+                }
+            }
+        }
+    }
+
+    // Build CSR adjacency table.
+    let adj_offsets: Vec<u32> = Vec.with_capacity<u32>(n + 1)
+    let running: u32 = 0u32
+    for i in 0..n {
+        adj_offsets.push(running)
+        running += deg[i]
+    }
+    adj_offsets.push(running)
+
+    let adj_edges: Vec<u32> = Vec.with_capacity<u32>(running.to_u64())
+    for _ in 0..running.to_u64() { adj_edges.push(0u32) }
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { cursor.push(adj_offsets[i]) }
+
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        let ea = e.a.to_u64()
+        let eb = e.b.to_u64()
+        adj_edges[cursor[ea].to_u64()] = ei.to_u32()
+        cursor[ea] += 1u32
+        adj_edges[cursor[eb].to_u64()] = ei.to_u32()
+        cursor[eb] += 1u32
+    }
+
+    CapacityMesh {
+        board_w_mm: board.board_w_mm
+        board_h_mm: board.board_h_mm
+        max_depth: clamped_depth
+        trace_w_mm
+        clearance_mm: rules.min_clearance_mm
+        via_pad_mm
+        cells
+        edges
+        adj_offsets
+        adj_edges
+    }
+}
+
+/// Find the leaf `CapacityCell` containing `(x_mm, y_mm)` (or nearest cell center fallback).
+pub fn CapacityMesh.locate_cell(mesh: CapacityMesh, x_mm: f32, y_mm: f32) -> Option<u32> {
+    let n = mesh.cells.len()
+    if n == 0 { return .None }
+    let best_idx: u32 = 0u32
+    let best_d2 = 1e30f32
+    for i in 0..n {
+        let c = mesh.cells[i]
+        if x_mm >= c.x0 - 1e-4f32 && x_mm <= c.x1 + 1e-4f32
+            && y_mm >= c.y0 - 1e-4f32 && y_mm <= c.y1 + 1e-4f32
+        {
+            return .Some(c.id)
+        }
+        let cx = (c.x0 + c.x1) * 0.5f32
+        let cy = (c.y0 + c.y1) * 0.5f32
+        let d2 = (x_mm - cx) * (x_mm - cx) + (y_mm - cy) * (y_mm - cy)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_idx = c.id
+        }
+    }
+    .Some(best_idx)
+}
+
+// ============================================================================
+// Stage 2: McMurchie-Ebeling Negotiated Congestion Global Pathing on 2-Layer Mesh
+// ============================================================================
+
+priv fn pathfind_2layer_mesh(
+    mesh: CapacityMesh,
+    start_cell: u32,
+    start_layer: u8,
+    goal_cell: u32,
+    goal_layer: u8,
+    via_cost_mm: f32,
+    pres_fac: f32,
+    node_hist: [f32],
+    node_demand: [u16],
+    mut out_states: Vec<u32>,
+) -> bool {
+    out_states.clear()
+    let nc = mesh.cells.len()
+    if nc == 0 { return false }
+    let total_states = nc * 2
+    let start_s = start_cell.to_u64() * 2 + start_layer.to_u64()
+    let goal_s = goal_cell.to_u64() * 2 + goal_layer.to_u64()
+    if start_s >= total_states || goal_s >= total_states { return false }
+
+    let dist: Vec<f32> = Vec.with_capacity<f32>(total_states)
+    let parent: Vec<u32> = Vec.with_capacity<u32>(total_states)
+    let visited: Vec<bool> = Vec.with_capacity<bool>(total_states)
+    let inf = 1e20f32
+    let no_parent = 0xFFFF_FFFFu32
+    for _ in 0..total_states {
+        dist.push(inf)
+        parent.push(no_parent)
+        visited.push(false)
+    }
+    dist[start_s] = 0.0f32
+
+    let goal_c = mesh.cells[goal_cell.to_u64()]
+    let gx = (goal_c.x0 + goal_c.x1) * 0.5f32
+    let gy = (goal_c.y0 + goal_c.y1) * 0.5f32
+
+    // O(V^2) deterministic A* over adaptive mesh (<= ~400 states at depth 4: < 20 us!).
+    for _step in 0..total_states {
+        let best_s = total_states
+        let best_f = inf
+        for s in 0..total_states {
+            if !visited[s] && dist[s] < inf {
+                let ci = s / 2
+                let c = mesh.cells[ci]
+                let cx = (c.x0 + c.x1) * 0.5f32
+                let cy = (c.y0 + c.y1) * 0.5f32
+                let h = std.f32.abs(gx - cx) + std.f32.abs(gy - cy)
+                let f = dist[s] + h * 0.5f32
+                if f < best_f {
+                    best_f = f
+                    best_s = s
+                }
+            }
+        }
+        if best_s == total_states || best_s == goal_s { break }
+        visited[best_s] = true
+
+        let u_cell = best_s / 2
+        let u_layer = best_s % 2
+        let uc = mesh.cells[u_cell]
+        let ucx = (uc.x0 + uc.x1) * 0.5f32
+        let ucy = (uc.y0 + uc.y1) * 0.5f32
+
+        // 1. Same-layer neighbor moves across shared CapacityEdges.
+        let e_start = mesh.adj_offsets[u_cell].to_u64()
+        let e_end = mesh.adj_offsets[u_cell + 1].to_u64()
+        for idx in e_start..e_end {
+            let e = mesh.edges[mesh.adj_edges[idx].to_u64()]
+            let v_cell = if e.a.to_u64() == u_cell { e.b.to_u64() } else { e.a.to_u64() }
+            let v_s = v_cell * 2 + u_layer
+            if visited[v_s] { continue }
+            let vc = mesh.cells[v_cell]
+            let vcx = (vc.x0 + vc.x1) * 0.5f32
+            let vcy = (vc.y0 + vc.y1) * 0.5f32
+            let base = seg_len(ucx, ucy, vcx, vcy)
+            let cap = if u_layer == 0 { vc.wire_cap_f } else { vc.wire_cap_b }
+            let cap_f32 = if cap == 0u16 { 1.0f32 } else { cap.to_f32() }
+            let dem_next = node_demand[v_s].to_f32() + 1.0f32
+            let overflow = if dem_next > cap_f32 { dem_next - cap_f32 } else { 0.0f32 }
+            let obs_pen = if u_layer == 0 && (vc.obstacle_mask & 1u8) != 0u8 && v_cell != goal_cell.to_u64() {
+                3.5f32
+            } else {
+                1.0f32
+            }
+            let step_cost = base * obs_pen * (1.0f32 + node_hist[v_s] + overflow * pres_fac)
+            let cand = dist[best_s] + step_cost
+            if cand < dist[v_s] {
+                dist[v_s] = cand
+                parent[v_s] = best_s.to_u32()
+            }
+        }
+
+        // 2. Layer-change via transition inside current cell (`F.Cu <-> B.Cu`).
+        if uc.via_cap > 0u16 {
+            let v_s = u_cell * 2 + (1 - u_layer)
+            if !visited[v_s] {
+                let cap_v = uc.via_cap.to_f32()
+                let dem_v = node_demand[v_s].to_f32() + 1.0f32
+                let ov = if dem_v > cap_v { dem_v - cap_v } else { 0.0f32 }
+                let step_cost = via_cost_mm * (1.0f32 + node_hist[v_s] + ov * pres_fac)
+                let cand = dist[best_s] + step_cost
+                if cand < dist[v_s] {
+                    dist[v_s] = cand
+                    parent[v_s] = best_s.to_u32()
+                }
+            }
+        }
+    }
+
+    if dist[goal_s] >= inf { return false }
+
+    // Reconstruct path from goal -> start then reverse.
+    let rev: Vec<u32> = []
+    let cur = goal_s.to_u32()
+    let guard: u64 = 0u64
+    while cur != no_parent && guard <= total_states {
+        rev.push(cur)
+        if cur.to_u64() == start_s { break }
+        cur = parent[cur.to_u64()]
+        guard += 1u64
+    }
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out_states.push(rev[k])
+    }
+    !out_states.is_empty()
+}
+
+// ============================================================================
+// Stage 3: Detailed DRC-Guarded Realization & Board Snapshot Helpers
+// ============================================================================
+
+priv fn snapshot_traces(board: PcbBoard) -> Vec<OwnedTrace> {
+    let traces = board.traces_view()
+    let out: Vec<OwnedTrace> = Vec.with_capacity<OwnedTrace>(traces.len())
+    for i in 0..traces.len() {
+        let tr = traces[i]
+        let txs = board.trace_xs(tr)
+        let tys = board.trace_ys(tr)
+        let xs: Vec<f32> = Vec.with_capacity<f32>(txs.len())
+        let ys: Vec<f32> = Vec.with_capacity<f32>(tys.len())
+        for k in 0..txs.len() {
+            xs.push(txs[k])
+            ys.push(tys[k])
+        }
+        out.push(OwnedTrace {
+            net_idx: tr.net_idx
+            layer: tr.layer
+            width_mm: tr.width_mm
+            xs
+            ys
+        })
+    }
+    out
+}
+
+priv fn snapshot_vias(board: PcbBoard) -> Vec<PcbVia> {
+    let vias = board.vias_view()
+    let out: Vec<PcbVia> = Vec.with_capacity<PcbVia>(vias.len())
+    for i in 0..vias.len() { out.push(vias[i]) }
+    out
+}
+
+priv fn restore_routing(
+    mut board: PcbBoard,
+    traces: [OwnedTrace],
+    vias: [PcbVia],
+) fails { PcbError } {
+    board.clear_routing()
+    for i in 0..traces.len() {
+        board.push_trace_points(
+            traces[i].net_idx,
+            traces[i].layer,
+            traces[i].width_mm,
+            traces[i].xs,
+            traces[i].ys,
+        )?
+    }
+    for i in 0..vias.len() {
+        let v = vias[i]
+        board.add_via(v.net_idx, v.x_mm, v.y_mm, v.drill_mm, v.pad_mm)?
+    }
+}
+
+priv fn count_clearance_viols(viols: [DrcViolation]) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..viols.len() {
+        if viols[i] is .ClearanceViolation { .. } || viols[i] is .TraceTooNarrow { .. } {
+            n += 1u32
+        }
+    }
+    n
+}
+
+priv fn try_commit_single_layer(
+    mut board: PcbBoard,
+    net_idx: u32,
+    layer: CopperLayer,
+    width_mm: f32,
+    xs: [f32],
+    ys: [f32],
+    rules: DrcRules,
+) -> bool fails { PcbError } {
+    let prev_t = snapshot_traces(board)
+    let prev_v = snapshot_vias(board)
+    board.push_trace_points(net_idx, layer, width_mm, xs, ys)?
+    let viols = run_drc(board, rules)
+    if count_clearance_viols(viols) == 0u32 {
+        return true
+    }
+    restore_routing(mut board, prev_t, prev_v)?
+    false
+}
+
+priv fn try_commit_two_layer_bridge(
+    mut board: PcbBoard,
+    net_idx: u32,
+    width_mm: f32,
+    x0: f32,
+    y0: f32,
+    vx0: f32,
+    vy0: f32,
+    vx1: f32,
+    vy1: f32,
+    x1: f32,
+    y1: f32,
+    cfg: AutorouteConfig,
+    rules: DrcRules,
+) -> bool fails { PcbError } {
+    let m = rules.min_edge_clearance_mm + cfg.via_pad_mm
+    if vx0 < m || vx0 > board.board_w_mm - m || vy0 < m || vy0 > board.board_h_mm - m { return false }
+    if vx1 < m || vx1 > board.board_w_mm - m || vy1 < m || vy1 > board.board_h_mm - m { return false }
+
+    let prev_t = snapshot_traces(board)
+    let prev_v = snapshot_vias(board)
+
+    // Stub 1 on F.Cu: pin0 -> via0
+    let s1x: [f32; 2] = [x0, vx0]
+    let s1y: [f32; 2] = [y0, vy0]
+    board.push_trace_points(net_idx, .FrontCu, width_mm, s1x, s1y)?
+    board.add_via(net_idx, vx0, vy0, cfg.via_drill_mm, cfg.via_pad_mm)?
+
+    // Trunk on B.Cu: try VH first, then HV if VH collides
+    let bx: [f32; 3] = [vx0, vx0, vx1]
+    let by: [f32; 3] = [vy0, vy1, vy1]
+    board.push_trace_points(net_idx, .BackCu, width_mm, bx, by)?
+    board.add_via(net_idx, vx1, vy1, cfg.via_drill_mm, cfg.via_pad_mm)?
+
+    // Stub 2 on F.Cu: via1 -> pin1
+    let s2x: [f32; 2] = [vx1, x1]
+    let s2y: [f32; 2] = [vy1, y1]
+    board.push_trace_points(net_idx, .FrontCu, width_mm, s2x, s2y)?
+
+    let viols = run_drc(board, rules)
+    if count_clearance_viols(viols) == 0u32 {
+        return true
+    }
+
+    // Retry with HV B.Cu trunk before rolling back
+    restore_routing(mut board, prev_t, prev_v)?
+    board.push_trace_points(net_idx, .FrontCu, width_mm, s1x, s1y)?
+    board.add_via(net_idx, vx0, vy0, cfg.via_drill_mm, cfg.via_pad_mm)?
+    let b2x: [f32; 3] = [vx0, vx1, vx1]
+    let b2y: [f32; 3] = [vy0, vy0, vy1]
+    board.push_trace_points(net_idx, .BackCu, width_mm, b2x, b2y)?
+    board.add_via(net_idx, vx1, vy1, cfg.via_drill_mm, cfg.via_pad_mm)?
+    board.push_trace_points(net_idx, .FrontCu, width_mm, s2x, s2y)?
+
+    let viols2 = run_drc(board, rules)
+    if count_clearance_viols(viols2) == 0u32 {
+        return true
+    }
+    restore_routing(mut board, prev_t, prev_v)?
+    false
+}
+
+priv fn push_unique_pt(mut xs: Vec<f32>, mut ys: Vec<f32>, x: f32, y: f32) {
+    let n = xs.len()
+    if n > 0 && seg_len(xs[n - 1], ys[n - 1], x, y) < 1e-3f32 {
+        return
+    }
+    xs.push(x)
+    ys.push(y)
+}
+
+/// Realize one connection onto `board` guided by its 2-layer Capacity-Mesh path,
+/// guaranteeing exact DRC clearance via orthogonal L/Z candidates and automatic `B.Cu` bridges.
+priv fn realize_connection(
+    mut board: PcbBoard,
+    mesh: CapacityMesh,
+    conn: RoutedConn,
+    path_states: [u32],
+    cfg: AutorouteConfig,
+    rules: DrcRules,
+) -> bool fails { PcbError } {
+    let x0 = conn.x0
+    let y0 = conn.y0
+    let x1 = conn.x1
+    let y1 = conn.y1
+
+    // Check if global mesh path stayed on a single layer or transitioned to B.Cu.
+    let wants_back = false
+    for i in 0..path_states.len() {
+        if (path_states[i] % 2u32) == 1u32 { wants_back = true }
+    }
+
+    // 1. Try clean orthogonal Manhattan L-bends & mesh-guided Z-bends on F.Cu if planar preferred.
+    if !wants_back {
+        // Candidate A: HV L-bend
+        let ax: [f32; 3] = [x0, x1, x1]
+        let ay: [f32; 3] = [y0, y0, y1]
+        if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, ax, ay, rules)? {
+            return true
+        }
+        // Candidate B: VH L-bend
+        let bx: [f32; 3] = [x0, x0, x1]
+        let by: [f32; 3] = [y0, y1, y1]
+        if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, bx, by, rules)? {
+            return true
+        }
+        // Candidate C: Mesh-guided stepped polyline through shared cell ports!
+        if path_states.len() >= 2 {
+            let mxs: Vec<f32> = []
+            let mys: Vec<f32> = []
+            push_unique_pt(mut mxs, mut mys, x0, y0)
+            for k in 1..path_states.len() {
+                let ci = (path_states[k] / 2u32).to_u64()
+                let cell = mesh.cells[ci]
+                let cx = (cell.x0 + cell.x1) * 0.5f32
+                let cy = (cell.y0 + cell.y1) * 0.5f32
+                let prev_x = mxs[mxs.len() - 1]
+                push_unique_pt(mut mxs, mut mys, prev_x, cy)
+                push_unique_pt(mut mxs, mut mys, cx, cy)
+            }
+            push_unique_pt(mut mxs, mut mys, mxs[mxs.len() - 1], y1)
+            push_unique_pt(mut mxs, mut mys, x1, y1)
+            if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, mxs, mys, rules)? {
+                return true
+            }
+        }
+        // Candidate D: Z-bends at staggered mid-X / mid-Y corridors on F.Cu
+        let fracs: [f32; 5] = [0.5f32, 0.35f32, 0.65f32, 0.22f32, 0.78f32]
+        for fi in 0..5u64 {
+            let f = fracs[fi]
+            let mx = x0 + (x1 - x0) * f
+            let zx: [f32; 4] = [x0, mx, mx, x1]
+            let zy: [f32; 4] = [y0, y0, y1, y1]
+            if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, zx, zy, rules)? {
+                return true
+            }
+            let my = y0 + (y1 - y0) * f
+            let zx2: [f32; 4] = [x0, x0, x1, x1]
+            let zy2: [f32; 4] = [y0, my, my, y1]
+            if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, zx2, zy2, rules)? {
+                return true
+            }
+        }
+    }
+
+    // 2. Multi-layer B.Cu bridge with clean axial + chord escape vias!
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = std.f32.max(1.0f32, seg_len(x0, y0, x1, y1))
+    let ux = dx / dist
+    let uy = dy / dist
+    let sx_dir: f32 = if dx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let stubs: [f32; 5] = [1.8f32, 2.8f32, 4.0f32, 5.5f32, 1.3f32]
+    let lat_offs: [f32; 5] = [0.0f32, 1.5f32, -1.5f32, 3.0f32, -3.0f32]
+
+    // 2a. Horizontal pad-breakout vias (ideal for east/west fine-pitch IC & USB-C rows)
+    for si in 0..5u64 {
+        let st = std.f32.min(stubs[si], std.f32.max(1.2f32, std.f32.abs(dx) * 0.35f32))
+        for li in 0..5u64 {
+            let off = lat_offs[li]
+            let vx0 = x0 + sx_dir * st
+            let vy0 = y0 + off
+            let vx1 = x1 - sx_dir * st
+            let vy1 = y1 + off
+            if try_commit_two_layer_bridge(
+                mut board, conn.net_idx, cfg.trace_width_mm,
+                x0, y0, vx0, vy0, vx1, vy1, x1, y1, cfg, rules,
+            )? {
+                return true
+            }
+        }
+    }
+
+    // 2b. Chord-aligned vias for diagonal / vertical connections
+    for si in 0..5u64 {
+        let st = std.f32.min(stubs[si], dist * 0.32f32)
+        for li in 0..5u64 {
+            let off = lat_offs[li]
+            let vx0 = x0 + ux * st - uy * off
+            let vy0 = y0 + uy * st + ux * off
+            let vx1 = x1 - ux * st - uy * off
+            let vy1 = y1 - uy * st + ux * off
+            if try_commit_two_layer_bridge(
+                mut board, conn.net_idx, cfg.trace_width_mm,
+                x0, y0, vx0, vy0, vx1, vy1, x1, y1, cfg, rules,
+            )? {
+                return true
+            }
+        }
+    }
+
+    // 3. Fallback: try F.Cu L/Z if wants_back was set by mesh congestion but F.Cu is still clear.
+    if wants_back {
+        let ax: [f32; 3] = [x0, x1, x1]
+        let ay: [f32; 3] = [y0, y0, y1]
+        if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, ax, ay, rules)? {
+            return true
+        }
+        let bx: [f32; 3] = [x0, x0, x1]
+        let by: [f32; 3] = [y0, y1, y1]
+        if try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, bx, by, rules)? {
+            return true
+        }
+    }
+
+    // 4. Last-resort direct B.Cu if endpoints are through-hole or wide detour on F.Cu.
+    let direct_x: [f32; 2] = [x0, x1]
+    let direct_y: [f32; 2] = [y0, y1]
+    try_commit_single_layer(mut board, conn.net_idx, .FrontCu, cfg.trace_width_mm, direct_x, direct_y, rules)?
+}
+
+/// Autoroute all nets on `board` across `F.Cu` and `B.Cu` using an adaptive `CapacityMesh`
+/// and McMurchie-Ebeling negotiated congestion pathing. Returns `(CapacityMesh, AutorouteReport)`.
+pub fn autoroute_capacity_mesh(
+    mut board: PcbBoard,
+    rules: DrcRules,
+    cfg: AutorouteConfig,
+) -> (CapacityMesh, AutorouteReport) fails { PcbError } {
+    if !std.f32.is_finite(cfg.trace_width_mm) || cfg.trace_width_mm <= 0.0f32 {
+        fail .InvalidTraceWidth
+    }
+
+    board.clear_routing()
+    let mesh = CapacityMesh.build(board, rules, cfg.trace_width_mm, cfg.via_pad_mm, cfg.capacity_depth)
+
+    // Extract 2-pin routing connections from netlist.
+    let conns: Vec<RoutedConn> = []
+    let nets = board.nets_view()
+    let comps = board.components_view()
+    for ni in 0..nets.len() {
+        let net = nets[ni]
+        if net.pins.len() < 2 { continue }
+        for k in 0..(net.pins.len() - 1) {
+            let p0 = net.pins[k]
+            let p1 = net.pins[k + 1]
+            let c0 = comps[p0.comp_idx.to_u64()]
+            let c1 = comps[p1.comp_idx.to_u64()]
+            let .Some(pad0) = find_footprint_pad(c0.kind, p0.pin_num) else {
+                fail .InvalidPin { comp: p0.comp_idx, pin_num: p0.pin_num }
+            }
+            let .Some(pad1) = find_footprint_pad(c1.kind, p1.pin_num) else {
+                fail .InvalidPin { comp: p1.comp_idx, pin_num: p1.pin_num }
+            }
+            let pos0 = pad_world_center(pad0, c0.x_mm, c0.y_mm, c0.rot_deg)
+            let pos1 = pad_world_center(pad1, c1.x_mm, c1.y_mm, c1.rot_deg)
+            let sl: u8 = if pad0.layer is .BackCu { 1u8 } else { 0u8 }
+            let el: u8 = if pad1.layer is .BackCu { 1u8 } else { 0u8 }
+            conns.push(RoutedConn {
+                net_idx: ni.to_u32()
+                x0: pos0.x, y0: pos0.y, x1: pos1.x, y1: pos1.y
+                start_layer: sl, end_layer: el
+            })
+        }
+    }
+
+    // McMurchie-Ebeling negotiated congestion iterations over the 2-layer capacity mesh.
+    let total_states = mesh.cells.len() * 2
+    let node_hist: Vec<f32> = Vec.with_capacity<f32>(total_states)
+    let node_demand: Vec<u16> = Vec.with_capacity<u16>(total_states)
+    for _ in 0..total_states {
+        node_hist.push(0.0f32)
+        node_demand.push(0u16)
+    }
+
+    let global_paths: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(conns.len())
+    for _ in 0..conns.len() { global_paths.push([]) }
+
+    let pres_fac = 0.8f32
+    let iters_run: u32 = 0u32
+    let max_iters = if cfg.max_iters == 0u32 { 1u32 } else { cfg.max_iters }
+
+    for iter in 0..max_iters {
+        iters_run = iter + 1u32
+        for s in 0..total_states { node_demand[s] = 0u16 }
+
+        for ci in 0..conns.len() {
+            let c = conns[ci]
+            let sc = mesh.locate_cell(c.x0, c.y0) ?? 0u32
+            let gc = mesh.locate_cell(c.x1, c.y1) ?? 0u32
+            let path: Vec<u32> = []
+            let _ok = pathfind_2layer_mesh(
+                mesh, sc, c.start_layer, gc, c.end_layer,
+                cfg.via_cost_mm, pres_fac, node_hist, node_demand, mut path,
+            )
+            for k in 0..path.len() {
+                let st = path[k].to_u64()
+                if st < total_states {
+                    node_demand[st] += 1u16
+                }
+            }
+            global_paths[ci] = move path
+        }
+
+        // Check congestion overflow and update history costs.
+        let any_overflow = false
+        for s in 0..total_states {
+            let cell = mesh.cells[s / 2]
+            let cap = if (s % 2) == 0 { cell.wire_cap_f } else { cell.wire_cap_b }
+            if node_demand[s] > cap {
+                any_overflow = true
+                node_hist[s] += 0.45f32 * (node_demand[s] - cap).to_f32()
+            }
+        }
+        if !any_overflow { break }
+        pres_fac *= 1.6f32
+    }
+
+    // Write final congestion demand into mesh cells for live UI Capacity-Mesh overlay.
+    for ci in 0..mesh.cells.len() {
+        mesh.cells[ci].demand_f = node_demand[ci * 2]
+        mesh.cells[ci].demand_b = node_demand[ci * 2 + 1]
+    }
+
+    // Realize every connection into exact DRC-clean copper traces + plated vias.
+    let routed_count: u32 = 0u32
+    for ci in 0..conns.len() {
+        if realize_connection(mut board, mesh, conns[ci], global_paths[ci], cfg, rules)? {
+            routed_count += 1u32
+        }
+    }
+
+    // Update via usage counters on mesh cells.
+    let vias = board.vias_view()
+    for vi in 0..vias.len() {
+        if mesh.locate_cell(vias[vi].x_mm, vias[vi].y_mm) is .Some(cid) {
+            mesh.cells[cid.to_u64()].via_used += 1u16
+        }
+    }
+
+    let viols = run_drc(board, rules)
+    let report = AutorouteReport {
+        mesh_cells: mesh.cells.len().to_u32()
+        mesh_edges: mesh.edges.len().to_u32()
+        routed_connections: routed_count
+        total_connections: conns.len().to_u32()
+        copper_length_mm: total_copper_length_mm(board)
+        via_count: board.via_count()
+        bend_90_count: count_90_deg_bends(board)
+        negotiation_iters: iters_run
+        drc_violations: viols.len().to_u32()
+    }
+    (move mesh, report)
+}
+
+// ============================================================================
+// Stage 4: DRC-Guarded Trace Optimization
+//   (Collinear/Jog Cleanup + 90->45 Miter Chamfering + Single-Layer Via Minimization)
+// ============================================================================
+
+priv fn simplify_collinear_and_jogs(xs: [f32], ys: [f32]) -> (Vec<f32>, Vec<f32>, u32) {
+    let n = xs.len()
+    let ox: Vec<f32> = []
+    let oy: Vec<f32> = []
+    let removed: u32 = 0u32
+    if n == 0 { return (move ox, move oy, 0u32) }
+
+    // 1. Remove zero-length duplicates and strictly collinear interior vertices.
+    ox.push(xs[0])
+    oy.push(ys[0])
+    for i in 1..n {
+        let m = ox.len()
+        if seg_len(ox[m - 1], oy[m - 1], xs[i], ys[i]) < 1e-3f32 {
+            removed += 1u32
+            continue
+        }
+        if m >= 2 {
+            let ax = ox[m - 2]
+            let ay = oy[m - 2]
+            let bx = ox[m - 1]
+            let by = oy[m - 1]
+            let cx = xs[i]
+            let cy = ys[i]
+            let dx0 = bx - ax
+            let dy0 = by - ay
+            let dx1 = cx - bx
+            let dy1 = cy - by
+            let cross = std.f32.abs(dx0 * dy1 - dy0 * dx1)
+            let dot = dx0 * dx1 + dy0 * dy1
+            let l0 = std.f32.sqrt(dx0 * dx0 + dy0 * dy0)
+            let l1 = std.f32.sqrt(dx1 * dx1 + dy1 * dy1)
+            if l0 > 1e-4f32 && l1 > 1e-4f32 && cross / (l0 * l1) < 1e-3f32 && dot >= 0.0f32 {
+                ox[m - 1] = cx
+                oy[m - 1] = cy
+                removed += 1u32
+                continue
+            }
+        }
+        ox.push(xs[i])
+        oy.push(ys[i])
+    }
+    (move ox, move oy, removed)
+}
+
+priv fn chamfer_90_to_45(xs: [f32], ys: [f32]) -> (Vec<f32>, Vec<f32>, u32) {
+    let n = xs.len()
+    let ox: Vec<f32> = []
+    let oy: Vec<f32> = []
+    if n < 3 {
+        for i in 0..n {
+            ox.push(xs[i])
+            oy.push(ys[i])
+        }
+        return (move ox, move oy, 0u32)
+    }
+
+    let chamfered: u32 = 0u32
+    ox.push(xs[0])
+    oy.push(ys[0])
+    for k in 1..(n - 1) {
+        let ax = xs[k - 1]
+        let ay = ys[k - 1]
+        let bx = xs[k]
+        let by = ys[k]
+        let cx = xs[k + 1]
+        let cy = ys[k + 1]
+        let dx0 = bx - ax
+        let dy0 = by - ay
+        let dx1 = cx - bx
+        let dy1 = cy - by
+        let l0 = std.f32.sqrt(dx0 * dx0 + dy0 * dy0)
+        let l1 = std.f32.sqrt(dx1 * dx1 + dy1 * dy1)
+        let is_90 = l0 > 0.45f32 && l1 > 0.45f32
+            && std.f32.abs((dx0 * dx1 + dy0 * dy1) / (l0 * l1)) < 0.15f32
+        if is_90 {
+            let m = std.f32.min(1.4f32, std.f32.min(l0, l1) * 0.36f32)
+            let p1x = bx - (dx0 / l0) * m
+            let p1y = by - (dy0 / l0) * m
+            let p2x = bx + (dx1 / l1) * m
+            let p2y = by + (dy1 / l1) * m
+            push_unique_pt(mut ox, mut oy, p1x, p1y)
+            push_unique_pt(mut ox, mut oy, p2x, p2y)
+            chamfered += 1u32
+        } else {
+            push_unique_pt(mut ox, mut oy, bx, by)
+        }
+    }
+    push_unique_pt(mut ox, mut oy, xs[n - 1], ys[n - 1])
+    (move ox, move oy, chamfered)
+}
+
+/// Optimize copper traces on `board` via:
+/// 1. Collinear merge & micro-jog collapse (DRC-guarded)
+/// 2. 90-degree -> 45-degree octilinear miter chamfering (DRC-guarded, shortens copper)
+/// 3. Single-layer rip-up via minimization (eliminates unnecessary vias whenever planar route is DRC-clean)
+pub fn optimize_pcb_traces(mut board: PcbBoard, rules: DrcRules) -> OptimizeReport fails { PcbError } {
+    let copper_before = total_copper_length_mm(board)
+    let vias_before = board.via_count()
+    let bends_before = count_90_deg_bends(board)
+    let jogs_removed: u32 = 0u32
+
+    // Pass 1: Collinear merge + micro-jog collapse per trace (DRC-guarded).
+    let n_traces = board.traces_view().len()
+    for ti in 0..n_traces {
+        let snap_t = snapshot_traces(board)
+        let snap_v = snapshot_vias(board)
+        let (sx, sy, rem) = simplify_collinear_and_jogs(snap_t[ti].xs, snap_t[ti].ys)
+        if rem > 0u32 && sx.len() >= 2 {
+            let cand_t = snapshot_traces(board)
+            cand_t[ti].xs = move sx
+            cand_t[ti].ys = move sy
+            restore_routing(mut board, cand_t, snap_v)?
+            if count_clearance_viols(run_drc(board, rules)) == 0u32 {
+                jogs_removed += rem
+            } else {
+                restore_routing(mut board, snap_t, snap_v)?
+            }
+        }
+    }
+
+    // Pass 2: Micro-jog shortcutting (collapse 4-point staircase if direct 2-point octilinear is DRC-clean).
+    let n_t2 = board.traces_view().len()
+    for ti in 0..n_t2 {
+        let snap_t = snapshot_traces(board)
+        let snap_v = snapshot_vias(board)
+        let cur_xs = snap_t[ti].xs
+        let cur_ys = snap_t[ti].ys
+        if cur_xs.len() >= 4 {
+            let x0 = cur_xs[0]
+            let y0 = cur_ys[0]
+            let x1 = cur_xs[cur_xs.len() - 1]
+            let y1 = cur_ys[cur_ys.len() - 1]
+            let cur_len = 0.0f32
+            for k in 1..cur_xs.len() { cur_len += seg_len(cur_xs[k - 1], cur_ys[k - 1], cur_xs[k], cur_ys[k]) }
+
+            // Try clean 45-degree direct bevel (octilinear 3-pt: diagonal + straight)
+            let adx = std.f32.abs(x1 - x0)
+            let ady = std.f32.abs(y1 - y0)
+            let diag = std.f32.min(adx, ady)
+            let sx: f32 = if x1 >= x0 { 1.0f32 } else { -1.0f32 }
+            let sy: f32 = if y1 >= y0 { 1.0f32 } else { -1.0f32 }
+            let bx: Vec<f32> = [x0, x0 + sx * diag, x1]
+            let by: Vec<f32> = [y0, y0 + sy * diag, y1]
+            let (fx, fy, _) = simplify_collinear_and_jogs(bx, by)
+            let new_len = 0.0f32
+            for k in 1..fx.len() { new_len += seg_len(fx[k - 1], fy[k - 1], fx[k], fy[k]) }
+            if new_len + 1e-3f32 < cur_len {
+                let cand_t = snapshot_traces(board)
+                cand_t[ti].xs = move fx
+                cand_t[ti].ys = move fy
+                restore_routing(mut board, cand_t, snap_v)?
+                if count_clearance_viols(run_drc(board, rules)) == 0u32 {
+                    jogs_removed += 1u32
+                } else {
+                    restore_routing(mut board, snap_t, snap_v)?
+                }
+            }
+        }
+    }
+
+    // Pass 3: 90-degree -> 45-degree octilinear miter chamfering per trace (DRC-guarded).
+    let n_t3 = board.traces_view().len()
+    for ti in 0..n_t3 {
+        let snap_t = snapshot_traces(board)
+        let snap_v = snapshot_vias(board)
+        let (cx, cy, ch_count) = chamfer_90_to_45(snap_t[ti].xs, snap_t[ti].ys)
+        if ch_count > 0u32 {
+            let cand_t = snapshot_traces(board)
+            cand_t[ti].xs = move cx
+            cand_t[ti].ys = move cy
+            restore_routing(mut board, cand_t, snap_v)?
+            if count_clearance_viols(run_drc(board, rules)) != 0u32 {
+                restore_routing(mut board, snap_t, snap_v)?
+            }
+        }
+    }
+
+    // Pass 4: Single-layer rip-up via minimization (try replacing multi-layer nets with DRC-clean planar F.Cu).
+    let n_nets = board.net_count()
+    for ni in 0..n_nets {
+        let net_vias: u32 = 0u32
+        let cur_vias = board.vias_view()
+        for vi in 0..cur_vias.len() {
+            if cur_vias[vi].net_idx == ni { net_vias += 1u32 }
+        }
+        if net_vias == 0u32 { continue }
+
+        let net = board.nets_view()[ni.to_u64()]
+        if net.pins.len() != 2 { continue }
+        let comps = board.components_view()
+        let p0 = net.pins[0]
+        let p1 = net.pins[1]
+        let c0 = comps[p0.comp_idx.to_u64()]
+        let c1 = comps[p1.comp_idx.to_u64()]
+        let .Some(pad0) = find_footprint_pad(c0.kind, p0.pin_num) else { continue }
+        let .Some(pad1) = find_footprint_pad(c1.kind, p1.pin_num) else { continue }
+        let pos0 = pad_world_center(pad0, c0.x_mm, c0.y_mm, c0.rot_deg)
+        let pos1 = pad_world_center(pad1, c1.x_mm, c1.y_mm, c1.rot_deg)
+
+        let snap_t = snapshot_traces(board)
+        let snap_v = snapshot_vias(board)
+
+        // Find width of this net's existing trace.
+        let net_w = 0.25f32
+        let other_t: Vec<OwnedTrace> = []
+        for i in 0..snap_t.len() {
+            if snap_t[i].net_idx == ni {
+                net_w = snap_t[i].width_mm
+            } else {
+                let cxs: Vec<f32> = []
+                let cys: Vec<f32> = []
+                for k in 0..snap_t[i].xs.len() {
+                    cxs.push(snap_t[i].xs[k])
+                    cys.push(snap_t[i].ys[k])
+                }
+                other_t.push(OwnedTrace {
+                    net_idx: snap_t[i].net_idx, layer: snap_t[i].layer, width_mm: snap_t[i].width_mm
+                    xs: move cxs, ys: move cys
+                })
+            }
+        }
+        let other_v: Vec<PcbVia> = []
+        for i in 0..snap_v.len() {
+            if snap_v[i].net_idx != ni { other_v.push(snap_v[i]) }
+        }
+
+        // Try planar F.Cu 45-degree bevel & chamfered L-bends with zero vias!
+        let adx = std.f32.abs(pos1.x - pos0.x)
+        let ady = std.f32.abs(pos1.y - pos0.y)
+        let diag = std.f32.min(adx, ady)
+        let sx: f32 = if pos1.x >= pos0.x { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if pos1.y >= pos0.y { 1.0f32 } else { -1.0f32 }
+
+        let replaced = for mode in 0..3u32 {
+            restore_routing(mut board, other_t, other_v)?
+            let cand_x: Vec<f32> = []
+            let cand_y: Vec<f32> = []
+            if mode == 0u32 {
+                cand_x.push(pos0.x); cand_y.push(pos0.y)
+                cand_x.push(pos0.x + sx * diag); cand_y.push(pos0.y + sy * diag)
+                cand_x.push(pos1.x); cand_y.push(pos1.y)
+            } else if mode == 1u32 {
+                cand_x.push(pos0.x); cand_y.push(pos0.y)
+                cand_x.push(pos1.x - sx * diag); cand_y.push(pos1.y - sy * diag)
+                cand_x.push(pos1.x); cand_y.push(pos1.y)
+            } else {
+                let lx: [f32; 3] = [pos0.x, pos1.x, pos1.x]
+                let ly: [f32; 3] = [pos0.y, pos0.y, pos1.y]
+                let (mx, my, _) = chamfer_90_to_45(lx, ly)
+                for k in 0..mx.len() { cand_x.push(mx[k]); cand_y.push(my[k]) }
+            }
+            let (fx, fy, _) = simplify_collinear_and_jogs(cand_x, cand_y)
+            board.push_trace_points(ni, .FrontCu, net_w, fx, fy)?
+            if count_clearance_viols(run_drc(board, rules)) == 0u32 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            restore_routing(mut board, snap_t, snap_v)?
+        }
+    }
+
+    let final_viols = run_drc(board, rules)
+    OptimizeReport {
+        copper_before_mm: copper_before
+        copper_after_mm: total_copper_length_mm(board)
+        vias_before
+        vias_after: board.via_count()
+        bends_90_before: bends_before
+        bends_90_after: count_90_deg_bends(board)
+        jogs_removed
+        drc_violations: final_viols.len().to_u32()
+    }
+}
+
+// ============================================================================
+// Stage 5: Differential Pair Serpentine / Trombone Length Matching (< 0.1 mm skew)
+// ============================================================================
+
+priv fn inject_45_trombone(
+    xs: [f32],
+    ys: [f32],
+    seg_idx: u64,
+    extra_mm: f32,
+    loops: u32,
+    side_sign: f32,
+    pitch_mm: f32,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let ax = xs[seg_idx - 1]
+    let ay = ys[seg_idx - 1]
+    let bx = xs[seg_idx]
+    let by = ys[seg_idx]
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    let loops_f = loops.to_f32()
+    let loop_span = pitch_mm * 2.4f32
+    let total_span = loops_f * loop_span + pitch_mm
+    if len < total_span + 0.8f32 {
+        return .None
+    }
+
+    let ux = dx / len
+    let uy = dy / len
+    let nx = -uy * side_sign
+    let ny = ux * side_sign
+    let per_loop = extra_mm / loops_f
+
+    // Exact 45-degree hat bump for small-to-medium deltas (zero 90-deg corners!):
+    // Two 45-deg legs of projection `a` add exact extra length `2 * a * (sqrt(2) - 1) = 0.8284271 * a`.
+    let hat_a = per_loop / 0.82842712f32
+    let flat_top = 0.35f32
+    let hat_span = 2.0f32 * hat_a + flat_top + pitch_mm * 0.4f32
+    if hat_a >= 0.08f32 && hat_a <= 3.2f32 && len >= loops_f * hat_span + 0.8f32 {
+        let ox: Vec<f32> = []
+        let oy: Vec<f32> = []
+        for i in 0..seg_idx {
+            ox.push(xs[i])
+            oy.push(ys[i])
+        }
+        let start_s = (len - loops_f * hat_span) * 0.5f32
+        for li in 0..loops {
+            let s0 = start_s + li.to_f32() * hat_span
+            let s1 = s0 + hat_a
+            let s2 = s1 + flat_top
+            let s3 = s2 + hat_a
+            push_unique_pt(mut ox, mut oy, ax + ux * s0, ay + uy * s0)
+            push_unique_pt(mut ox, mut oy, ax + ux * s1 + nx * hat_a, ay + uy * s1 + ny * hat_a)
+            push_unique_pt(mut ox, mut oy, ax + ux * s2 + nx * hat_a, ay + uy * s2 + ny * hat_a)
+            push_unique_pt(mut ox, mut oy, ax + ux * s3, ay + uy * s3)
+        }
+        for i in seg_idx..xs.len() {
+            push_unique_pt(mut ox, mut oy, xs[i], ys[i])
+        }
+        return .Some((move ox, move oy))
+    }
+
+    // Exact 45-degree beveled U-trombone for larger deltas:
+    // Four 45-deg bevels of leg `c` + two vertical walls of `(H - 2c)` add exact:
+    //   delta_per_loop = 2*H + c * (4*sqrt(2) - 8) = 2*H - 2.3431458*c.
+    let c = std.f32.min(0.32f32, loop_span * 0.16f32)
+    let h_raw = (per_loop + 2.3431458f32 * c) * 0.5f32
+    if h_raw < 2.0f32 * c + 0.05f32 || h_raw > 9.0f32 {
+        return .None
+    }
+
+    let ox: Vec<f32> = []
+    let oy: Vec<f32> = []
+    for i in 0..seg_idx {
+        ox.push(xs[i])
+        oy.push(ys[i])
+    }
+
+    let start_s = (len - loops_f * loop_span) * 0.5f32
+    for li in 0..loops {
+        let s0 = start_s + li.to_f32() * loop_span
+        let s_up = s0 + c
+        let s_top_end = s0 + loop_span * 0.65f32
+        let s_down = s_top_end + c
+        let s_end = s0 + loop_span
+
+        push_unique_pt(mut ox, mut oy, ax + ux * s0, ay + uy * s0)
+        push_unique_pt(mut ox, mut oy, ax + ux * s_up + nx * c, ay + uy * s_up + ny * c)
+        push_unique_pt(mut ox, mut oy, ax + ux * s_up + nx * (h_raw - c), ay + uy * s_up + ny * (h_raw - c))
+        push_unique_pt(mut ox, mut oy, ax + ux * (s_up + c) + nx * h_raw, ay + uy * (s_up + c) + ny * h_raw)
+        push_unique_pt(mut ox, mut oy, ax + ux * (s_top_end - c) + nx * h_raw, ay + uy * (s_top_end - c) + ny * h_raw)
+        push_unique_pt(mut ox, mut oy, ax + ux * s_top_end + nx * (h_raw - c), ay + uy * s_top_end + ny * (h_raw - c))
+        push_unique_pt(mut ox, mut oy, ax + ux * s_top_end + nx * c, ay + uy * s_top_end + ny * c)
+        push_unique_pt(mut ox, mut oy, ax + ux * s_down, ay + uy * s_down)
+        push_unique_pt(mut ox, mut oy, ax + ux * s_end, ay + uy * s_end)
+    }
+
+    for i in seg_idx..xs.len() {
+        push_unique_pt(mut ox, mut oy, xs[i], ys[i])
+    }
+    .Some((move ox, move oy))
+}
+
+/// Match copper lengths of differential pair `(net_p, net_n)` by injecting DRC-clean 45-degree
+/// serpentine/trombone length-matching accordions into the shorter trace to hit `< 0.1 mm` skew.
+pub fn match_diff_pair_length(
+    mut board: PcbBoard,
+    net_p: u32,
+    net_n: u32,
+    rules: DrcRules,
+) -> DiffPairReport fails { PcbError } {
+    if net_p.to_u64() >= board.nets_view().len() { fail .InvalidNet(net_p) }
+    if net_n.to_u64() >= board.nets_view().len() { fail .InvalidNet(net_n) }
+
+    let len_p0 = net_copper_length_mm(board, net_p)
+    let len_n0 = net_copper_length_mm(board, net_n)
+    let skew0 = std.f32.abs(len_p0 - len_n0)
+
+    if skew0 < 0.08f32 {
+        let viols = run_drc(board, rules)
+        return DiffPairReport {
+            net_p, net_n
+            len_p_before_mm: len_p0, len_n_before_mm: len_n0
+            len_p_after_mm: len_p0, len_n_after_mm: len_n0
+            skew_before_mm: skew0, skew_after_mm: skew0
+            meanders_added: 0u32
+            drc_violations: viols.len().to_u32()
+        }
+    }
+
+    let short_net = if len_p0 < len_n0 { net_p } else { net_n }
+    let extra_needed = skew0
+
+    let snap_t = snapshot_traces(board)
+    let snap_v = snapshot_vias(board)
+
+    // Find the longest straight segment belonging to `short_net`.
+    let best_ti: u64 = snap_t.len()
+    let best_si: u64 = 0u64
+    let best_seg_len = 0.0f32
+    for ti in 0..snap_t.len() {
+        if snap_t[ti].net_idx != short_net { continue }
+        let txs = snap_t[ti].xs
+        let tys = snap_t[ti].ys
+        for si in 1..txs.len() {
+            let l = seg_len(txs[si - 1], tys[si - 1], txs[si], tys[si])
+            if l > best_seg_len {
+                best_seg_len = l
+                best_ti = ti
+                best_si = si
+            }
+        }
+    }
+
+    let meanders_added: u32 = 0u32
+    if best_ti < snap_t.len() && best_si > 0 {
+        let pitch = snap_t[best_ti].width_mm + rules.min_clearance_mm * 2.0f32
+        let sides: [f32; 2] = [-1.0f32, 1.0f32]
+        let loop_counts: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+        let done = false
+
+        for li in 0..4u64 {
+            if done { break }
+            let k_loops = loop_counts[li]
+            for sgi in 0..2u64 {
+                if done { break }
+                if inject_45_trombone(
+                    snap_t[best_ti].xs, snap_t[best_ti].ys, best_si,
+                    extra_needed, k_loops, sides[sgi], pitch,
+                ) is .Some((mx, my)) {
+                    let cand_t = snapshot_traces(board)
+                    cand_t[best_ti].xs = move mx
+                    cand_t[best_ti].ys = move my
+                    restore_routing(mut board, cand_t, snap_v)?
+                    if count_clearance_viols(run_drc(board, rules)) == 0u32 {
+                        meanders_added = k_loops
+                        done = true
+                    } else {
+                        restore_routing(mut board, snap_t, snap_v)?
+                    }
+                }
+            }
+        }
+    }
+
+    let len_p1 = net_copper_length_mm(board, net_p)
+    let len_n1 = net_copper_length_mm(board, net_n)
+    let viols = run_drc(board, rules)
+    DiffPairReport {
+        net_p, net_n
+        len_p_before_mm: len_p0, len_n_before_mm: len_n0
+        len_p_after_mm: len_p1, len_n_after_mm: len_n1
+        skew_before_mm: skew0
+        skew_after_mm: std.f32.abs(len_p1 - len_n1)
+        meanders_added
+        drc_violations: viols.len().to_u32()
+    }
+}

@@ -1,0 +1,243 @@
+// Deterministic multiplayer crowd simulator driving 2,000+ concurrent virtual editors
+// over vein_crdt (Hlc, MoveTree) and vein_sync (ViewportCoverage, SyncEnvelope, ReplicaState).
+
+/// GPU-uploadable 32-byte simulated editor cursor record.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SimCursor {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub color_rgba: u32
+    pub editor_id: u32
+    pub target_node: u32
+    pub activity: u32
+}
+
+/// Thousands-of-editors deterministic collaborative board simulator.
+pub struct CrowdSim {
+    priv cursors: Vec<SimCursor>
+    priv rng_state: u64
+    priv board_w: f32
+    priv board_h: f32
+    priv node_count: u32
+    priv tick: u64
+    priv total_op_count: u64
+    priv elapsed_s: f64
+    priv replica: vein.sync.ReplicaState
+    priv coverage: vein.sync.ViewportCoverage
+}
+
+priv fn palette_color(idx: u64) -> u32 {
+    match idx % 6u64 {
+        0u64 => 0xE63946FFu32 // arterial crimson
+        1u64 => 0xFF6B6BFFu32 // coral pulse
+        2u64 => 0xF4A261FFu32 // amber plasma
+        3u64 => 0xE9C46AFFu32 // gold spark
+        4u64 => 0x4CC9F0FFu32 // cyan probe
+        _ => 0xB5179EFFu32    // violet synapse
+    }
+}
+
+priv fn rand_unit_f32(state: u64) -> (u64, f32) {
+    let next = xorshift64_step(state)
+    let f = ((next & 0x00FF_FFFFu64).to_f64() / 16777215.0).to_f32()
+    (next, f)
+}
+
+/// Construct a deterministic `CrowdSim` with `editor_count` virtual editors and `node_count` shared nodes.
+pub fn CrowdSim.new(editor_count: u32, node_count: u32, seed: u64) -> CrowdSim {
+    let n_ed = editor_count.to_u64()
+    let n_nodes = if node_count > 1u32 { node_count } else { 2u32 }
+    let bw = 4096.0f32
+    let bh = 4096.0f32
+    let rng = xorshift64_step(seed)
+
+    let cursors: Vec<SimCursor> = Vec.with_capacity<SimCursor>(n_ed)
+    for i in 0u64..n_ed {
+        let (r1, ux) = rand_unit_f32(rng)
+        let (r2, uy) = rand_unit_f32(r1)
+        let (r3, uvx) = rand_unit_f32(r2)
+        let (r4, uvy) = rand_unit_f32(r3)
+        rng = r4
+        let target = ((r4 % n_nodes.to_u64()) + 1u64).to_u32()
+        cursors.push(SimCursor {
+            x: ux * bw,
+            y: uy * bh,
+            vx: (uvx - 0.5f32) * 320.0f32,
+            vy: (uvy - 0.5f32) * 320.0f32,
+            color_rgba: palette_color(i),
+            editor_id: i.to_u32(),
+            target_node: target,
+            activity: 0u32,
+        })
+    }
+
+    let levels: [u8; 3] = [8u8, 10u8, 12u8]
+    let bounds = Aabb64.new(0.0, 0.0, bw.to_f64(), bh.to_f64())
+    let coverage = (try vein.sync.plan_viewport(bounds, 10.0, levels, 64u32, 1u32)).ok()
+        ?? vein.sync.ViewportCoverage { level: 8u8, cells: [], key_hash: 0u64 }
+
+    // Seed initial board hierarchy under Kleppmann ROOT.
+    let replica = vein.sync.ReplicaState.new(1u32)
+    let init_cell = vein.sync.cell_of(0.0, 0.0, coverage.level)
+    for nid in 1u64..=n_nodes.to_u64() {
+        let m = MoveOp.new(Hlc.zero(1u32), nid.to_u32(), ROOT, 0u64)
+        let _ = replica.emit_local(init_cell, 1u64, vein.sync.SyncOp.MoveParent(m))
+    }
+
+    CrowdSim {
+        cursors,
+        rng_state: rng,
+        board_w: bw,
+        board_h: bh,
+        node_count: n_nodes,
+        tick: 0u64,
+        total_op_count: 0u64,
+        elapsed_s: 0.0,
+        replica,
+        coverage,
+    }
+}
+
+/// Zero-heap-allocation cursor kinematics step advancing all `SimCursor` positions smoothly.
+pub fn CrowdSim.step_cursors(mut sim: CrowdSim, dt_s: f32) {
+    let dt = if std.f32.is_finite(dt_s) && dt_s > 0.0f32 {
+        std.f32.min(dt_s, 0.1f32)
+    } else {
+        0.0f32
+    }
+    let bw = sim.board_w
+    let bh = sim.board_h
+    let n = sim.cursors.len()
+    let rng = sim.rng_state
+
+    for i in 0u64..n {
+        let c = sim.cursors[i]
+        let nx = c.x + c.vx * dt
+        let ny = c.y + c.vy * dt
+        let nvx = c.vx
+        let nvy = c.vy
+
+        if nx < 0.0f32 {
+            nx = 0.0f32
+            nvx = std.f32.abs(nvx)
+        } else if nx > bw {
+            nx = bw
+            nvx = -std.f32.abs(nvx)
+        }
+        if ny < 0.0f32 {
+            ny = 0.0f32
+            nvy = std.f32.abs(nvy)
+        } else if ny > bh {
+            ny = bh
+            nvy = -std.f32.abs(nvy)
+        }
+
+        // Periodic smooth steering perturbation with zero allocations.
+        rng = xorshift64_step(rng)
+        let act = c.activity
+        let target = c.target_node
+        if (rng & 31u64) == 0u64 {
+            let steer_x = (((rng >> 8u64) & 255u64).to_f64() / 255.0 - 0.5).to_f32() * 60.0f32
+            let steer_y = (((rng >> 16u64) & 255u64).to_f64() / 255.0 - 0.5).to_f32() * 60.0f32
+            nvx = std.f32.clamp(nvx + steer_x, -260.0f32, 260.0f32)
+            nvy = std.f32.clamp(nvy + steer_y, -260.0f32, 260.0f32)
+            target = ((rng % sim.node_count.to_u64()) + 1u64).to_u32()
+            act += 1u32
+        }
+
+        sim.cursors[i] = SimCursor {
+            x: nx,
+            y: ny,
+            vx: nvx,
+            vy: nvy,
+            color_rgba: c.color_rgba,
+            editor_id: c.editor_id,
+            target_node: target,
+            activity: act,
+        }
+    }
+    sim.rng_state = rng
+}
+
+/// Advance cursor kinematics and emit a deterministic batch of concurrent CRDT operations
+/// (node moves, property writes, and Kleppmann MoveTree reparents). Returns ops emitted this step.
+pub fn CrowdSim.step(mut sim: CrowdSim, dt_s: f32) -> u32 {
+    sim.step_cursors(dt_s)
+    let dt = if std.f32.is_finite(dt_s) && dt_s > 0.0f32 {
+        std.f32.min(dt_s, 0.1f32)
+    } else {
+        0.016f32
+    }
+    sim.tick += 1u64
+    sim.elapsed_s += dt.to_f64()
+
+    let n = sim.cursors.len()
+    if n == 0u64 {
+        return 0u32
+    }
+
+    // Emit a bounded deterministic wave of concurrent ops across active editors each frame.
+    let batch = if n < 16u64 { n } else { 16u64 }
+    let now_ms = 1000u64 + sim.tick * 16u64
+    let emitted: u32 = 0u32
+    for k in 0u64..batch {
+        sim.rng_state = xorshift64_step(sim.rng_state)
+        let ed_idx = (sim.rng_state + k) % n
+        let c = sim.cursors[ed_idx]
+        let cell = vein.sync.cell_of(c.x.to_f64(), c.y.to_f64(), sim.coverage.level)
+        let kind = (sim.rng_state >> 4u64) % 3u64
+        let op = if kind == 0u64 {
+            vein.sync.SyncOp.NodeUpsert {
+                node_id: c.target_node,
+                kind: 1u32,
+                x_bits: c.x.to_f64().to_bits(),
+                y_bits: c.y.to_f64().to_bits(),
+            }
+        } else if kind == 1u64 {
+            vein.sync.SyncOp.PropSet {
+                node_id: c.target_node,
+                prop_id: (c.editor_id % 4u32),
+                val_bits: sim.tick,
+            }
+        } else {
+            let new_parent = ((sim.rng_state >> 12u64) % (sim.node_count.to_u64() + 1u64)).to_u32()
+            vein.sync.SyncOp.MoveParent(MoveOp.new(Hlc.zero(c.editor_id + 1u32), c.target_node, new_parent, sim.tick))
+        }
+        let _ = sim.replica.emit_local(cell, now_ms, op)
+        emitted += 1u32
+    }
+    sim.total_op_count += emitted.to_u64()
+    emitted
+}
+
+/// Number of simulated editors.
+pub fn CrowdSim.editor_count(sim: CrowdSim) -> u32 { sim.cursors.len().to_u32() }
+
+/// Read-only view of all GPU-ready `SimCursor` records.
+pub fn CrowdSim.cursors_view(sim: CrowdSim) -> [SimCursor] { sim.cursors.view_of() }
+
+/// Board width in world units.
+pub fn CrowdSim.board_width(sim: CrowdSim) -> f32 { sim.board_w }
+
+/// Board height in world units.
+pub fn CrowdSim.board_height(sim: CrowdSim) -> f32 { sim.board_h }
+
+/// Total CRDT operations emitted since creation.
+pub fn CrowdSim.total_ops(sim: CrowdSim) -> u64 { sim.total_op_count }
+
+/// Observed aggregate operations per simulated second.
+pub fn CrowdSim.ops_per_sec(sim: CrowdSim) -> f64 {
+    if sim.elapsed_s > 0.0 { sim.total_op_count.to_f64() / sim.elapsed_s } else { 0.0 }
+}
+
+/// Number of subscribed spatial viewport cells.
+pub fn CrowdSim.coverage_cells(sim: CrowdSim) -> u64 { sim.coverage.cells.len() }
+
+/// Kleppmann MoveTree cycle invariant check (must always be `false`).
+pub fn CrowdSim.has_cycle(sim: CrowdSim) -> bool { sim.replica.has_cycle() }
+
+/// Deterministic converged CRDT digest hash across all replicated state.
+pub fn CrowdSim.digest_hash(sim: CrowdSim) -> u64 { sim.replica.digest_hash() }

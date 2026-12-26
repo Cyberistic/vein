@@ -1,0 +1,374 @@
+namespace vein.session
+
+// Failure-first and property fuzz tests for vein_session.
+
+// --- Zero-allocation budget test wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_camera_hot_path(mut cam: Camera, sx: f64, sy: f64, factor: f64, dt_s: f64) -> Vec2d {
+    cam.zoom_to_cursor(sx, sy, factor)
+    cam.pan_by_screen(4.0, -3.0)
+    cam.step_physics(dt_s)
+    let w = cam.screen_to_world(sx, sy)
+    let _s = cam.world_to_screen(w.x, w.y)
+    w
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_snap_solve(
+    dragged: Aabb64,
+    cands: [Aabb64],
+    ids: [u32],
+    zoom: f64,
+) -> SnapResult {
+    compute_snap_guides(dragged, cands, ids, 8.0, zoom)
+}
+
+// --- 1. Camera Failure Modes, 1e9 Zoom-to-Cursor & 3D Tilted Ray-Plane Roundtrip ---
+
+test "camera clamps invalid zero negative and NaN parameters without trapping" {
+    let nan64 = std.f64.NAN
+    let nan32 = std.f32.NAN
+    let cam = Camera.new(nan64, nan64, -5.0, -100.0f32, nan32)
+    assert std.f64.is_finite(cam.cx)
+    assert std.f64.is_finite(cam.cy)
+    assert cam.zoom > 0.0 && std.f64.is_finite(cam.zoom)
+    assert cam.viewport_w >= 1.0f32 && cam.viewport_h >= 1.0f32
+
+    // Invalid inputs to zoom/pan/fit/step must be safe no-ops.
+    let cx0 = cam.cx
+    let cy0 = cam.cy
+    let z0 = cam.zoom
+    cam.zoom_to_cursor(100.0, 100.0, 0.0)
+    cam.zoom_to_cursor(100.0, 100.0, -2.0)
+    cam.zoom_to_cursor(100.0, 100.0, nan64)
+    cam.pan_by_screen(nan64, 5.0)
+    cam.fit_bounds(Aabb64.empty(), 16.0)
+    cam.step_physics(-1.0)
+    cam.step_physics(nan64)
+    assert cam.cx == cx0 && cam.cy == cy0 && cam.zoom == z0
+
+    // Extreme pitch gets clamped safely away from horizon singularity, and set_viewport clamps >= 1.
+    cam.set_viewport(0.0f32, -5.0f32)
+    assert cam.viewport_w == 1.0f32 && cam.viewport_h == 1.0f32
+    cam.set_viewport(1000.0f32, 800.0f32)
+    cam.set_tilt(10.0f32, 0.5f32)
+    assert cam.pitch_rad <= MAX_PITCH_RAD && cam.pitch_rad >= -MAX_PITCH_RAD
+    let p = cam.screen_to_world(50.0, 50.0)
+    assert std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+test "zoom_to_cursor preserves world fixed point at 1e9 coords and 1e6 zoom" {
+    let cam = Camera.new(1_000_000_000.0, -1_000_000_000.0, 1_000_000.0, 1920.0f32, 1080.0f32)
+    let sx = 1357.25
+    let sy = 412.75
+    let before = cam.screen_to_world(sx, sy)
+
+    cam.zoom_to_cursor(sx, sy, 2.5)
+    let after = cam.screen_to_world(sx, sy)
+    assert (after.x - before.x).abs() < 1e-5
+    assert (after.y - before.y).abs() < 1e-5
+
+    cam.zoom_to_cursor(sx, sy, 0.2)
+    let after2 = cam.screen_to_world(sx, sy)
+    assert (after2.x - before.x).abs() < 1e-5
+    assert (after2.y - before.y).abs() < 1e-5
+
+    // Seamless conversion to vein_lod Camera64.
+    let lod_cam = cam.to_lod_camera()
+    assert lod_cam.cx == cam.cx && lod_cam.cy == cam.cy && lod_cam.zoom == cam.zoom
+}
+
+test "tilted 3D ray-plane projection and unprojection roundtrip accurately" {
+    let cam = Camera.new(500.0, -300.0, 2.0, 1280.0f32, 720.0f32)
+    cam.set_tilt(0.65f32, 0.4f32)
+
+    let pts = [
+        Vec2d.new(500.0, -300.0),
+        Vec2d.new(580.0, -240.0),
+        Vec2d.new(410.0, -390.0),
+        Vec2d.new(620.0, -350.0),
+    ]
+    for p in pts {
+        let sc = cam.world_to_screen(p.x, p.y)
+        let rt = cam.screen_to_world(sc.x.to_f64(), sc.y.to_f64())
+        assert (rt.x - p.x).abs() < 1e-3
+        assert (rt.y - p.y).abs() < 1e-3
+    }
+
+    // Tilted zoom_to_cursor also pins the world point under the cursor.
+    let sx = 820.0
+    let sy = 260.0
+    let w0 = cam.screen_to_world(sx, sy)
+    cam.zoom_to_cursor(sx, sy, 1.75)
+    let w1 = cam.screen_to_world(sx, sy)
+    assert (w1.x - w0.x).abs() < 1e-4
+    assert (w1.y - w0.y).abs() < 1e-4
+}
+
+test "camera spring physics converges cleanly to portal animation target" {
+    let cam = Camera.new(0.0, 0.0, 1.0, 1000.0f32, 800.0f32)
+    let target_box = Aabb64.new(1000.0, 2000.0, 1200.0, 2100.0)
+    cam.animate_to_bounds(target_box, 50.0)
+    assert cam.is_animating()
+
+    for _f in 0u64..120u64 {
+        cam.step_physics(1.0 / 60.0)
+    }
+    assert (cam.cx - 1100.0).abs() < 1e-2
+    assert (cam.cy - 2050.0).abs() < 1e-2
+    assert cam.zoom > 3.0
+
+    // Inertial pan velocity coasts smoothly and decays to rest.
+    let cx_before = cam.cx
+    cam.set_velocity(200.0, -100.0)
+    for _f in 0u64..120u64 {
+        cam.step_physics(1.0 / 60.0)
+    }
+    assert cam.cx > cx_before + 15.0 && cam.cx < cx_before + 25.0
+}
+
+// --- 2. Interaction State Machine, Marquee BVH, Snapping & Subgraph Portals ---
+
+test "gesture state machine handles pan marquee drag wire connect and subgraph portals" {
+    let boxes = [
+        SpatialBox.new(0.0f32, 0.0f32, 20.0f32, 20.0f32),
+        SpatialBox.new(50.0f32, 0.0f32, 70.0f32, 20.0f32),
+        SpatialBox.new(200.0f32, 200.0f32, 220.0f32, 220.0f32),
+    ]
+    let bvh = BvhIndex.build_slice(boxes)
+    let session = Session.new(800.0f32, 600.0f32)
+    session.camera.cx = 50.0
+    session.camera.cy = 50.0
+    session.camera.zoom = 1.0
+
+    // Space + drag pans camera.
+    assert session.handle_input(.PointerDown { sx: 400.0, sy: 300.0, button: 0u8, shift: false, alt: false, space: true }, bvh) is .Panning { .. }
+    let cx0 = session.camera.cx
+    let _st = session.handle_input(.PointerMove { sx: 420.0, sy: 310.0, shift: false, alt: false }, bvh)
+    assert session.camera.cx < cx0
+    assert session.handle_input(.PointerUp { sx: 420.0, sy: 310.0, button: 0u8 }, bvh) == .Idle
+
+    // Marquee selection over first two boxes (world [-10, -10] .. [80, 30]).
+    session.camera.cx = 35.0
+    session.camera.cy = 10.0
+    let p_start = session.camera.world_to_screen(-10.0, -10.0)
+    let p_end = session.camera.world_to_screen(80.0, 30.0)
+    assert session.handle_input(.PointerDown { sx: p_start.x.to_f64(), sy: p_start.y.to_f64(), button: 0u8, shift: false, alt: false, space: false }, bvh) is .MarqueeSelecting { .. }
+    let _m = session.handle_input(.PointerMove { sx: p_end.x.to_f64(), sy: p_end.y.to_f64(), shift: false, alt: false }, bvh)
+    assert session.handle_input(.PointerUp { sx: p_end.x.to_f64(), sy: p_end.y.to_f64(), button: 0u8 }, bvh) == .Idle
+    assert session.selected_view().len() == 2
+    assert session.is_selected(0u32) && session.is_selected(1u32) && !session.is_selected(2u32)
+    session.clear_selection()
+    assert session.selected_view().len() == 0
+
+    // Click on node 0 starts DraggingNodes; Escape cancels cleanly.
+    let hit_pt = session.camera.world_to_screen(10.0, 10.0)
+    assert session.handle_input(.PointerDown { sx: hit_pt.x.to_f64(), sy: hit_pt.y.to_f64(), button: 0u8, shift: false, alt: false, space: false }, bvh) is .DraggingNodes { .. }
+    assert session.handle_input(.KeyDown { key_code: KEY_ESCAPE, shift: false, ctrl: false }, bvh) == .Idle
+
+    // Wire connect gesture.
+    let src_p = port_id(0u32, 1u32)
+    session.start_wire_connect(src_p, Vec2d.new(10.0, 10.0))
+    assert session.gesture() is .ConnectingWire { .. }
+    assert session.handle_input(.PointerUp { sx: 400.0, sy: 300.0, button: 0u8 }, bvh) == .Idle
+
+    // Subgraph portal stack push & pop restores saved camera pose target.
+    let saved_cx = session.camera.cx
+    let sub_node = node_id(7u32, 1u32)
+    session.enter_subgraph(sub_node, Aabb64.new(500.0, 500.0, 600.0, 600.0))
+    assert session.breadcrumbs().len() == 1
+    assert session.gesture() is .SubgraphPortal { .. }
+    let popped = session.exit_subgraph()
+    assert popped == .Some(sub_node)
+    assert session.breadcrumbs().len() == 0
+    for _i in 0u64..120u64 { session.camera.step_physics(1.0 / 60.0) }
+    assert (session.camera.cx - saved_cx).abs() < 1e-2
+}
+
+test "magnetic alignment snap solver snaps within threshold and ignores distant targets" {
+    let dragged = Aabb64.new(102.0, 50.0, 122.0, 70.0)
+    let cands = [
+        Aabb64.new(100.0, 10.0, 120.0, 30.0), // left aligns at x=100 (delta -2.0)
+        Aabb64.new(200.0, 51.5, 240.0, 71.5), // top aligns at y=51.5 (delta +1.5)
+        Aabb64.new(500.0, 500.0, 520.0, 520.0),
+    ]
+    let ids = [10u32, 20u32, 30u32]
+
+    // At zoom=2.0 and threshold=8px, world tolerance = 4.0 -> both X (-2.0) and Y (+1.5) snap!
+    let res = compute_snap_guides(dragged, cands, ids, 8.0, 2.0)
+    assert (res.dx - (-2.0)).abs() < 1e-9
+    assert (res.dy - 1.5).abs() < 1e-9
+    assert res.guide_x is .Some(_)
+    assert res.guide_y is .Some(_)
+
+    // At zoom=10.0 and threshold=8px, world tolerance = 0.8 -> neither snaps!
+    let none = compute_snap_guides(dragged, cands, ids, 8.0, 10.0)
+    assert none.dx == 0.0 && none.dy == 0.0
+    assert none.guide_x == .None && none.guide_y == .None
+}
+
+// --- 3. Transactional Undo/Redo & GraphStore Isolation ---
+
+test "undo redo transactions invert cleanly truncate redo on new edit and isolate unrelated state" {
+    let store = vein.graph.GraphStore.new()
+    let k0 = vein.schema.NodeKindId.new(0u32)
+    let n1 = store.add_node(Aabb64.new(10.0, 20.0, 30.0, 40.0), .None, k0, 0u32)?
+    let n2 = store.add_node(Aabb64.new(100.0, 100.0, 120.0, 120.0), .None, k0, 0u32)?
+
+    let hist = UndoHistory.new(4u64)
+    // Empty transaction ignored.
+    hist.push(UndoTransaction { id: 1u64, author: 1u32, ops: [] })
+    assert !hist.can_undo()
+
+    // Transaction 1: move n1 to (50, 60).
+    let op1 = UndoOp.MoveNodes { item: n1.index, old_x: 10.0, old_y: 20.0, new_x: 50.0, new_y: 60.0 }
+    assert op1.invert().invert() == op1
+    store.set_node_bounds(n1, Aabb64.new(50.0, 60.0, 70.0, 80.0))?
+    hist.push(UndoTransaction { id: 1u64, author: 1u32, ops: [op1] })
+
+    // Independent remote/unrelated edit on n2: move n2 to (200, 200).
+    store.set_node_bounds(n2, Aabb64.new(200.0, 200.0, 220.0, 220.0))?
+
+    // Transaction 2: move n1 again to (80, 90).
+    let op2 = UndoOp.MoveNodes { item: n1.index, old_x: 50.0, old_y: 60.0, new_x: 80.0, new_y: 90.0 }
+    store.set_node_bounds(n1, Aabb64.new(80.0, 90.0, 100.0, 110.0))?
+    hist.push(UndoTransaction { id: 2u64, author: 1u32, ops: [op2] })
+    assert hist.undo_len() == 2 && hist.redo_len() == 0
+
+    // Undo tx2 -> n1 returns to (50, 60), n2 stays untouched at (200, 200)!
+    let inv2 = hist.undo()
+    let .Some(u2) = inv2 else { assert false; return }
+    assert u2.ops.len() == 1
+    if u2.ops[0] is .MoveNodes { new_x, new_y, .. } {
+        store.set_node_bounds(n1, Aabb64.new(new_x, new_y, new_x + 20.0, new_y + 20.0))?
+    } else {
+        assert false
+    }
+    assert store.node_bounds(n1)? == Aabb64.new(50.0, 60.0, 70.0, 80.0)
+    assert store.node_bounds(n2)? == Aabb64.new(200.0, 200.0, 220.0, 220.0)
+    assert hist.can_redo()
+
+    // New transaction after undo MUST truncate redo stack.
+    let op3 = UndoOp.SetProp { node: n1, local_node_id: 0u32, prop_id: 1u32, had_old: false, old_val: 0u64, has_new: true, new_val: 42u64 }
+    assert op3.invert().invert() == op3
+    hist.push(UndoTransaction { id: 3u64, author: 1u32, ops: [op3] })
+    assert !hist.can_redo()
+    assert hist.undo_len() == 2
+
+    // Verify bounded depth drops oldest transactions cleanly.
+    for k in 4u64..10u64 {
+        hist.push(UndoTransaction {
+            id: k, author: 1u32,
+            ops: [UndoOp.ConnectPorts { net: net_id(k.to_u32(), 1u32), src_port: port_id(0u32, 1u32), dst_port: port_id(1u32, 1u32) }],
+        })
+    }
+    assert hist.undo_len() == 4
+    hist.clear()
+    assert hist.undo_len() == 0 && hist.redo_len() == 0
+}
+
+// --- 4. Zero-Heap-Allocation Hot-Path Proofs ---
+
+test "hot camera zoom pan physics and snap solver incur zero heap allocations" {
+    let cam = Camera.new(1_000_000_000.0, -500_000_000.0, 1000.0, 1920.0f32, 1080.0f32)
+    cam.set_tilt(0.3f32, 0.2f32)
+    let w = budget_camera_hot_path(mut cam, 900.0, 500.0, 1.25, 1.0 / 120.0)
+    assert std.f64.is_finite(w.x) && std.f64.is_finite(w.y)
+
+    let cands = [
+        Aabb64.new(10.0, 20.0, 30.0, 40.0),
+        Aabb64.new(100.0, 200.0, 140.0, 240.0),
+    ]
+    let ids = [1u32, 2u32]
+    let snap = budget_snap_solve(Aabb64.new(11.0, 21.0, 31.0, 41.0), cands, ids, 2.0)
+    assert snap.guide_x is .Some(_) && snap.guide_y is .Some(_)
+}
+
+// --- 5. Property Fuzz Tests ---
+
+test "camera zoom_to_cursor and 3D projection invariants under fuzzing" (seed: u64, mut random: std.Tape) {
+    let cx = random.int_span(-1_000_000_000, 1_000_000_000).to_f64()
+    let cy = random.int_span(-1_000_000_000, 1_000_000_000).to_f64()
+    let zoom = random.uint_span(1, 100_000).to_f64() * 0.01
+    let pitch = (random.int_span(-80, 80).to_f64() * 0.01).to_f32()
+    let yaw = (random.int_span(-314, 314).to_f64() * 0.01).to_f32()
+    let cam = Camera.new(cx, cy, zoom, 1280.0f32, 720.0f32)
+    cam.set_tilt(pitch, yaw)
+
+    let steps = random.uint_span(5, 20)
+    for _i in 0u64..steps {
+        let sx = random.uint_span(100, 1180).to_f64()
+        let sy = random.uint_span(100, 620).to_f64()
+        let factor = random.uint_span(50, 200).to_f64() * 0.01
+        let before = cam.screen_to_world(sx, sy)
+        cam.zoom_to_cursor(sx, sy, factor)
+        let after = cam.screen_to_world(sx, sy)
+        let tol = 1e-4 + (before.x.abs() + before.y.abs()) * 1e-11
+        assert (after.x - before.x).abs() <= tol
+        assert (after.y - before.y).abs() <= tol
+        cam.step_physics(1.0 / 60.0)
+    }
+
+    assert std.f64.is_finite(cam.cx) && std.f64.is_finite(cam.cy)
+    assert cam.zoom >= MIN_ZOOM && cam.zoom <= MAX_ZOOM
+}
+
+test "undo redo history and gesture state machine stay sound under fuzzing" (seed: u64, mut random: std.Tape) {
+    let bvh = BvhIndex.build_slice([
+        SpatialBox.new(0.0f32, 0.0f32, 40.0f32, 40.0f32),
+        SpatialBox.new(80.0f32, 0.0f32, 120.0f32, 40.0f32),
+    ])
+    let session = Session.new(800.0f32, 600.0f32)
+    let hist = UndoHistory.new(16u64)
+    let val_state: i64 = 0
+
+    let ops = random.uint_span(20, 60)
+    for step in 0u64..ops {
+        let act = random.pick(5)
+        if act == 0 {
+            let delta = random.int_span(-50, 50)
+            let old_v = val_state
+            val_state += delta
+            hist.push(UndoTransaction {
+                id: step + 1u64, author: 1u32,
+                ops: [UndoOp.MoveNodes { item: 0u32, old_x: old_v.to_f64(), old_y: 0.0, new_x: val_state.to_f64(), new_y: 0.0 }],
+            })
+        } else if act == 1 {
+            if hist.undo() is .Some(tx) {
+                if tx.ops[0] is .MoveNodes { new_x, .. } {
+                    val_state = new_x.to_i64()
+                }
+            }
+        } else if act == 2 {
+            if hist.redo() is .Some(tx) {
+                if tx.ops[0] is .MoveNodes { new_x, .. } {
+                    val_state = new_x.to_i64()
+                }
+            }
+        } else if act == 3 {
+            let sx = random.uint_span(0, 800).to_f64()
+            let sy = random.uint_span(0, 600).to_f64()
+            let _g = session.handle_input(.PointerDown { sx, sy, button: random.pick(2).to_u8(), shift: random.bool(), alt: false, space: random.bool() }, bvh)
+            let _g2 = session.handle_input(.PointerMove { sx: sx + 15.0, sy: sy - 10.0, shift: false, alt: false }, bvh)
+            let _g3 = session.handle_input(.PointerUp { sx: sx + 15.0, sy: sy - 10.0, button: 0u8 }, bvh)
+        } else {
+            let _g = session.handle_input(.Wheel { sx: 400.0, sy: 300.0, delta_y: random.int_span(-120, 120).to_f64(), ctrl: random.bool() }, bvh)
+        }
+        assert hist.undo_len() <= 16u64
+        assert std.f64.is_finite(session.camera.cx) && std.f64.is_finite(session.camera.cy)
+    }
+
+    // Undo everything remaining and redo back -> must return to exact `val_state`!
+    let saved_val = val_state
+    let undone: u64 = 0u64
+    while hist.undo() is .Some(tx) {
+        if tx.ops[0] is .MoveNodes { new_x, .. } { val_state = new_x.to_i64() }
+        undone += 1u64
+    }
+    for _r in 0u64..undone {
+        let .Some(tx) = hist.redo() else { assert false; return }
+        if tx.ops[0] is .MoveNodes { new_x, .. } { val_state = new_x.to_i64() }
+    }
+    assert val_state == saved_val
+}

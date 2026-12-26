@@ -1,0 +1,616 @@
+namespace vein.city
+
+priv const AUTO_WIRE_RADIUS: f32 = 22.0f32
+
+/// Graph-native city builder simulation with BVH spatial queries and zero-alloc utility wavefronts.
+pub struct CitySim {
+    priv nodes: Vec<CityNode>
+    priv edges: Vec<CityEdge>
+    priv bvh: BvhIndex
+    priv treasury: i64
+    priv cur_tick: u64
+    priv last_stats: CityStats
+
+    // Pre-allocated flat CSR adjacency & BFS scratch buffers for zero-alloc `step_tick`.
+    priv adj_off: Vec<u32>
+    priv adj_nbr: Vec<u32>
+    priv adj_edge: Vec<u32>
+    priv bfs_queue: Vec<u32>
+    priv bfs_visited: Vec<u8>
+    priv bvh_scratch: Vec<u32>
+}
+
+priv fn empty_stats(treasury: i64) -> CityStats {
+    CityStats {
+        tick: 0u64,
+        population: 0u32,
+        treasury,
+        power_supply_mw: 0.0f32,
+        power_demand_mw: 0.0f32,
+        water_supply: 0.0f32,
+        water_demand: 0.0f32,
+        happiness_pct: 100.0f32,
+        node_count: 0u32,
+        edge_count: 0u32,
+        blackout_count: 0u32,
+    }
+}
+
+/// Construct an empty `CitySim` with an initial treasury balance.
+pub fn CitySim.new(initial_treasury: i64) -> CitySim {
+    CitySim {
+        nodes: [],
+        edges: [],
+        bvh: BvhIndex.new(),
+        treasury: initial_treasury,
+        cur_tick: 0u64,
+        last_stats: empty_stats(initial_treasury),
+        adj_off: [0u32],
+        adj_nbr: [],
+        adj_edge: [],
+        bfs_queue: [],
+        bfs_visited: [],
+        bvh_scratch: Vec.with_capacity<u32>(32u64),
+    }
+}
+
+/// Borrowed slice view of all city building nodes.
+pub fn CitySim.nodes_view(sim: CitySim) -> [CityNode] { sim.nodes.view_of() }
+/// Borrowed slice view of all city infrastructure edges.
+pub fn CitySim.edges_view(sim: CitySim) -> [CityEdge] { sim.edges.view_of() }
+/// Latest computed `CityStats` snapshot.
+pub fn CitySim.stats(sim: CitySim) -> CityStats { sim.last_stats }
+
+/// Read a single `CityNode` by index, failing `CityError.InvalidNode` if out of bounds.
+pub fn CitySim.node(sim: CitySim, idx: u32) -> CityNode fails { CityError } {
+    if idx.to_u64() >= sim.nodes.len() { fail .InvalidNode }
+    sim.nodes[idx.to_u64()]
+}
+
+priv fn footprint_box(kind: BuildingKind, x: f32, y: f32) -> SpatialBox {
+    let r = building_radius(kind)
+    SpatialBox.new(x - r, y - r, x + r, y + r)
+}
+
+priv fn rebuild_adj(mut sim: CitySim) {
+    let n = sim.nodes.len()
+    let deg: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _i in 0u64..n { deg.push(0u32) }
+    for e in sim.edges {
+        if !e.active { continue }
+        deg[e.src.to_u64()] += 1u32
+        deg[e.dst.to_u64()] += 1u32
+    }
+
+    sim.adj_off.clear()
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(n)
+    let total: u32 = 0u32
+    sim.adj_off.push(0u32)
+    for i in 0u64..n {
+        cursor.push(total)
+        total += deg[i]
+        sim.adj_off.push(total)
+    }
+
+    sim.adj_nbr.clear()
+    sim.adj_edge.clear()
+    for _i in 0u64..total.to_u64() {
+        sim.adj_nbr.push(0u32)
+        sim.adj_edge.push(0u32)
+    }
+
+    for e_idx in 0u64..sim.edges.len() {
+        let e = sim.edges[e_idx]
+        if !e.active { continue }
+        let u = e.src.to_u64()
+        let v = e.dst.to_u64()
+        let pu = cursor[u].to_u64()
+        sim.adj_nbr[pu] = e.dst
+        sim.adj_edge[pu] = e_idx.to_u32()
+        cursor[u] += 1u32
+
+        let pv = cursor[v].to_u64()
+        sim.adj_nbr[pv] = e.src
+        sim.adj_edge[pv] = e_idx.to_u32()
+        cursor[v] += 1u32
+    }
+
+    sim.last_stats = CityStats {
+        node_count: n.to_u32(),
+        edge_count: sim.edges.len().to_u32(),
+        treasury: sim.treasury,
+        ..sim.last_stats
+    }
+}
+
+priv fn has_active_edge(sim: CitySim, a: u32, b: u32, kind: InfraKind) -> bool {
+    for e in sim.edges {
+        if !e.active || e.kind != kind { continue }
+        if (e.src == a && e.dst == b) || (e.src == b && e.dst == a) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_edge_unchecked(mut sim: CitySim, src: u32, dst: u32, kind: InfraKind) -> u32 {
+    let idx = sim.edges.len().to_u32()
+    sim.edges.push(CityEdge { src, dst, kind, load: 0.0f32, active: true })
+    idx
+}
+
+priv fn auto_wire_node(mut sim: CitySim, new_id: u32, x: f32, y: f32) {
+    let q = SpatialBox.new(x - AUTO_WIRE_RADIUS, y - AUTO_WIRE_RADIUS, x + AUTO_WIRE_RADIUS, y + AUTO_WIRE_RADIUS)
+    sim.bvh.query_rect(q, mut sim.bvh_scratch)
+    if sim.bvh_scratch.is_empty() { return }
+
+    let best_d2 = AUTO_WIRE_RADIUS * AUTO_WIRE_RADIUS + 1.0f32
+    let best_id: Option<u32> = .None
+    for cand in sim.bvh_scratch {
+        if cand == new_id { continue }
+        let cn = sim.nodes[cand.to_u64()]
+        let dx = cn.x - x
+        let dy = cn.y - y
+        let d2 = dx * dx + dy * dy
+        let better = d2 < best_d2 || (d2 == best_d2 && match best_id { .Some(b) => cand < b, .None => true })
+        if better {
+            best_d2 = d2
+            best_id = .Some(cand)
+        }
+    }
+
+    if best_id is .Some(nbr) {
+        if !has_active_edge(sim, new_id, nbr, .PowerLine) {
+            let _e = add_edge_unchecked(mut sim, new_id, nbr, .PowerLine)
+        }
+        if !has_active_edge(sim, new_id, nbr, .WaterPipe) {
+            let _e = add_edge_unchecked(mut sim, new_id, nbr, .WaterPipe)
+        }
+        if !has_active_edge(sim, new_id, nbr, .Road) {
+            let _e = add_edge_unchecked(mut sim, new_id, nbr, .Road)
+        }
+    }
+}
+
+/// Place a new building at `(x, y)` after BVH overlap check, optionally auto-wiring nearest neighbor.
+pub fn CitySim.place_building(
+    mut sim: CitySim,
+    kind: BuildingKind,
+    x: f32,
+    y: f32,
+    auto_wire: bool,
+) -> u32 fails { CityError } {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { fail .InvalidCoord }
+    let cost = building_cost(kind)
+    if sim.treasury < cost { fail .InsufficientFunds }
+
+    let fp = footprint_box(kind, x, y)
+    sim.bvh.query_rect(fp, mut sim.bvh_scratch)
+    if !sim.bvh_scratch.is_empty() { fail .OverlapBuilding }
+
+    let id = sim.bvh.insert(fp)
+    sim.treasury -= cost
+    let init_pop = max_population(kind) / 4u32
+    sim.nodes.push(CityNode {
+        id,
+        kind,
+        x,
+        y,
+        level: initial_level(kind),
+        powered: kind == .PowerPlant,
+        watered: kind == .WaterTower,
+        road_connected: false,
+        population: init_pop,
+        happiness: 75.0f32,
+    })
+    sim.bfs_queue.push(0u32)
+    sim.bfs_visited.push(0u8)
+
+    if auto_wire {
+        auto_wire_node(mut sim, id, x, y)
+    }
+    rebuild_adj(mut sim)
+    id
+}
+
+/// Connect two distinct buildings with an infrastructure edge (`Road`, `PowerLine`, or `WaterPipe`).
+pub fn CitySim.connect_infra(
+    mut sim: CitySim,
+    src: u32,
+    dst: u32,
+    kind: InfraKind,
+) -> u32 fails { CityError } {
+    let n = sim.nodes.len()
+    if src.to_u64() >= n || dst.to_u64() >= n { fail .InvalidNode }
+    if src == dst { fail .SelfLink }
+    if has_active_edge(sim, src, dst, kind) { fail .DuplicateEdge }
+    let cost = infra_cost(kind)
+    if sim.treasury < cost { fail .InsufficientFunds }
+
+    sim.treasury -= cost
+    let id = add_edge_unchecked(mut sim, src, dst, kind)
+    rebuild_adj(mut sim)
+    id
+}
+
+/// Sever an active infrastructure edge by index (immediately interrupts downstream utility flow).
+pub fn CitySim.cut_infra(mut sim: CitySim, edge_idx: u32) fails { CityError } {
+    let i = edge_idx.to_u64()
+    if i >= sim.edges.len() || !sim.edges[i].active { fail .InvalidEdge }
+    let old = sim.edges[i]
+    sim.edges[i] = CityEdge { load: 0.0f32, active: false, ..old }
+    rebuild_adj(mut sim)
+}
+
+/// Upgrade a residential building (`House -> Apartment -> Skyscraper`) after cost & BVH overlap check.
+pub fn CitySim.upgrade_building(mut sim: CitySim, node_idx: u32) fails { CityError } {
+    let i = node_idx.to_u64()
+    if i >= sim.nodes.len() { fail .InvalidNode }
+    let cur = sim.nodes[i]
+    let .Some(next_kind) = upgrade_target(cur.kind) else { fail .CannotUpgrade }
+    let .Some(cost) = upgrade_cost(cur.kind) else { fail .CannotUpgrade }
+    if sim.treasury < cost { fail .InsufficientFunds }
+
+    let new_fp = footprint_box(next_kind, cur.x, cur.y)
+    sim.bvh.query_rect(new_fp, mut sim.bvh_scratch)
+    for other in sim.bvh_scratch {
+        if other != node_idx { fail .OverlapBuilding }
+    }
+
+    sim.treasury -= cost
+    let _ok = sim.bvh.update_box(node_idx, new_fp)
+    sim.nodes[i] = CityNode {
+        kind: next_kind,
+        level: initial_level(next_kind),
+        ..cur
+    }
+    sim.last_stats = CityStats { treasury: sim.treasury, ..sim.last_stats }
+}
+
+priv fn solve_power_wavefront(mut sim: CitySim) -> (f32, f32) {
+    let n = sim.nodes.len()
+    let total_supply: f32 = 0.0f32
+    let total_demand: f32 = 0.0f32
+    for i in 0u64..n {
+        sim.bfs_visited[i] = 0u8
+        let nd = sim.nodes[i]
+        total_supply += power_supply_mw(nd.kind)
+        total_demand += power_demand_mw(nd.kind)
+        sim.nodes[i] = CityNode { powered: false, ..nd }
+    }
+
+    // Per-component capacity-aware BFS from every PowerPlant over active PowerLine edges.
+    for seed in 0u64..n {
+        if sim.bfs_visited[seed] != 0u8 || sim.nodes[seed].kind != .PowerPlant { continue }
+        let head: u64 = 0u64
+        let tail: u64 = 0u64
+        sim.bfs_visited[seed] = 1u8
+        sim.bfs_queue[tail] = seed.to_u32()
+        tail += 1u64
+
+        let comp_supply: f32 = 0.0f32
+        while head < tail {
+            let u = sim.bfs_queue[head].to_u64()
+            head += 1u64
+            comp_supply += power_supply_mw(sim.nodes[u].kind)
+            let lo = sim.adj_off[u].to_u64()
+            let hi = sim.adj_off[u + 1u64].to_u64()
+            for a in lo..hi {
+                let e_idx = sim.adj_edge[a].to_u64()
+                if sim.edges[e_idx].kind != .PowerLine { continue }
+                let v = sim.adj_nbr[a].to_u64()
+                if sim.bfs_visited[v] == 0u8 {
+                    sim.bfs_visited[v] = 1u8
+                    sim.bfs_queue[tail] = v.to_u32()
+                    tail += 1u64
+                }
+            }
+        }
+
+        // Allocate component MW in exact BFS distance order -> deterministic partial brownout on overload.
+        let rem = comp_supply
+        for k in 0u64..tail {
+            let u = sim.bfs_queue[k].to_u64()
+            let nd = sim.nodes[u]
+            let dem = power_demand_mw(nd.kind)
+            if dem == 0.0f32 {
+                sim.nodes[u] = CityNode { powered: true, ..nd }
+            } else if rem >= dem {
+                rem -= dem
+                sim.nodes[u] = CityNode { powered: true, ..nd }
+            }
+        }
+    }
+
+    for e_idx in 0u64..sim.edges.len() {
+        let e = sim.edges[e_idx]
+        if e.kind != .PowerLine { continue }
+        let load = if e.active && (sim.nodes[e.src.to_u64()].powered || sim.nodes[e.dst.to_u64()].powered) {
+            std.f32.max(power_demand_mw(sim.nodes[e.src.to_u64()].kind), power_demand_mw(sim.nodes[e.dst.to_u64()].kind)) + 1.0f32
+        } else {
+            0.0f32
+        }
+        sim.edges[e_idx] = CityEdge { load, ..e }
+    }
+    (total_supply, total_demand)
+}
+
+priv fn solve_water_wavefront(mut sim: CitySim) -> (f32, f32) {
+    let n = sim.nodes.len()
+    let total_supply: f32 = 0.0f32
+    let total_demand: f32 = 0.0f32
+    for i in 0u64..n {
+        sim.bfs_visited[i] = 0u8
+        let nd = sim.nodes[i]
+        total_supply += water_supply(nd.kind)
+        total_demand += water_demand(nd.kind)
+        sim.nodes[i] = CityNode { watered: false, ..nd }
+    }
+
+    for seed in 0u64..n {
+        if sim.bfs_visited[seed] != 0u8 || sim.nodes[seed].kind != .WaterTower { continue }
+        let head: u64 = 0u64
+        let tail: u64 = 0u64
+        sim.bfs_visited[seed] = 1u8
+        sim.bfs_queue[tail] = seed.to_u32()
+        tail += 1u64
+
+        let comp_supply: f32 = 0.0f32
+        while head < tail {
+            let u = sim.bfs_queue[head].to_u64()
+            head += 1u64
+            comp_supply += water_supply(sim.nodes[u].kind)
+            let lo = sim.adj_off[u].to_u64()
+            let hi = sim.adj_off[u + 1u64].to_u64()
+            for a in lo..hi {
+                let e_idx = sim.adj_edge[a].to_u64()
+                if sim.edges[e_idx].kind != .WaterPipe { continue }
+                let v = sim.adj_nbr[a].to_u64()
+                if sim.bfs_visited[v] == 0u8 {
+                    sim.bfs_visited[v] = 1u8
+                    sim.bfs_queue[tail] = v.to_u32()
+                    tail += 1u64
+                }
+            }
+        }
+
+        let rem = comp_supply
+        for k in 0u64..tail {
+            let u = sim.bfs_queue[k].to_u64()
+            let nd = sim.nodes[u]
+            let dem = water_demand(nd.kind)
+            if dem == 0.0f32 {
+                sim.nodes[u] = CityNode { watered: true, ..nd }
+            } else if rem >= dem {
+                rem -= dem
+                sim.nodes[u] = CityNode { watered: true, ..nd }
+            }
+        }
+    }
+
+    for e_idx in 0u64..sim.edges.len() {
+        let e = sim.edges[e_idx]
+        if e.kind != .WaterPipe { continue }
+        let load = if e.active && (sim.nodes[e.src.to_u64()].watered || sim.nodes[e.dst.to_u64()].watered) {
+            std.f32.max(water_demand(sim.nodes[e.src.to_u64()].kind), water_demand(sim.nodes[e.dst.to_u64()].kind)) + 1.0f32
+        } else {
+            0.0f32
+        }
+        sim.edges[e_idx] = CityEdge { load, ..e }
+    }
+    (total_supply, total_demand)
+}
+
+priv fn solve_road_reachability(mut sim: CitySim) {
+    let n = sim.nodes.len()
+    let head: u64 = 0u64
+    let tail: u64 = 0u64
+    for i in 0u64..n {
+        sim.bfs_visited[i] = 0u8
+        let nd = sim.nodes[i]
+        sim.nodes[i] = CityNode { road_connected: false, ..nd }
+        if nd.kind == .Factory {
+            sim.bfs_visited[i] = 1u8
+            sim.bfs_queue[tail] = i.to_u32()
+            tail += 1u64
+        }
+    }
+
+    while head < tail {
+        let u = sim.bfs_queue[head].to_u64()
+        head += 1u64
+        let nd = sim.nodes[u]
+        sim.nodes[u] = CityNode { road_connected: true, ..nd }
+        let lo = sim.adj_off[u].to_u64()
+        let hi = sim.adj_off[u + 1u64].to_u64()
+        for a in lo..hi {
+            let e_idx = sim.adj_edge[a].to_u64()
+            if sim.edges[e_idx].kind != .Road { continue }
+            let v = sim.adj_nbr[a].to_u64()
+            if sim.bfs_visited[v] == 0u8 {
+                sim.bfs_visited[v] = 1u8
+                sim.bfs_queue[tail] = v.to_u32()
+                tail += 1u64
+            }
+        }
+    }
+
+    for e_idx in 0u64..sim.edges.len() {
+        let e = sim.edges[e_idx]
+        if e.kind != .Road { continue }
+        let load = if e.active && sim.nodes[e.src.to_u64()].road_connected && sim.nodes[e.dst.to_u64()].road_connected {
+            1.0f32
+        } else {
+            0.0f32
+        }
+        sim.edges[e_idx] = CityEdge { load, ..e }
+    }
+}
+
+/// Step utility wavefronts (power, water, roads), population, happiness, and treasury with zero heap allocs.
+pub fn CitySim.step_tick(mut sim: CitySim) -> CityStats {
+    let p_totals = solve_power_wavefront(mut sim)
+    let w_totals = solve_water_wavefront(mut sim)
+    solve_road_reachability(mut sim)
+
+    let n = sim.nodes.len()
+    let park_count: u32 = 0u32
+    for i in 0u64..n {
+        if sim.nodes[i].kind == .Park { park_count += 1u32 }
+    }
+    let park_bonus = std.f32.min(15.0f32, park_count.to_f32() * 3.0f32)
+
+    let total_pop: u32 = 0u32
+    let blackout_count: u32 = 0u32
+    let happy_sum: f32 = 0.0f32
+    let net_income: i64 = 0i64
+
+    for i in 0u64..n {
+        let nd = sim.nodes[i]
+        let cap = max_population(nd.kind)
+        if power_demand_mw(nd.kind) > 0.0f32 && !nd.powered {
+            blackout_count += 1u32
+        }
+
+        let next_pop = nd.population
+        let next_hap: f32 = if cap > 0u32 {
+            let h = 45.0f32
+                + (if nd.powered { 25.0f32 } else { -30.0f32 })
+                + (if nd.watered { 20.0f32 } else { -20.0f32 })
+                + (if nd.road_connected { 10.0f32 } else { -10.0f32 })
+                + park_bonus
+            if nd.powered && nd.watered {
+                let step = if cap >= 4u32 { cap / 4u32 } else { 1u32 }
+                next_pop = if nd.population + step < cap { nd.population + step } else { cap }
+            } else {
+                let drop = if nd.population >= 4u32 { nd.population / 4u32 } else { 1u32 }
+                next_pop = if nd.population > drop { nd.population - drop } else { 0u32 }
+            }
+            std.f32.clamp(h, 0.0f32, 100.0f32)
+        } else {
+            if nd.powered && nd.watered { 85.0f32 + park_bonus * 0.5f32 } else { 40.0f32 }
+        }
+        let clamped_hap = std.f32.clamp(next_hap, 0.0f32, 100.0f32)
+        sim.nodes[i] = CityNode { population: next_pop, happiness: clamped_hap, ..nd }
+
+        total_pop += next_pop
+        happy_sum += clamped_hap
+
+        match nd.kind {
+            .Factory => {
+                if nd.powered && nd.watered && nd.road_connected { net_income += 15i64 }
+            }
+            .PowerPlant => net_income -= 5i64
+            .WaterTower => net_income -= 3i64
+            .Substation | .Park => net_income -= 1i64
+            _ => {}
+        }
+    }
+
+    net_income += (total_pop / 5u32).to_i64()
+    sim.treasury += net_income
+    sim.cur_tick += 1u64
+    let avg_hap = if n > 0u64 { happy_sum / n.to_f32() } else { 100.0f32 }
+
+    sim.last_stats = CityStats {
+        tick: sim.cur_tick,
+        population: total_pop,
+        treasury: sim.treasury,
+        power_supply_mw: p_totals.0,
+        power_demand_mw: p_totals.1,
+        water_supply: w_totals.0,
+        water_demand: w_totals.1,
+        happiness_pct: avg_hap,
+        node_count: n.to_u32(),
+        edge_count: sim.edges.len().to_u32(),
+        blackout_count,
+    }
+    sim.last_stats
+}
+
+/// Built-in 20-building starter metropolis with balanced power, water, roads, and zero blackouts.
+pub fn vein_metropolis() -> CitySim {
+    let sim = CitySim.new(10_000i64)
+    let _ok = try {
+        // Utility core: 2 PowerPlants (200 MW), 2 Substations, 2 WaterTowers (200 water).
+        let pp1 = sim.place_building(.PowerPlant, 0.0f32, 0.0f32, false)?
+        let pp2 = sim.place_building(.PowerPlant, 0.0f32, 14.0f32, false)?
+        let sub1 = sim.place_building(.Substation, 12.0f32, 0.0f32, false)?
+        let sub2 = sim.place_building(.Substation, 12.0f32, 14.0f32, false)?
+        let wt1 = sim.place_building(.WaterTower, 0.0f32, 28.0f32, false)?
+        let wt2 = sim.place_building(.WaterTower, 12.0f32, 28.0f32, false)?
+
+        // Industrial + Road spine.
+        let fac1 = sim.place_building(.Factory, 24.0f32, 0.0f32, false)?
+        let fac2 = sim.place_building(.Factory, 24.0f32, 28.0f32, false)?
+        let hub1 = sim.place_building(.RoadHub, 24.0f32, 14.0f32, false)?
+        let hub2 = sim.place_building(.RoadHub, 36.0f32, 14.0f32, false)?
+        let hub3 = sim.place_building(.RoadHub, 48.0f32, 14.0f32, false)?
+
+        // Residential district + Parks.
+        let h1 = sim.place_building(.House, 36.0f32, 0.0f32, false)?
+        let h2 = sim.place_building(.House, 48.0f32, 0.0f32, false)?
+        let h3 = sim.place_building(.House, 36.0f32, 28.0f32, false)?
+        let h4 = sim.place_building(.House, 48.0f32, 28.0f32, false)?
+        let apt1 = sim.place_building(.Apartment, 36.0f32, -12.0f32, false)?
+        let apt2 = sim.place_building(.Apartment, 48.0f32, -12.0f32, false)?
+        let sky1 = sim.place_building(.Skyscraper, 36.0f32, 40.0f32, false)?
+        let pk1 = sim.place_building(.Park, 48.0f32, 40.0f32, false)?
+        let pk2 = sim.place_building(.Park, 24.0f32, -12.0f32, false)?
+
+        // Power grid backbone + district distribution.
+        let _ = sim.connect_infra(pp1, sub1, .PowerLine)?
+        let _ = sim.connect_infra(pp2, sub2, .PowerLine)?
+        let _ = sim.connect_infra(sub1, sub2, .PowerLine)?
+        let _ = sim.connect_infra(sub2, wt1, .PowerLine)?
+        let _ = sim.connect_infra(wt1, wt2, .PowerLine)?
+        let _ = sim.connect_infra(sub1, fac1, .PowerLine)?
+        let _ = sim.connect_infra(sub2, hub1, .PowerLine)?
+        let _ = sim.connect_infra(hub1, fac2, .PowerLine)?
+        let _ = sim.connect_infra(hub1, hub2, .PowerLine)?
+        let _ = sim.connect_infra(hub2, hub3, .PowerLine)?
+        let _ = sim.connect_infra(fac1, h1, .PowerLine)?
+        let _ = sim.connect_infra(h1, h2, .PowerLine)?
+        let _ = sim.connect_infra(h1, apt1, .PowerLine)?
+        let _ = sim.connect_infra(apt1, apt2, .PowerLine)?
+        let _ = sim.connect_infra(apt1, pk2, .PowerLine)?
+        let _ = sim.connect_infra(fac2, h3, .PowerLine)?
+        let _ = sim.connect_infra(h3, h4, .PowerLine)?
+        let _ = sim.connect_infra(h3, sky1, .PowerLine)?
+        let _ = sim.connect_infra(sky1, pk1, .PowerLine)?
+
+        // Water network.
+        let _ = sim.connect_infra(wt1, wt2, .WaterPipe)?
+        let _ = sim.connect_infra(wt1, pp2, .WaterPipe)?
+        let _ = sim.connect_infra(pp2, pp1, .WaterPipe)?
+        let _ = sim.connect_infra(wt2, fac2, .WaterPipe)?
+        let _ = sim.connect_infra(fac2, hub1, .WaterPipe)?
+        let _ = sim.connect_infra(hub1, fac1, .WaterPipe)?
+        let _ = sim.connect_infra(fac1, h1, .WaterPipe)?
+        let _ = sim.connect_infra(h1, h2, .WaterPipe)?
+        let _ = sim.connect_infra(h1, apt1, .WaterPipe)?
+        let _ = sim.connect_infra(apt1, apt2, .WaterPipe)?
+        let _ = sim.connect_infra(apt1, pk2, .WaterPipe)?
+        let _ = sim.connect_infra(fac2, h3, .WaterPipe)?
+        let _ = sim.connect_infra(h3, h4, .WaterPipe)?
+        let _ = sim.connect_infra(h3, sky1, .WaterPipe)?
+        let _ = sim.connect_infra(sky1, pk1, .WaterPipe)?
+
+        // Road network connecting Factories <-> RoadHubs <-> Residential.
+        let _ = sim.connect_infra(fac1, hub1, .Road)?
+        let _ = sim.connect_infra(fac2, hub1, .Road)?
+        let _ = sim.connect_infra(hub1, hub2, .Road)?
+        let _ = sim.connect_infra(hub2, hub3, .Road)?
+        let _ = sim.connect_infra(hub2, h1, .Road)?
+        let _ = sim.connect_infra(hub3, h2, .Road)?
+        let _ = sim.connect_infra(hub2, h3, .Road)?
+        let _ = sim.connect_infra(hub3, h4, .Road)?
+        let _ = sim.connect_infra(h1, apt1, .Road)?
+        let _ = sim.connect_infra(h2, apt2, .Road)?
+        let _ = sim.connect_infra(h3, sky1, .Road)?
+        let _ = sim.connect_infra(h4, pk1, .Road)?
+        let _ = sim.connect_infra(fac1, pk2, .Road)?
+        0u32
+    }
+    sim
+}

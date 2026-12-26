@@ -1,0 +1,205 @@
+namespace vein.cpu6502
+
+// Authentic MOS 6502 opcodes, architectural constants, and 3 assembled 64-byte demo ROMs.
+
+pub const ROM_SIZE: u64 = 64u64
+pub const ZP_SIZE: u64 = 16u64
+pub const LANE_COUNT: u64 = 64u64
+pub const FAULT_SITE_COUNT: u64 = 64u64
+
+// Architectural block IDs for hierarchical schematic visualization & fault targeting.
+pub const BLOCK_PC: u8 = 0u8
+pub const BLOCK_DECODER: u8 = 1u8
+pub const BLOCK_ALU: u8 = 2u8
+pub const BLOCK_REGFILE: u8 = 3u8
+pub const BLOCK_ZP_RAM: u8 = 4u8
+
+// Fault injection modes for Lanes 1..63 (Lane 0 is always Golden).
+pub const FAULT_NONE: u8 = 0u8
+pub const FAULT_SA0: u8 = 1u8
+pub const FAULT_SA1: u8 = 2u8
+pub const FAULT_X_UNKNOWN: u8 = 3u8
+
+// Per-lane divergence status codes returned in `read_lanes`.
+pub const LANE_STATUS_GOLDEN: u8 = 0u8
+pub const LANE_STATUS_MASKED: u8 = 1u8
+pub const LANE_STATUS_DETECTED: u8 = 2u8
+pub const LANE_STATUS_X_CORRUPTED: u8 = 3u8
+
+// Built-in demo ROM selectors.
+pub const PROG_FIBONACCI: u8 = 0u8
+pub const PROG_PULSE_MATRIX: u8 = 1u8
+pub const PROG_CHECKSUM: u8 = 2u8
+
+// Flag bit positions inside the packed `flags` byte (`bit0=Z, bit1=C, bit2=N`).
+pub const FLAG_Z_BIT: u8 = 1u8
+pub const FLAG_C_BIT: u8 = 2u8
+pub const FLAG_N_BIT: u8 = 4u8
+
+// Real MOS 6502 opcode byte encodings (28 supported instructions).
+pub const OP_LDA_IMM: u8 = 0xA9u8
+pub const OP_LDX_IMM: u8 = 0xA2u8
+pub const OP_LDY_IMM: u8 = 0xA0u8
+pub const OP_ADC_IMM: u8 = 0x69u8
+pub const OP_ADC_ZP: u8 = 0x65u8
+pub const OP_SBC_IMM: u8 = 0xE9u8
+pub const OP_AND_IMM: u8 = 0x29u8
+pub const OP_ORA_IMM: u8 = 0x09u8
+pub const OP_EOR_IMM: u8 = 0x49u8
+pub const OP_ASL_A: u8 = 0x0Au8
+pub const OP_LSR_A: u8 = 0x4Au8
+pub const OP_INC_ZP: u8 = 0xE6u8
+pub const OP_DEC_ZP: u8 = 0xC6u8
+pub const OP_INX: u8 = 0xE8u8
+pub const OP_INY: u8 = 0xC8u8
+pub const OP_TAX: u8 = 0xAAu8
+pub const OP_TXA: u8 = 0x8Au8
+pub const OP_TAY: u8 = 0xA8u8
+pub const OP_TYA: u8 = 0x98u8
+pub const OP_CMP_IMM: u8 = 0xC9u8
+pub const OP_BNE: u8 = 0xD0u8
+pub const OP_BEQ: u8 = 0xF0u8
+pub const OP_JMP_ABS: u8 = 0x4Cu8
+pub const OP_STA_ZP: u8 = 0x85u8
+pub const OP_LDA_ZP: u8 = 0xA5u8
+pub const OP_CLC: u8 = 0x18u8
+pub const OP_SEC: u8 = 0x38u8
+pub const OP_NOP: u8 = 0xEAu8
+
+/// Explicit error domain for `vein_cpu6502` construction, fault injection, and stepping.
+@derive(Copy, Eq, Hash, Show)
+pub enum Cpu6502Error {
+    InvalidProgram(u8)
+    InvalidLane(u8)
+    InvalidSite(u16)
+    InvalidFaultKind(u8)
+    CircuitFault(vein.exec.ExecError)
+}
+
+/// Byte length (`1`, `2`, or `3`) of a supported 6502 opcode (unknown opcodes act as 1-byte NOP).
+pub fn opcode_len(op: u8) -> u8 {
+    match op {
+        OP_LDA_IMM | OP_LDX_IMM | OP_LDY_IMM | OP_ADC_IMM | OP_ADC_ZP | OP_SBC_IMM
+        | OP_AND_IMM | OP_ORA_IMM | OP_EOR_IMM | OP_INC_ZP | OP_DEC_ZP | OP_CMP_IMM
+        | OP_BNE | OP_BEQ | OP_STA_ZP | OP_LDA_ZP => 2u8
+        OP_JMP_ABS => 3u8
+        _ => 1u8
+    }
+}
+
+/// Return one of the 3 real assembled 64-byte 6502 demo ROMs (`0=Fibonacci`, `1=PulseMatrix`, `2=Checksum`).
+pub fn demo_rom(program_id: u8) -> [u8; 64] fails { Cpu6502Error } {
+    match program_id {
+        PROG_FIBONACCI => [
+            // 00..0B: Initialize a=0 (ZP[0]), b=1 (ZP[1]), X=0, Y=1
+            OP_LDA_IMM, 0x00u8,
+            OP_STA_ZP, 0x00u8,
+            OP_LDA_IMM, 0x01u8,
+            OP_STA_ZP, 0x01u8,
+            OP_LDX_IMM, 0x00u8,
+            OP_LDY_IMM, 0x01u8,
+            // 0C..34: Fibonacci loop computing next = a + b, shifting history through ZP[2..7]
+            OP_CLC,
+            OP_LDA_ZP, 0x00u8,
+            OP_ADC_ZP, 0x01u8,
+            OP_STA_ZP, 0x02u8,
+            OP_LDA_ZP, 0x06u8,
+            OP_STA_ZP, 0x07u8,
+            OP_LDA_ZP, 0x05u8,
+            OP_STA_ZP, 0x06u8,
+            OP_LDA_ZP, 0x04u8,
+            OP_STA_ZP, 0x05u8,
+            OP_LDA_ZP, 0x03u8,
+            OP_STA_ZP, 0x04u8,
+            OP_LDA_ZP, 0x02u8,
+            OP_STA_ZP, 0x03u8,
+            OP_LDA_ZP, 0x01u8,
+            OP_STA_ZP, 0x00u8,
+            OP_LDA_ZP, 0x02u8,
+            OP_STA_ZP, 0x01u8,
+            OP_INX,
+            OP_INY,
+            OP_CMP_IMM, 0xE9u8,        // Stop at 233 (0xE9) before 8-bit overflow
+            OP_BNE, 0xD7u8,            // Branch back to 0x0C (0x35 + 0xD7 = 0x0C)
+            OP_JMP_ABS, 0x00u8, 0x00u8,
+            OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP,
+        ]
+        PROG_PULSE_MATRIX => [
+            // 00..13: Seed symmetric diamond across LED rows ZP[0..3]
+            OP_LDA_IMM, 0x81u8,
+            OP_STA_ZP, 0x00u8,
+            OP_LDA_IMM, 0x42u8,
+            OP_STA_ZP, 0x01u8,
+            OP_LDA_IMM, 0x24u8,
+            OP_STA_ZP, 0x02u8,
+            OP_LDA_IMM, 0x18u8,
+            OP_STA_ZP, 0x03u8,
+            OP_LDX_IMM, 0x01u8,
+            OP_LDY_IMM, 0xFFu8,
+            // 14..39: Live bitwise/shift animation across all 8 LED rows ZP[0..7]
+            OP_LDA_ZP, 0x00u8,
+            OP_ASL_A,
+            OP_ORA_IMM, 0x01u8,
+            OP_STA_ZP, 0x04u8,
+            OP_EOR_IMM, 0x5Au8,
+            OP_STA_ZP, 0x05u8,
+            OP_LSR_A,
+            OP_STA_ZP, 0x06u8,
+            OP_AND_IMM, 0x7Eu8,
+            OP_STA_ZP, 0x07u8,
+            OP_INC_ZP, 0x00u8,
+            OP_DEC_ZP, 0x01u8,
+            OP_INC_ZP, 0x02u8,
+            OP_DEC_ZP, 0x03u8,
+            OP_INX,
+            OP_TXA,
+            OP_TAY,
+            OP_TYA,
+            OP_TAX,
+            OP_CMP_IMM, 0x00u8,
+            OP_BNE, 0xDDu8,            // Branch back to 0x14 (0x37 + 0xDD = 0x14)
+            OP_JMP_ABS, 0x00u8, 0x00u8,
+            OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP, OP_NOP,
+        ]
+        PROG_CHECKSUM => [
+            // 00..0B: Seed running checksum accumulator & hash state
+            OP_LDA_IMM, 0x55u8,
+            OP_STA_ZP, 0x00u8,
+            OP_LDA_IMM, 0xA5u8,
+            OP_STA_ZP, 0x01u8,
+            OP_LDX_IMM, 0x10u8,
+            OP_LDY_IMM, 0x03u8,
+            // 0C..3E: Mix ADC/SBC/EOR/ORA/AND/ASL/LSR/INC/DEC/NOP/BEQ/JMP
+            OP_CLC,
+            OP_LDA_ZP, 0x00u8,
+            OP_ADC_IMM, 0x1Du8,
+            OP_EOR_IMM, 0xA3u8,
+            OP_ASL_A,
+            OP_STA_ZP, 0x02u8,
+            OP_SEC,
+            OP_SBC_IMM, 0x07u8,
+            OP_ORA_IMM, 0x11u8,
+            OP_STA_ZP, 0x03u8,
+            OP_LSR_A,
+            OP_AND_IMM, 0x7Fu8,
+            OP_STA_ZP, 0x00u8,
+            OP_STA_ZP, 0x04u8,
+            OP_INC_ZP, 0x01u8,
+            OP_DEC_ZP, 0x04u8,
+            OP_LDA_ZP, 0x01u8,
+            OP_STA_ZP, 0x05u8,
+            OP_EOR_IMM, 0xFFu8,
+            OP_STA_ZP, 0x06u8,
+            OP_STA_ZP, 0x07u8,
+            OP_NOP,
+            OP_INX,
+            OP_TXA,
+            OP_CMP_IMM, 0x20u8,
+            OP_BEQ, 0x03u8,            // 0x39 + 3 = 0x3C (restart)
+            OP_JMP_ABS, 0x0Cu8, 0x00u8,
+            OP_JMP_ABS, 0x00u8, 0x00u8,
+            OP_NOP,
+        ]
+        _ => fail .InvalidProgram(program_id)
+    }
+}

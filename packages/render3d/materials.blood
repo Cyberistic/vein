@@ -1,0 +1,170 @@
+namespace vein.render3d
+
+// Calibrated OpenPBR 1.0 material descriptors and Blood-brand presets.
+// Warm bone specular highlight constant matches blood-lang.org studio lighting grammar.
+
+/// Warm bone studio specular highlight (`#F7F3E9` linear-calibrated).
+pub const COL_BONE_R: f32 = 0.97f32
+pub const COL_BONE_G: f32 = 0.951f32
+pub const COL_BONE_B: f32 = 0.912f32
+
+pub const MATERIAL_FLOATS: u64 = 16u64
+
+pub const PRESET_OBSIDIAN_SLAB: u32 = 0u32
+pub const PRESET_SMOKED_GLASS: u32 = 1u32
+pub const PRESET_OXBLOOD_ENAMEL: u32 = 2u32
+pub const PRESET_ARTERIAL_RUBY: u32 = 3u32
+pub const PRESET_BRUSHED_GOLD: u32 = 4u32
+pub const PRESET_ANODIZED_ALUMINUM: u32 = 5u32
+pub const PRESET_SOLDER_MASK: u32 = 6u32
+pub const PRESET_EMERALD_CRYSTAL: u32 = 7u32
+pub const PRESET_SAPPHIRE_GLASS: u32 = 8u32
+pub const PRESET_COUNT: u32 = 9u32
+
+/// 64-byte OpenPBR 1.0 material descriptor (16 floats, directly uploadable to WebGL2/WebGPU UBOs).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Material3D {
+    pub albedo_r: f32
+    pub albedo_g: f32
+    pub albedo_b: f32
+    pub opacity: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub clearcoat: f32
+    pub clearcoat_roughness: f32
+    pub emissive_r: f32
+    pub emissive_g: f32
+    pub emissive_b: f32
+    pub emissive_intensity: f32
+    pub fresnel_power: f32
+    pub transmission: f32
+    pub absorption: f32
+    pub ior: f32
+}
+
+/// Return the warm bone highlight RGB vector `(0.97, 0.951, 0.912)`.
+pub fn col_bone() -> Vec3 {
+    Vec3.new(COL_BONE_R, COL_BONE_G, COL_BONE_B)
+}
+
+pub fn Material3D.obsidian_slab() -> Material3D {
+    Material3D {
+        albedo_r: 0.055f32, albedo_g: 0.068f32, albedo_b: 0.095f32, opacity: 1.0f32,
+        metallic: 0.12f32, roughness: 0.34f32, clearcoat: 0.45f32, clearcoat_roughness: 0.14f32,
+        emissive_r: 0.0f32, emissive_g: 0.0f32, emissive_b: 0.0f32, emissive_intensity: 0.0f32,
+        fresnel_power: 3.5f32, transmission: 0.0f32, absorption: 0.0f32, ior: 1.52f32,
+    }
+}
+
+pub fn Material3D.smoked_glass() -> Material3D {
+    Material3D {
+        albedo_r: 0.14f32, albedo_g: 0.16f32, albedo_b: 0.20f32, opacity: 0.54f32,
+        metallic: 0.04f32, roughness: 0.16f32, clearcoat: 0.92f32, clearcoat_roughness: 0.06f32,
+        emissive_r: 0.08f32, emissive_g: 0.12f32, emissive_b: 0.18f32, emissive_intensity: 0.12f32,
+        fresnel_power: 4.0f32, transmission: 0.72f32, absorption: 1.4f32, ior: 1.50f32,
+    }
+}
+
+pub fn Material3D.oxblood_enamel() -> Material3D {
+    Material3D {
+        albedo_r: 0.34f32, albedo_g: 0.035f32, albedo_b: 0.055f32, opacity: 1.0f32,
+        metallic: 0.06f32, roughness: 0.18f32, clearcoat: 0.96f32, clearcoat_roughness: 0.05f32,
+        emissive_r: 0.55f32, emissive_g: 0.04f32, emissive_b: 0.08f32, emissive_intensity: 0.18f32,
+        fresnel_power: 3.8f32, transmission: 0.15f32, absorption: 2.8f32, ior: 1.56f32,
+    }
+}
+
+pub fn Material3D.arterial_ruby() -> Material3D {
+    Material3D {
+        albedo_r: 0.78f32, albedo_g: 0.06f32, albedo_b: 0.14f32, opacity: 0.94f32,
+        metallic: 0.02f32, roughness: 0.10f32, clearcoat: 1.0f32, clearcoat_roughness: 0.03f32,
+        emissive_r: 0.92f32, emissive_g: 0.12f32, emissive_b: 0.22f32, emissive_intensity: 0.42f32,
+        fresnel_power: 4.2f32, transmission: 0.58f32, absorption: 3.4f32, ior: 1.76f32,
+    }
+}
+
+pub fn Material3D.brushed_gold() -> Material3D {
+    Material3D {
+        albedo_r: 0.95f32, albedo_g: 0.78f32, albedo_b: 0.42f32, opacity: 1.0f32,
+        metallic: 0.94f32, roughness: 0.24f32, clearcoat: 0.35f32, clearcoat_roughness: 0.12f32,
+        emissive_r: 0.98f32, emissive_g: 0.84f32, emissive_b: 0.48f32, emissive_intensity: 0.14f32,
+        fresnel_power: 2.6f32, transmission: 0.0f32, absorption: 0.0f32, ior: 1.50f32,
+    }
+}
+
+pub fn Material3D.anodized_aluminum() -> Material3D {
+    Material3D {
+        albedo_r: 0.19f32, albedo_g: 0.21f32, albedo_b: 0.25f32, opacity: 1.0f32,
+        metallic: 0.86f32, roughness: 0.32f32, clearcoat: 0.28f32, clearcoat_roughness: 0.18f32,
+        emissive_r: 0.0f32, emissive_g: 0.0f32, emissive_b: 0.0f32, emissive_intensity: 0.0f32,
+        fresnel_power: 2.8f32, transmission: 0.0f32, absorption: 0.0f32, ior: 1.50f32,
+    }
+}
+
+pub fn Material3D.solder_mask() -> Material3D {
+    Material3D {
+        albedo_r: 0.048f32, albedo_g: 0.056f32, albedo_b: 0.068f32, opacity: 1.0f32,
+        metallic: 0.05f32, roughness: 0.42f32, clearcoat: 0.52f32, clearcoat_roughness: 0.20f32,
+        emissive_r: 0.0f32, emissive_g: 0.0f32, emissive_b: 0.0f32, emissive_intensity: 0.0f32,
+        fresnel_power: 3.2f32, transmission: 0.0f32, absorption: 0.0f32, ior: 1.48f32,
+    }
+}
+
+pub fn Material3D.emerald_crystal() -> Material3D {
+    Material3D {
+        albedo_r: 0.08f32, albedo_g: 0.58f32, albedo_b: 0.34f32, opacity: 0.86f32,
+        metallic: 0.02f32, roughness: 0.07f32, clearcoat: 1.0f32, clearcoat_roughness: 0.03f32,
+        emissive_r: 0.14f32, emissive_g: 0.78f32, emissive_b: 0.44f32, emissive_intensity: 0.22f32,
+        fresnel_power: 4.5f32, transmission: 0.78f32, absorption: 2.2f32, ior: 1.58f32,
+    }
+}
+
+pub fn Material3D.sapphire_glass() -> Material3D {
+    Material3D {
+        albedo_r: 0.14f32, albedo_g: 0.46f32, albedo_b: 0.82f32, opacity: 0.82f32,
+        metallic: 0.03f32, roughness: 0.08f32, clearcoat: 1.0f32, clearcoat_roughness: 0.03f32,
+        emissive_r: 0.24f32, emissive_g: 0.72f32, emissive_b: 0.96f32, emissive_intensity: 0.24f32,
+        fresnel_power: 4.4f32, transmission: 0.76f32, absorption: 1.9f32, ior: 1.77f32,
+    }
+}
+
+/// Resolve a preset by ID (`0..=8`). Returns `.None` for unknown preset IDs.
+pub fn Material3D.preset(preset_id: u32) -> Option<Material3D> {
+    match preset_id {
+        0u32 => .Some(Material3D.obsidian_slab())
+        1u32 => .Some(Material3D.smoked_glass())
+        2u32 => .Some(Material3D.oxblood_enamel())
+        3u32 => .Some(Material3D.arterial_ruby())
+        4u32 => .Some(Material3D.brushed_gold())
+        5u32 => .Some(Material3D.anodized_aluminum())
+        6u32 => .Some(Material3D.solder_mask())
+        7u32 => .Some(Material3D.emerald_crystal())
+        8u32 => .Some(Material3D.sapphire_glass())
+        _ => .None
+    }
+}
+
+/// Write 16 packed OpenPBR floats into `out[0..16]`.
+pub fn Material3D.write_into(m: Material3D, mut out: [f32]) -> bool {
+    if out.len() < MATERIAL_FLOATS {
+        return false
+    }
+    out[0u64] = m.albedo_r
+    out[1u64] = m.albedo_g
+    out[2u64] = m.albedo_b
+    out[3u64] = m.opacity
+    out[4u64] = m.metallic
+    out[5u64] = m.roughness
+    out[6u64] = m.clearcoat
+    out[7u64] = m.clearcoat_roughness
+    out[8u64] = m.emissive_r
+    out[9u64] = m.emissive_g
+    out[10u64] = m.emissive_b
+    out[11u64] = m.emissive_intensity
+    out[12u64] = m.fresnel_power
+    out[13u64] = m.transmission
+    out[14u64] = m.absorption
+    out[15u64] = m.ior
+    true
+}

@@ -1,0 +1,76 @@
+export {
+  mat4ComposeTRS,
+  mat4Identity,
+  mat4Invert,
+  mat4LookAt,
+  mat4Mul,
+  mat4Perspective,
+  mat4TransformPoint,
+  normalMatrix3,
+  rayBox,
+  rayFromNdc,
+  rayPlaneY,
+  v3Add,
+  v3Cross,
+  v3Dot,
+  v3Len,
+  v3Lerp,
+  v3Norm,
+  v3Scale,
+  v3Sub,
+  vec3,
+  type Mat3,
+  type Mat4,
+  type Ray,
+  type Vec3,
+  type Vec4,
+} from './math.ts'
+
+export {
+  OrbitCamera,
+  type OrbitCameraOptions,
+  type ScreenProjection,
+} from './camera.ts'
+
+export {
+  createBeveledBox,
+  createBox,
+  createCylinder,
+  createLines,
+  createPlane,
+  createSphere,
+  createTorus,
+  createTube,
+  mergeGeometries,
+  parseWrlGeometry,
+  transformGeometry,
+  type GeometryData,
+  type WrlMaterial,
+  type WrlPart,
+} from './geometry.ts'
+
+export {
+  Gl3dEngine,
+  type BlendMode,
+  type BloomConfig,
+  type CameraFrame,
+  type CustomProgramHandle,
+  type DrawState,
+  type Gl3dOptions,
+  type MeshHandle,
+  type PbrMaterial,
+  type StudioLighting,
+  type TextureHandle,
+  type UniformValue,
+} from './engine.ts'
+
+export {
+  VEIN3D_ABI_VERSION,
+  VEIN3D_PRESETS,
+  Vein3dWasm,
+  type RayHit,
+  type Vein3dCameraParams,
+  type Vein3dCameraResult,
+  type Vein3dMaterialResult,
+  type Vein3dPresetId,
+} from './wasm3d.ts'

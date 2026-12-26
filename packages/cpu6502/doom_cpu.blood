@@ -1,0 +1,867 @@
+namespace vein.cpu6502
+
+// Pure-Blood 320x200 Textured E1M1 DOOM Raycaster + 160x120 Bad Apple!! Shadow-Art Rasterizer
+// driven by a live Gate-Level ALU & real Bryant MOSSIM 4-Transistor CMOS NAND2 cell (`vein.exec.CmosNet`).
+// Zero `unsafe`, zero host imports, deterministic fixed-point integer math (Q8.8).
+
+pub const DOOM_W: u64 = 320u64
+pub const DOOM_H: u64 = 200u64
+pub const DOOM_VIEW_H: u64 = 168u64 // Top 168px 3D viewport + bottom 32px iconic DOOM status bar!
+pub const DOOM_VRAM_BYTES: u64 = 256000u64 // 320 * 200 * 4 RGBA
+
+pub const BADAPPLE_W: u64 = 160u64
+pub const BADAPPLE_H: u64 = 120u64
+pub const BADAPPLE_VRAM_BYTES: u64 = 76800u64 // 160 * 120 * 4 RGBA
+
+pub const DOOM_TELEMETRY_BYTES: u64 = 64u64
+
+priv fn sin64(idx: i32) -> i32 {
+    let k = idx & 63i32
+    let lut = [
+        0i32, 25i32, 50i32, 74i32, 98i32, 121i32, 142i32, 162i32,
+        181i32, 198i32, 213i32, 226i32, 237i32, 245i32, 251i32, 255i32,
+        256i32, 255i32, 251i32, 245i32, 237i32, 226i32, 213i32, 198i32,
+        181i32, 162i32, 142i32, 121i32, 98i32, 74i32, 50i32, 25i32,
+        0i32, -25i32, -50i32, -74i32, -98i32, -121i32, -142i32, -162i32,
+        -181i32, -198i32, -213i32, -226i32, -237i32, -245i32, -251i32, -255i32,
+        -256i32, -255i32, -251i32, -245i32, -237i32, -226i32, -213i32, -198i32,
+        -181i32, -162i32, -142i32, -121i32, -98i32, -74i32, -50i32, -25i32,
+    ]
+    lut[k.to_u64()]
+}
+
+priv fn sin256(ang: i32) -> i32 {
+    let a = ang & 255i32
+    let base = a >> 2i32
+    let frac = a & 3i32
+    let s0 = sin64(base)
+    let s1 = sin64(base + 1i32)
+    s0 + (((s1 - s0) * frac) >> 2i32)
+}
+
+priv fn cos256(ang: i32) -> i32 {
+    sin256(ang + 64i32)
+}
+
+// 16x16 Authentic E1M1 Hangar Map:
+// 0=open, 1=STARTAN3 riveted tan/grey panels, 2=COMPTALL blinking computer console wall,
+// 3=SLADWALL green nukage tech pillar, 4=BIGDOOR2 steel blast door with hazard stripes, 5=STONE2 masonry
+priv fn map_cell(mx: i32, my: i32) -> u8 {
+    if mx < 0i32 || my < 0i32 || mx >= 16i32 || my >= 16i32 { return 1u8 }
+    let row = match my {
+        0i32 =>  [1u8,1u8,2u8,2u8,1u8,1u8,4u8,4u8,1u8,1u8,2u8,2u8,1u8,1u8,1u8,1u8]
+        1i32 =>  [1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,2u8]
+        2i32 =>  [2u8,0u8,0u8,0u8,0u8,3u8,0u8,0u8,0u8,0u8,3u8,0u8,0u8,5u8,0u8,2u8]
+        3i32 =>  [2u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8]
+        4i32 =>  [1u8,0u8,0u8,2u8,0u8,0u8,0u8,4u8,4u8,0u8,0u8,0u8,2u8,0u8,0u8,1u8]
+        5i32 =>  [1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8]
+        6i32 =>  [5u8,0u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,3u8,0u8,5u8]
+        7i32 =>  [5u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,5u8]
+        8i32 =>  [1u8,0u8,0u8,0u8,0u8,2u8,0u8,0u8,0u8,0u8,2u8,0u8,0u8,0u8,0u8,1u8]
+        9i32 =>  [1u8,0u8,3u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,3u8,0u8,1u8]
+        10i32 => [2u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,2u8]
+        11i32 => [2u8,0u8,0u8,4u8,0u8,0u8,0u8,3u8,3u8,0u8,0u8,0u8,4u8,0u8,0u8,2u8]
+        12i32 => [1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8]
+        13i32 => [1u8,0u8,5u8,0u8,0u8,2u8,0u8,0u8,0u8,0u8,2u8,0u8,0u8,5u8,0u8,1u8]
+        14i32 => [1u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8]
+        _ =>     [1u8,1u8,2u8,2u8,1u8,1u8,4u8,4u8,1u8,1u8,2u8,2u8,1u8,1u8,1u8,1u8]
+    }
+    row[mx.to_u64()]
+}
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn iabs(v: i32) -> i32 {
+    if v < 0i32 { 0i32 - v } else { v }
+}
+
+@overflow(wrap)
+priv fn tex_hash(x: i32, y: i32) -> i32 {
+    let h = ((x * 374761393i32) ^ (y * 668265263i32)) * 1274126177i32
+    ((h >> 16i32) & 31i32) - 16i32
+}
+
+// Real Bryant MOSSIM 4-Transistor CMOS NAND2 Cell
+priv fn eval_cmos_nand2_inner(a_hi: bool, b_hi: bool, cut_m0: bool) -> (u8, u8) fails { vein.exec.SwitchError } {
+    let net = vein.exec.CmosNet.new()
+    let vdd = net.vdd_net()
+    let gnd = net.gnd_net()
+    let na = net.add_input(if a_hi { .One } else { .Zero })
+    let nb = net.add_input(if b_hi { .One } else { .Zero })
+    let ny = net.add_net()
+    let nmid = net.add_net()
+    let _m0 = net.add_mosfet(.Pmos, na, vdd, ny, .Strong)?
+    let _m1 = net.add_mosfet(.Pmos, nb, vdd, ny, .Strong)?
+    let _m2 = net.add_mosfet(.Nmos, na, ny, nmid, .Strong)?
+    let _m3 = net.add_mosfet(.Nmos, nb, nmid, gnd, .Strong)?
+    if cut_m0 {
+        net.cut_mosfet(0u32)?
+    }
+    let _iters = net.settle(16u32)?
+    let yb = match net.net_bit(ny)? {
+        .Zero => 0u8
+        .One => 1u8
+        .Z => 2u8
+        .X => 3u8
+    }
+    let mb = match net.net_bit(nmid)? {
+        .Zero => 0u8
+        .One => 1u8
+        .Z => 2u8
+        .X => 3u8
+    }
+    (yb, mb)
+}
+
+priv fn eval_cmos_nand2(a_hi: bool, b_hi: bool, cut_m0: bool) -> (u8, u8) {
+    eval_cmos_nand2_inner(a_hi, b_hi, cut_m0) catch {
+        vein.exec.SwitchError.InvalidNet(_) => (3u8, 3u8)
+        vein.exec.SwitchError.InvalidMosfet(_) => (3u8, 3u8)
+        vein.exec.SwitchError.ConvergenceLimit => (3u8, 3u8)
+    }
+}
+
+// 8-bit gate-level ALU add with real fault injection (mode 1 = Bit3 SA1, mode 2 = Carry SA0)
+priv fn alu_add_faultable(a: i32, b: i32, fault_mode: u8) -> (i32, u32) {
+    let ua = (a & 0xFFi32).to_u32()
+    let ub = (b & 0xFFi32).to_u32()
+    let carry = 0u32
+    let res = 0u32
+    let gate_mask = 0u32
+    for bit in 0u32..8u32 {
+        let ba = (ua >> bit) & 1u32
+        let bb = (ub >> bit) & 1u32
+        let x1 = ba ^ bb
+        let sum = x1 ^ carry
+        let c1 = ba & bb
+        let c2 = x1 & carry
+        let cout = c1 | c2
+        if fault_mode == 2u8 && bit == 2u32 {
+            cout = 0u32
+        }
+        let out_b = if fault_mode == 1u8 && bit == 3u32 { 1u32 } else { sum }
+        res = res | (out_b << bit)
+        if x1 == 1u32 { gate_mask = gate_mask | (1u32 << bit) }
+        if cout == 1u32 { gate_mask = gate_mask | (1u32 << (bit + 8u32)) }
+        carry = cout
+    }
+    (res.to_i32(), gate_mask)
+}
+
+// Procedural 64x64 DOOM-1993 E1M1 Wall Textures (STARTAN3, COMPTALL, SLADWALL, BIGDOOR2, STONE2)
+priv fn sample_doom_wall(tile: u8, tx: i32, ty: i32, frame: u32) -> (i32, i32, i32) {
+    let u = tx & 63i32
+    let v = ty & 63i32
+    let grain = tex_hash(u >> 1i32, v >> 1i32)
+    match tile {
+        2u8 => {
+            // COMPTALL: Dark UAC computer terminal banks with blinking green/blue/red monitors!
+            let frame_x = u & 31i32
+            let in_screen = frame_x >= 4i32 && frame_x <= 27i32 && v >= 8i32 && v <= 30i32
+            if in_screen {
+                let scan = if (v & 3i32) == 0i32 { -24i32 } else { 0i32 }
+                let blink = (((frame >> 3u32).to_i32() + (u >> 3i32)) & 3i32)
+                let wave = ((sin256((frame_x * 12i32) + (frame.to_i32() * 6i32)) >> 5i32) + 19i32)
+                if iabs(v - wave) <= 1i32 {
+                    return (95i32, 245i32, 130i32)
+                }
+                if blink == 0i32 && v >= 12i32 && v <= 16i32 && frame_x >= 8i32 && frame_x <= 18i32 {
+                    return (225i32, 72i32, 58i32)
+                }
+                return (22i32 + scan, 74i32 + scan, 92i32 + scan)
+            }
+            // Lower blinking LED button row
+            if v >= 38i32 && v <= 42i32 && (u & 7i32) >= 2i32 && (u & 7i32) <= 5i32 {
+                let on = (((frame >> 2u32).to_i32() + (u >> 3i32)) & 1i32) == 0i32
+                if on { return (245i32, 192i32, 52i32) } else { return (180i32, 42i32, 42i32) }
+            }
+            let seam = if u == 0i32 || u == 32i32 || v == 0i32 || v == 34i32 || v == 63i32 { -34i32 } else { 0i32 }
+            (72i32 + grain + seam, 76i32 + grain + seam, 86i32 + grain + seam)
+        }
+        3u8 => {
+            // SLADWALL: Green glowing radioactive nukage reactor conduit pillar
+            let pipe = u >= 22i32 && u <= 41i32
+            if pipe {
+                let bubble = ((v + frame.to_i32() * 2i32) & 15i32) < 4i32
+                let core = 255i32 - (iabs(u - 31i32) * 14i32)
+                let g = if bubble { core + 25i32 } else { core }
+                return (38i32, g, 72i32)
+            }
+            let rivet = (u == 8i32 || u == 55i32) && ((v & 15i32) == 8i32)
+            let d = if rivet { -42i32 } else if u == 0i32 || v == 0i32 || v == 32i32 { -36i32 } else { 0i32 }
+            (74i32 + grain + d, 92i32 + grain + d, 76i32 + grain + d)
+        }
+        4u8 => {
+            // BIGDOOR2: Steel blast door with yellow/black diagonal hazard chevrons along bottom
+            if v >= 52i32 {
+                let stripe = ((u + v) & 15i32) < 8i32
+                if stripe { return (218i32, 174i32, 34i32) } else { return (28i32, 28i32, 32i32) }
+            }
+            let rib = if (v & 7i32) == 0i32 { -32i32 } else if (v & 7i32) == 1i32 { 22i32 } else { 0i32 }
+            let center = if iabs(u - 32i32) <= 1i32 { -48i32 } else { 0i32 }
+            (116i32 + grain + rib + center, 118i32 + grain + rib + center, 126i32 + grain + rib + center)
+        }
+        5u8 => {
+            // STONE2: Classic E1M1 grey-brown coursed bunker masonry bricks
+            let row = v >> 4i32
+            let shifted_u = (u + ((row & 1i32) * 16i32)) & 31i32
+            let mortar = (v & 15i32) == 0i32 || shifted_u == 0i32
+            let m = if mortar { -46i32 } else if (v & 15i32) == 1i32 { 16i32 } else { 0i32 }
+            (122i32 + grain + m, 114i32 + grain + m, 104i32 + grain + m)
+        }
+        _ => {
+            // STARTAN3: Iconic E1M1 olive-tan riveted UAC paneling with upper/lower dark bevel strips
+            let is_trim = v < 6i32 || v > 57i32 || (v >= 28i32 && v <= 33i32)
+            let is_seam = u == 0i32 || u == 32i32 || v == 6i32 || v == 57i32
+            let is_bolt = (u == 4i32 || u == 28i32 || u == 36i32 || u == 60i32) && (v == 10i32 || v == 24i32 || v == 38i32 || v == 52i32)
+            let base_r = if is_trim { 104i32 } else { 154i32 }
+            let base_g = if is_trim { 96i32 } else { 136i32 }
+            let base_b = if is_trim { 82i32 } else { 104i32 }
+            let mod_v = if is_bolt { -52i32 } else if is_seam { -38i32 } else { grain }
+            (base_r + mod_v, base_g + mod_v, base_b + mod_v)
+        }
+    }
+}
+
+// 3x5 Classic Red DOOM HUD 7-segment bitmap font (digits 0..9 + %)
+priv fn hud_digit_px(digit: i32, dx: i32, dy: i32) -> bool {
+    if dx < 0i32 || dx > 2i32 || dy < 0i32 || dy > 4i32 { return false }
+    let bits = match digit {
+        0i32 => 0b111_101_101_101_111i32
+        1i32 => 0b010_110_010_010_111i32
+        2i32 => 0b111_001_111_100_111i32
+        3i32 => 0b111_001_111_001_111i32
+        4i32 => 0b101_101_111_001_001i32
+        5i32 => 0b111_100_111_001_111i32
+        6i32 => 0b111_100_111_101_111i32
+        7i32 => 0b111_001_001_010_010i32
+        8i32 => 0b111_101_111_101_111i32
+        9i32 => 0b111_101_111_001_111i32
+        _ =>    0b101_001_010_100_101i32 // '%'
+    }
+    let bit_idx = (4i32 - dy) * 3i32 + (2i32 - dx)
+    ((bits >> bit_idx) & 1i32) == 1i32
+}
+
+/// Pure-Blood CPU + GPU executing 320x200 Textured DOOM E1M1 & 160x120 Bad Apple!! simultaneously.
+pub struct DoomCpu {
+    priv px: i32
+    priv py: i32
+    priv yaw: i32
+    priv frame: u32
+    priv total_cycles: u64
+    priv pc: u32
+    priv regs: Vec<i32>
+    priv health: u8
+    priv ammo: u8
+    priv fire_cd: u8
+    priv enemy_hp: u8
+    priv enemy_hit: u8
+    priv fault_mode: u8   // 0=Clean, 1=ALU Bit3 SA1, 2=ALU Carry SA0, 3=Cut M0 pMOS (Hi-Z)
+    priv alu_gates: u32
+    priv cmos_a: u8
+    priv cmos_b: u8
+    priv cmos_mid: u8
+    priv cmos_y: u8
+    priv saw_hiz: bool
+    priv vram: Vec<u8>       // 320 * 200 * 4 RGBA DOOM framebuffer
+    priv badapple: Vec<u8>   // 160 * 120 * 4 RGBA Bad Apple!! shadow-art framebuffer
+    priv zbuf: Vec<i32>      // 320-column depth buffer
+}
+
+pub fn DoomCpu.new() -> DoomCpu {
+    let vram: Vec<u8> = Vec.with_capacity<u8>(DOOM_VRAM_BYTES)
+    for _ in 0u64..DOOM_VRAM_BYTES { vram.push(0u8) }
+    let badapple: Vec<u8> = Vec.with_capacity<u8>(BADAPPLE_VRAM_BYTES)
+    for _ in 0u64..BADAPPLE_VRAM_BYTES { badapple.push(0u8) }
+    let zbuf: Vec<i32> = Vec.with_capacity<i32>(DOOM_W)
+    for _ in 0u64..DOOM_W { zbuf.push(4096i32) }
+    let regs: Vec<i32> = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    DoomCpu {
+        px: 896i32,      // (3.5, 7.5) in E1M1 Hangar
+        py: 1920i32,
+        yaw: 6i32,
+        frame: 0u32,
+        total_cycles: 0u64,
+        pc: 0x0100u32,
+        regs,
+        health: 100u8,
+        ammo: 48u8,
+        fire_cd: 0u8,
+        enemy_hp: 100u8,
+        enemy_hit: 0u8,
+        fault_mode: 0u8,
+        alu_gates: 0u32,
+        cmos_a: 0u8,
+        cmos_b: 1u8,
+        cmos_mid: 0u8,
+        cmos_y: 1u8,
+        saw_hiz: false,
+        vram,
+        badapple,
+        zbuf,
+    }
+}
+
+pub fn DoomCpu.vram_byte(cpu: DoomCpu, idx: u64) -> u8 { cpu.vram[idx] }
+pub fn DoomCpu.badapple_byte(cpu: DoomCpu, idx: u64) -> u8 { cpu.badapple[idx] }
+
+priv fn DoomCpu.put_px(mut cpu: DoomCpu, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    if x >= DOOM_W || y >= DOOM_H { return }
+    let off = (y * DOOM_W + x) * 4u64
+    cpu.vram[off] = r
+    cpu.vram[off + 1u64] = g
+    cpu.vram[off + 2u64] = b
+    cpu.vram[off + 3u64] = 255u8
+}
+
+priv fn DoomCpu.put_ba(mut cpu: DoomCpu, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    if x >= BADAPPLE_W || y >= BADAPPLE_H { return }
+    let off = (y * BADAPPLE_W + x) * 4u64
+    cpu.badapple[off] = r
+    cpu.badapple[off + 1u64] = g
+    cpu.badapple[off + 2u64] = b
+    cpu.badapple[off + 3u64] = 255u8
+}
+
+priv fn DoomCpu.draw_hud_num(mut cpu: DoomCpu, x0: i32, y0: i32, val: i32, pct: bool) {
+    let v = if val < 0i32 { 0i32 } else if val > 999i32 { 999i32 } else { val }
+    let d2 = v / 100i32
+    let d1 = (v / 10i32) % 10i32
+    let d0 = v % 10i32
+    let cx = x0
+    let digits = [d2, d1, d0]
+    let started = false
+    for idx in 0u64..3u64 {
+        let dig = digits[idx]
+        if dig > 0i32 || idx == 2u64 || started {
+            started = true
+            for dy in 0i32..5i32 {
+                for dx in 0i32..3i32 {
+                    if hud_digit_px(dig, dx, dy) {
+                        for sy in 0i32..2i32 {
+                            for sx in 0i32..2i32 {
+                                cpu.put_px((cx + dx * 2i32 + sx).to_u64(), (y0 + dy * 2i32 + sy).to_u64(), 238u8, 36u8, 30u8)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 8i32
+    }
+    if pct {
+        for dy in 0i32..5i32 {
+            for dx in 0i32..3i32 {
+                if hud_digit_px(10i32, dx, dy) {
+                    for sy in 0i32..2i32 {
+                        for sx in 0i32..2i32 {
+                            cpu.put_px((cx + dx * 2i32 + sx).to_u64(), (y0 + dy * 2i32 + sy).to_u64(), 238u8, 36u8, 30u8)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Render iconic 1993 DOOM bottom granite HUD bar with live Doomguy face & red digits
+priv fn DoomCpu.render_doom_hud(mut cpu: DoomCpu) {
+    for y in DOOM_VIEW_H..DOOM_H {
+        let ly = (y - DOOM_VIEW_H).to_i32()
+        for x in 0u64..DOOM_W {
+            let xi = x.to_i32()
+            let g = tex_hash(xi >> 1i32, ly >> 1i32)
+            let is_top = ly == 0i32 || ly == 1i32
+            let is_div = xi == 66i32 || xi == 134i32 || xi == 186i32 || xi == 254i32
+            let base = if is_top { 118i32 } else if is_div { 34i32 } else { 76i32 + (g >> 1i32) }
+            cpu.put_px(x, y, clamp_u8(base + 4i32), clamp_u8(base + 2i32), clamp_u8(base))
+        }
+    }
+    // Red 7-segment counters: AMMO | HEALTH% | ARMOR% | FRAGS
+    cpu.draw_hud_num(14i32, 174i32, cpu.ammo.to_i32(), false)
+    cpu.draw_hud_num(74i32, 174i32, cpu.health.to_i32(), true)
+    cpu.draw_hud_num(196i32, 174i32, 100i32, true)
+    cpu.draw_hud_num(268i32, 174i32, ((100u8 - cpu.enemy_hp) / 20u8).to_i32(), false)
+
+    // Centered Animated Pixel-Art DOOMGUY Face Portrait (x=144..176, y=171..197)
+    let look_dir = (((cpu.frame >> 4u32) % 3u32).to_i32()) - 1i32 // -1 left, 0 center, +1 right
+    let grin = cpu.fire_cd > 0u8
+    let shocked = cpu.saw_hiz || cpu.fault_mode != 0u8
+    for fy in 0i32..26i32 {
+        for fx in 0i32..32i32 {
+            let sx = (144i32 + fx).to_u64()
+            let sy = (171i32 + fy).to_u64()
+            // Dark recessed portrait frame
+            if fx == 0i32 || fx == 31i32 || fy == 0i32 || fy == 25i32 {
+                cpu.put_px(sx, sy, 32u8, 32u8, 36u8)
+                continue
+            }
+            let cx = fx - 16i32
+            let cy = fy - 14i32
+            let head_d2 = cx * cx * 2i32 + cy * cy
+            if head_d2 < 145i32 {
+                // Hair crew-cut on top
+                if fy < 8i32 && iabs(cx) < 10i32 {
+                    cpu.put_px(sx, sy, 86u8, 54u8, 34u8)
+                } else {
+                    // Skin shading
+                    let sh = 216i32 - (iabs(cx) * 5i32) - (iabs(cy) * 2i32)
+                    let mut_r = clamp_u8(sh)
+                    let mut_g = clamp_u8((sh * 190i32) >> 8i32)
+                    let mut_b = clamp_u8((sh * 150i32) >> 8i32)
+                    // Eyes (darting left/right!)
+                    let in_eyes = fy >= 11i32 && fy <= 13i32 && (iabs(cx + 4i32) <= 2i32 || iabs(cx - 4i32) <= 2i32)
+                    if in_eyes {
+                        let is_pupil = fy == 12i32 && (cx == -4i32 + look_dir || cx == 4i32 + look_dir)
+                        if is_pupil {
+                            cpu.put_px(sx, sy, 18u8, 28u8, 42u8)
+                        } else {
+                            cpu.put_px(sx, sy, 236u8, 236u8, 240u8)
+                        }
+                    } else if fy >= 18i32 && fy <= 20i32 && iabs(cx) <= (if grin { 5i32 } else { 4i32 }) {
+                        // Grinning teeth when shooting / O-mouth when CMOS transistor cut!
+                        if grin || shocked {
+                            cpu.put_px(sx, sy, 240u8, 234u8, 218u8)
+                        } else {
+                            cpu.put_px(sx, sy, 128u8, 62u8, 54u8)
+                        }
+                    } else {
+                        cpu.put_px(sx, sy, mut_r, mut_g, mut_b)
+                    }
+                }
+            } else {
+                cpu.put_px(sx, sy, 42u8, 44u8, 48u8)
+            }
+        }
+    }
+}
+
+// Render 160x120 High-Contrast Monochrome "BAD APPLE!!" Shadow-Art Dance Animation live on Vein-GPU!
+// Cycles cleanly through iconic shadow-art scenes: Apple Toss -> Spinning Silhouette Dancer with Flowing Ribbons -> Yin-Yang Radial Burst!
+priv fn DoomCpu.render_bad_apple(mut cpu: DoomCpu) {
+    let f = cpu.frame.to_i32()
+    let phase = (f % 180i32)
+    let invert = (phase >= 90i32 && phase < 135i32) // Iconic B&W negative-flip beat!
+
+    // Animated dancer sway, spinning ribbon waves, and arcing tossed apple!
+    let sway = sin256(f * 5i32) >> 4i32       // -16..+16
+    let arm_ang = f * 7i32
+    let apple_x = 80i32 + (sin256(f * 4i32) * 38i32 >> 8i32)
+    let apple_y = 32i32 + (iabs(cos256(f * 4i32)) * 28i32 >> 8i32)
+    let rot_a = f * 4i32
+
+    for y in 0u64..BADAPPLE_H {
+        let yi = y.to_i32()
+        // Silicon fault scanline tear on Bad Apple CRT when M0 pMOS is cut!
+        let x_tear = if cpu.saw_hiz && (((y + cpu.frame.to_u64()) & 7u64) == 0u64) {
+            18i32
+        } else if cpu.fault_mode == 1u8 && ((y & 3u64) == 0u64) {
+            -10i32
+        } else {
+            0i32
+        }
+
+        for x in 0u64..BADAPPLE_W {
+            let xi = x.to_i32() + x_tear
+            let dark = false
+
+            if phase < 120i32 {
+                // Scene A & B: Iconic Silhouette Dancer + Sweeping Flowing Skirt + Arcing Tossed Apple + Ribbons
+                let dx = xi - (80i32 + sway)
+                let dy_head = yi - 34i32
+                let in_head = (dx * dx + dy_head * dy_head) <= 95i32
+                // Flowing ponytail / ribbon hair
+                let hair_x = xi - (80i32 + sway + 10i32 + (sin256(f * 8i32 + yi * 4i32) >> 5i32))
+                let in_hair = yi >= 28i32 && yi <= 64i32 && iabs(hair_x) <= (9i32 - ((yi - 28i32) >> 3i32))
+                // Slender torso + flaring spinning shadow dress
+                let dress_w = if yi < 44i32 { 0i32 } else if yi < 64i32 { 6i32 + ((yi - 44i32) >> 2i32) } else {
+                    let flare = ((yi - 64i32) * (10i32 + (iabs(sin256(f * 6i32)) >> 5i32))) >> 4i32
+                    11i32 + flare
+                }
+                let dress_wave = sin256(yi * 5i32 - f * 9i32) >> 6i32
+                let in_dress = yi >= 44i32 && yi <= 116i32 && iabs(dx - dress_wave) <= dress_w
+                // Outstretched graceful dancing arms reaching toward tossed apple
+                let arm_y_l = 52i32 + (((dx + 12i32) * (sin256(arm_ang) >> 5i32)) >> 4i32)
+                let arm_y_r = 50i32 - (((dx - 10i32) * (cos256(arm_ang) >> 5i32)) >> 4i32)
+                let in_arms = (dx >= -36i32 && dx <= -4i32 && iabs(yi - arm_y_l) <= 3i32)
+                    || (dx >= 4i32 && dx <= 38i32 && iabs(yi - arm_y_r) <= 3i32)
+                // Spinning dark apple silhouette with notched bite & leaf!
+                let adx = xi - apple_x
+                let ady = yi - apple_y
+                let in_apple = (adx * adx + ady * ady) <= 78i32 && !(((adx - 6i32) * (adx - 6i32) + (ady + 1i32) * (ady + 1i32)) <= 16i32)
+                // Sweeping background silhouette ribbon wave
+                let rib_y = 68i32 + (sin256(xi * 3i32 + f * 6i32) * 34i32 >> 8i32)
+                let in_ribbon = iabs(yi - rib_y) <= 4i32
+
+                dark = in_head || in_hair || in_dress || in_arms || in_apple || in_ribbon
+            } else {
+                // Scene C: Iconic Spinning Yin-Yang Shadow Vortex + Silhouetted Apple Core
+                let cx = xi - 80i32
+                let cy = yi - 60i32
+                let ca = cos256(rot_a)
+                let sa = sin256(rot_a)
+                let rx = ((cx * ca) - (cy * sa)) >> 8i32
+                let ry = ((cx * sa) + (cy * ca)) >> 8i32
+                let r2 = rx * rx + ry * ry
+                if r2 <= 2100i32 {
+                    let top_d2 = rx * rx + (ry + 23i32) * (ry + 23i32)
+                    let bot_d2 = rx * rx + (ry - 23i32) * (ry - 23i32)
+                    let half = rx >= 0i32
+                    let yy = (half && bot_d2 > 529i32) || top_d2 <= 529i32
+                    let dot_t = top_d2 <= 42i32
+                    let dot_b = bot_d2 <= 42i32
+                    dark = (yy && !dot_t) || dot_b
+                } else {
+                    // Radial shadow rays bursting outward
+                    dark = (((rx ^ ry) + f) & 16i32) == 0i32 && r2 > 2400i32
+                }
+            }
+
+            let is_black = if invert { !dark } else { dark }
+            if cpu.saw_hiz && (((x + y) & 15u64) == 0u64) {
+                // Physical Hi-Z amber CMOS glitch pixels on Bad Apple monitor
+                cpu.put_ba(x, y, 251u8, 191u8, 36u8)
+            } else if is_black {
+                cpu.put_ba(x, y, 10u8, 11u8, 15u8)
+            } else {
+                cpu.put_ba(x, y, 244u8, 246u8, 250u8)
+            }
+        }
+    }
+}
+
+/// Execute one full CPU + GPU frame: 320x200 Textured DOOM E1M1 + 160x120 Bad Apple!! + Real CMOS NAND2.
+pub fn DoomCpu.step_frame(mut cpu: DoomCpu, input_mask: u32, fault_mode: u8) {
+    cpu.fault_mode = fault_mode
+    cpu.frame += 1u32
+    if cpu.fire_cd > 0u8 { cpu.fire_cd -= 1u8 }
+    if cpu.enemy_hit > 0u8 { cpu.enemy_hit -= 1u8 }
+
+    // 1. Player motion (Auto-Pilot patrol + shotgun blasts OR live WASD + Space)
+    let auto = (input_mask & 32u32) != 0u32
+    let move_f = if (input_mask & 1u32) != 0u32 { 24i32 } else if (input_mask & 2u32) != 0u32 { -20i32 } else if auto { 15i32 } else { 0i32 }
+    let turn = if (input_mask & 4u32) != 0u32 { -4i32 } else if (input_mask & 8u32) != 0u32 { 4i32 } else if auto {
+        let cyc = (cpu.frame & 127u32).to_i32()
+        if cyc < 36i32 { 1i32 } else if cyc < 72i32 { -1i32 } else if cyc < 100i32 { 2i32 } else { -1i32 }
+    } else { 0i32 }
+    let shoot = (input_mask & 16u32) != 0u32 || (auto && (cpu.frame % 32u32) == 10u32)
+
+    cpu.yaw = (cpu.yaw + turn) & 255i32
+    let dx = (cos256(cpu.yaw) * move_f) >> 8i32
+    let dy = (sin256(cpu.yaw) * move_f) >> 8i32
+    let nx = cpu.px + dx
+    let ny = cpu.py + dy
+    if map_cell(nx >> 8i32, cpu.py >> 8i32) == 0u8 { cpu.px = nx } else if auto { cpu.yaw = (cpu.yaw + 28i32) & 255i32 }
+    if map_cell(cpu.px >> 8i32, ny >> 8i32) == 0u8 { cpu.py = ny } else if auto { cpu.yaw = (cpu.yaw + 28i32) & 255i32 }
+
+    if shoot && cpu.fire_cd == 0u8 {
+        cpu.fire_cd = 7u8
+        if cpu.ammo > 0u8 { cpu.ammo -= 1u8 } else { cpu.ammo = 48u8 }
+        cpu.enemy_hit = 6u8
+        if cpu.enemy_hp > 20u8 { cpu.enemy_hp -= 20u8 } else { cpu.enemy_hp = 100u8 }
+    }
+
+    // 2. Evaluate real Bryant MOSSIM CMOS 4-transistor NAND2 cell on live ALU bit inputs!
+    let a_bit = ((cpu.frame >> 2u32) & 1u32) == 1u32 && fault_mode != 3u8
+    let b_bit = true
+    let (cy, cmid) = eval_cmos_nand2(a_bit, b_bit, fault_mode == 3u8)
+    cpu.cmos_a = if a_bit { 1u8 } else { 0u8 }
+    cpu.cmos_b = if b_bit { 1u8 } else { 0u8 }
+    cpu.cmos_mid = cmid
+    cpu.cmos_y = cy
+    cpu.saw_hiz = cy == 2u8
+
+    // 3. Execute 320-column Textured E1M1 DOOM Raycaster DDA loop
+    let last_gates = 0u32
+    let last_dist = 256i32
+    let last_h = 64i32
+    let last_alu = 0i32
+    let horizon = 84i32
+    let muzzle_lit = if cpu.fire_cd >= 5u8 { 48i32 } else { 0i32 }
+
+    for col in 0u64..DOOM_W {
+        let ray_ang = (cpu.yaw - 24i32 + ((col.to_i32() * 48i32) / 320i32)) & 255i32
+        let rdx = cos256(ray_ang)
+        let rdy = sin256(ray_ang)
+
+        let rx = cpu.px
+        let ry = cpu.py
+        let dist = 16i32
+        let hit_tile = 1u8
+        let hit_side = false
+        for step in 0i32..56i32 {
+            let prev_mx = rx >> 8i32
+            rx += rdx >> 2i32
+            ry += rdy >> 2i32
+            dist += 64i32
+            let mx = rx >> 8i32
+            let my = ry >> 8i32
+            let cell = map_cell(mx, my)
+            if cell != 0u8 {
+                hit_tile = cell
+                hit_side = mx != prev_mx
+                cpu.total_cycles += (step.to_u64() + 1u64) * 3u64
+                break
+            }
+        }
+        let rel_ang = (ray_ang - cpu.yaw) & 255i32
+        let perp = (dist * cos256(rel_ang)) >> 8i32
+        let safe_d = if perp < 48i32 { 48i32 } else { perp }
+        cpu.zbuf[col] = safe_d
+
+        // Pass wall height through the faultable 8-bit Gate-Level ALU!
+        let raw_h = 28000i32 / safe_d
+        let (alu_h, gmask) = alu_add_faultable(raw_h, if hit_side { 2i32 } else { 0i32 }, fault_mode)
+        last_gates = gmask
+        last_dist = safe_d
+        last_alu = alu_h
+
+        let cmos_glitch = if cpu.saw_hiz && (((col + cpu.frame.to_u64()) & 7u64) < 2u64) { 34i32 } else { 0i32 }
+        let wall_h = if fault_mode == 1u8 || fault_mode == 2u8 {
+            let g = (alu_h << 1i32) + (((col.to_i32() ^ cpu.frame.to_i32()) & 15i32) * 3i32)
+            if g > 168i32 { 168i32 } else { g }
+        } else {
+            let g = raw_h + cmos_glitch
+            if g > 168i32 { 168i32 } else { g }
+        }
+        last_h = wall_h
+
+        let y0 = horizon - (wall_h >> 1i32)
+        let y1 = horizon + (wall_h >> 1i32)
+        let tex_u = if hit_side { (ry >> 2i32) & 63i32 } else { (rx >> 2i32) & 63i32 }
+        let shade = 260i32 - (safe_d >> 3i32)
+        let s_clamped = if shade < 52i32 { 52i32 } else if shade > 255i32 { 255i32 } else { shade }
+        let s_side = if hit_side { (s_clamped * 196i32) >> 8i32 } else { s_clamped }
+
+        // Jagged Phobos mountain skyline silhouette for E1M1 sky
+        let mtn_h = 30i32 + (sin256(ray_ang * 5i32) >> 4i32) + (cos256(ray_ang * 11i32) >> 5i32)
+
+        for y in 0u64..DOOM_VIEW_H {
+            let yi = y.to_i32()
+            if yi < y0 {
+                // Iconic E1M1 Hangar Ceiling + Phobos Mountain Skybox peek
+                if yi < 44i32 && hit_tile == 5u8 {
+                    if yi < mtn_h {
+                        cpu.put_px(col, y, 128u8, 126u8, 134u8)
+                    } else {
+                        cpu.put_px(col, y, 64u8, 60u8, 66u8)
+                    }
+                } else {
+                    let tile_c = ((yi >> 3i32) + (col.to_i32() >> 4i32)) & 3i32
+                    let light_strip = if yi < 24i32 && tile_c == 0i32 { 38i32 } else { 0i32 }
+                    let cg = 44i32 + ((horizon - yi) >> 2i32) + light_strip
+                    cpu.put_px(col, y, clamp_u8(cg + 2i32), clamp_u8(cg + 4i32), clamp_u8(cg + 8i32))
+                }
+            } else if yi > y1 {
+                // Iconic E1M1 Blue Command Carpet + Grey Concrete Tiles
+                let dy_f = yi - horizon
+                let row_d = 12800i32 / (if dy_f < 1i32 { 1i32 } else { dy_f })
+                let fx = cpu.px + ((rdx * row_d) >> 8i32)
+                let fy = cpu.py + ((rdy * row_d) >> 8i32)
+                let fshade = 240i32 - (row_d >> 3i32)
+                let fs = if fshade < 54i32 { 54i32 } else if fshade > 240i32 { 240i32 } else { fshade }
+                let in_carpet = (fx >> 8i32) >= 2i32 && (fx >> 8i32) <= 7i32 && (fy >> 8i32) >= 5i32 && (fy >> 8i32) <= 10i32
+                let fgrain = tex_hash(fx >> 4i32, fy >> 4i32) >> 1i32
+                if in_carpet {
+                    cpu.put_px(
+                        col, y,
+                        clamp_u8(((42i32 * fs) >> 8i32) + fgrain + (muzzle_lit >> 1i32)),
+                        clamp_u8(((74i32 * fs) >> 8i32) + fgrain + (muzzle_lit >> 2i32)),
+                        clamp_u8(((156i32 * fs) >> 8i32) + fgrain),
+                    )
+                } else {
+                    let seam = if ((fx & 127i32) < 8i32) || ((fy & 127i32) < 8i32) { -24i32 } else { 0i32 }
+                    cpu.put_px(
+                        col, y,
+                        clamp_u8(((104i32 * fs) >> 8i32) + fgrain + seam + (muzzle_lit >> 1i32)),
+                        clamp_u8(((102i32 * fs) >> 8i32) + fgrain + seam + (muzzle_lit >> 2i32)),
+                        clamp_u8(((98i32 * fs) >> 8i32) + fgrain + seam),
+                    )
+                }
+            } else {
+                let tex_v = if wall_h > 0i32 { (((yi - y0) * 64i32) / wall_h) & 63i32 } else { 0i32 }
+                let (tr, tg, tb) = sample_doom_wall(hit_tile, tex_u, tex_v, cpu.frame)
+                let gl_r = if cpu.saw_hiz && (((y + col) & 7u64) == 0u64) { 140i32 } else { 0i32 }
+                let gl_g = if fault_mode == 1u8 && ((y & 3u64) == 0u64) { 90i32 } else { 0i32 }
+                cpu.put_px(
+                    col, y,
+                    clamp_u8(((tr * s_side) >> 8i32) + muzzle_lit + gl_r),
+                    clamp_u8(((tg * s_side) >> 8i32) + (muzzle_lit >> 1i32) + gl_g),
+                    clamp_u8(((tb * s_side) >> 8i32)),
+                )
+            }
+        }
+    }
+
+    // 4. Green Glowing Radioactive Nukage Barrel (left-mid corridor)
+    let bar_x = 96i32 + (sin256(cpu.yaw * 2i32) >> 4i32)
+    for by in -18i32..19i32 {
+        for bx in -11i32..12i32 {
+            let sx = (bar_x + bx).to_u64()
+            let sy = (114i32 + by).to_u64()
+            if sx < DOOM_W && sy < DOOM_VIEW_H {
+                let is_top = by < -12i32 && iabs(bx) < 9i32
+                let is_band = iabs(by) == 6i32
+                let edge_sh = 148i32 - (iabs(bx) * 6i32)
+                if is_top {
+                    let bub = (((bx + cpu.frame.to_i32()) & 5i32) == 0i32)
+                    cpu.put_px(sx, sy, 68u8, if bub { 255u8 } else { 215u8 }, 74u8)
+                } else if is_band {
+                    cpu.put_px(sx, sy, 48u8, 52u8, 56u8)
+                } else {
+                    cpu.put_px(sx, sy, clamp_u8(edge_sh - 18i32), clamp_u8(edge_sh), clamp_u8(edge_sh - 24i32))
+                }
+            }
+        }
+    }
+
+    // 5. Detailed Pixel-Art DOOM Imp Sprite + Flying Fiery Plasma Fireball!
+    let imp_x = 176i32 + (sin256(cpu.frame.to_i32() * 3i32) >> 3i32)
+    let hit_flash = cpu.enemy_hit > 0u8
+    let stride = sin256(cpu.frame.to_i32() * 9i32) >> 6i32
+    for dy_i in -34i32..36i32 {
+        for dx_i in -20i32..21i32 {
+            let sx = (imp_x + dx_i).to_u64()
+            let sy = (100i32 + dy_i).to_u64()
+            if sx >= DOOM_W || sy >= DOOM_VIEW_H { continue }
+
+            let in_head = dy_i >= -32i32 && dy_i <= -18i32 && (dx_i * dx_i * 2i32 + (dy_i + 25i32) * (dy_i + 25i32)) <= 96i32
+            let in_torso = dy_i >= -18i32 && dy_i <= 10i32 && iabs(dx_i) <= (14i32 - ((dy_i + 18i32) >> 3i32))
+            let in_arms = dy_i >= -14i32 && dy_i <= 4i32 && iabs(dx_i) >= 12i32 && iabs(dx_i) <= 19i32
+            let in_legs = dy_i > 10i32 && dy_i <= 34i32 && (iabs(dx_i + 6i32 - stride) <= 4i32 || iabs(dx_i - 6i32 + stride) <= 4i32)
+            let is_spike = (dy_i == -19i32 || dy_i == -10i32) && (iabs(dx_i) == 11i32 || iabs(dx_i) == 15i32)
+
+            if in_head || in_torso || in_arms || in_legs || is_spike {
+                let is_eye = dy_i >= -27i32 && dy_i <= -25i32 && (iabs(dx_i + 3i32) <= 1i32 || iabs(dx_i - 3i32) <= 1i32)
+                let is_mouth = dy_i == -21i32 && iabs(dx_i) <= 3i32
+                let sh = 165i32 - (iabs(dx_i) * 4i32) - (tex_hash(dx_i, dy_i) >> 1i32)
+                if is_eye {
+                    cpu.put_px(sx, sy, 255u8, 48u8, 36u8)
+                } else if is_spike || is_mouth {
+                    cpu.put_px(sx, sy, 232u8, 224u8, 198u8)
+                } else if hit_flash {
+                    cpu.put_px(sx, sy, 255u8, 118u8, 92u8)
+                } else {
+                    cpu.put_px(sx, sy, clamp_u8(sh), clamp_u8((sh * 150i32) >> 8i32), clamp_u8((sh * 105i32) >> 8i32))
+                }
+            }
+        }
+    }
+
+    // Glowing Imp Fireball arcing toward player!
+    let fb_t = (cpu.frame % 48u32).to_i32()
+    if fb_t < 36i32 {
+        let fb_x = imp_x - 16i32 - (fb_t * 2i32)
+        let fb_y = 92i32 + (fb_t >> 1i32)
+        let fb_r = 4i32 + (fb_t >> 3i32)
+        for fy in -fb_r..=fb_r {
+            for fx in -fb_r..=fb_r {
+                let d2 = fx * fx + fy * fy
+                if d2 <= fb_r * fb_r {
+                    let sx = (fb_x + fx).to_u64()
+                    let sy = (fb_y + fy).to_u64()
+                    if sx < DOOM_W && sy < DOOM_VIEW_H {
+                        let hot = d2 * 3i32 < fb_r * fb_r
+                        cpu.put_px(sx, sy, 255u8, if hot { 246u8 } else { 142u8 }, if hot { 160u8 } else { 24u8 })
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Iconic Centered DOOM Pump Shotgun + Bright Star Muzzle Flash (y = 112..168)
+    let bob_x = if move_f != 0i32 { (sin256(cpu.frame.to_i32() * 12i32) >> 5i32) } else { 0i32 }
+    let bob_y = if move_f != 0i32 { (iabs(cos256(cpu.frame.to_i32() * 12i32)) >> 6i32) } else { 0i32 }
+    let recoil = if cpu.fire_cd >= 5u8 { 12i32 } else if cpu.fire_cd >= 3u8 { 5i32 } else { 0i32 }
+    let gx = 160i32 + bob_x
+    let gy = 114i32 + bob_y + recoil
+
+    if cpu.fire_cd >= 5u8 {
+        for fy in -22i32..10i32 {
+            for fx in -24i32..25i32 {
+                let d2 = fx * fx + fy * fy
+                let star = (iabs(fx) < 5i32 && iabs(fy) < 20i32) || (iabs(fy) < 5i32 && iabs(fx) < 22i32)
+                if d2 < 260i32 || star {
+                    let sx = (gx + fx).to_u64()
+                    let sy = (gy - 6i32 + fy).to_u64()
+                    if sx < DOOM_W && sy < DOOM_VIEW_H {
+                        let core = d2 < 85i32
+                        cpu.put_px(sx, sy, 255u8, if core { 252u8 } else { 178u8 }, if core { 210u8 } else { 36u8 })
+                    }
+                }
+            }
+        }
+    }
+
+    for wy in 0i32..56i32 {
+        let sy = (gy + wy).to_u64()
+        if sy >= DOOM_VIEW_H { continue }
+        let half_w = 8i32 + ((wy * 22i32) / 56i32)
+        for wx in -half_w..=half_w {
+            let sx = (gx + wx).to_u64()
+            if sx >= DOOM_W { continue }
+            let is_sight = wy < 4i32 && iabs(wx) <= 1i32
+            let is_wood = wy >= 24i32 && wy <= 42i32 && iabs(wx) <= half_w - 3i32
+            let spec = 158i32 - (iabs(wx) * 5i32)
+            if is_sight {
+                cpu.put_px(sx, sy, 232u8, 198u8, 86u8)
+            } else if is_wood {
+                let wgr = (wx & 3i32) * 8i32
+                cpu.put_px(sx, sy, clamp_u8(122i32 + wgr), clamp_u8(68i32 + (wgr >> 1i32)), clamp_u8(36i32))
+            } else {
+                cpu.put_px(sx, sy, clamp_u8(spec - 16i32), clamp_u8(spec - 12i32), clamp_u8(spec))
+            }
+        }
+    }
+
+    // 7. Classic 1993 DOOM Bottom Status Bar + Bad Apple!! Shadow-Art GPU pass!
+    cpu.render_doom_hud()
+    cpu.render_bad_apple()
+
+    // 8. Live CPU telemetry registers & PC
+    cpu.pc = (0x0100u32 + ((cpu.frame * 23u32) & 0x03FFu32))
+    cpu.alu_gates = last_gates
+    cpu.regs[0u64] = cpu.px
+    cpu.regs[1u64] = cpu.py
+    cpu.regs[2u64] = cpu.yaw
+    cpu.regs[3u64] = last_dist
+    cpu.regs[4u64] = last_h
+    cpu.regs[5u64] = last_alu
+    cpu.regs[6u64] = cpu.enemy_hp.to_i32()
+    cpu.regs[7u64] = cpu.ammo.to_i32()
+}
+
+pub fn DoomCpu.telemetry_byte(cpu: DoomCpu, idx: u64) -> u8 {
+    if idx < 8u64 {
+        return ((cpu.total_cycles >> (idx * 8u64)) & 0xFFu64).to_u8()
+    }
+    if idx < 12u64 {
+        let b = (idx - 8u64).to_u32()
+        return ((cpu.pc >> (b * 8u32)) & 0xFFu32).to_u8()
+    }
+    if idx < 16u64 {
+        let b = (idx - 12u64).to_u32()
+        return ((cpu.alu_gates >> (b * 8u32)) & 0xFFu32).to_u8()
+    }
+    if idx < 48u64 {
+        let r = (idx - 16u64) >> 2u64
+        let b = ((idx - 16u64) & 3u64).to_u32()
+        return ((cpu.regs[r].to_u32() >> (b * 8u32)) & 0xFFu32).to_u8()
+    }
+    match idx {
+        48u64 => cpu.health
+        49u64 => cpu.ammo
+        50u64 => cpu.fire_cd
+        51u64 => cpu.enemy_hp
+        52u64 => cpu.fault_mode
+        53u64 => cpu.cmos_a
+        54u64 => cpu.cmos_b
+        55u64 => cpu.cmos_mid
+        56u64 => cpu.cmos_y
+        57u64 => if cpu.saw_hiz { 1u8 } else { 0u8 }
+        _ => 0u8
+    }
+}

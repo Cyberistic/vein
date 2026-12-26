@@ -1,0 +1,86 @@
+namespace vein.abi
+
+// Wire structs, version handshake, and FNV-1a layout hash for C-ABI & WASM.
+
+/// Major/minor packed ABI version: 1.0 (`0x0001_0000`).
+pub const VEIN_ABI_VERSION: u32 = 0x0001_0000u32
+
+/// Number of 32-bit words per packed `NodeInstance` (52 bytes / 4 = 13).
+pub const NODE_INSTANCE_WORDS: u32 = 13u32
+
+/// Additive ABI surface revision (v2 adds CMOS, layered layout, strict routing, Markov, and .vn DSL).
+pub const VEIN_ABI_SURFACE_REV: u32 = 2u32
+
+/// Frame header flag: caller requests viewport-only culling pass.
+pub const FRAME_FLAG_VIEWPORT_ONLY: u32 = 1u32
+/// Frame header flag: caller forces full emit.
+pub const FRAME_FLAG_FORCE_FULL: u32 = 2u32
+/// Frame header flag (out): output buffer reached capacity and was truncated.
+pub const FRAME_FLAG_TRUNCATED: u32 = 4u32
+/// Frame header flag (out): full display list emitted.
+pub const FRAME_FLAG_FULL_REDRAW: u32 = 8u32
+
+/// 104-byte align-8 C-ABI frame header matching the Vein WASM ABI specification.
+@repr(C)
+@derive(Eq, Show)
+pub struct VeinFrameHdr {
+    pub abi_version: u32
+    pub status: i32
+    pub flags: u32
+    pub scale_bucket: u32
+    pub frame_seq: u64
+    pub graph_epoch: u64
+    pub cx: f64
+    pub cy: f64
+    pub zoom: f64
+    pub vw: f32
+    pub vh: f32
+    pub dpr: f32
+    pub time_s: f32
+    pub node_count: u32
+    pub edge_count: u32
+    pub bus_count: u32
+    pub label_count: u32
+    pub total_logical_nodes: u32
+    pub hover_key: u32
+    pub selected_key: u32
+    pub reserved: u32
+}
+
+@overflow(wrap)
+priv fn fnv1a_mix_u64(hash: u64, val: u64) -> u64 {
+    let h = hash
+    for shift in 0u64..8u64 {
+        let byte = (val >> (shift * 8u64)) & 0xFFu64
+        h = (h ^ byte) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+/// Return the packed ABI version (`0x0001_0000`).
+@export("vein_abi_version")
+pub fn vein_abi_version() -> u32 {
+    VEIN_ABI_VERSION
+}
+
+/// Return the compile-time FNV-1a structural layout hash over all C-ABI wire structs.
+@export("vein_layout_hash")
+pub fn vein_layout_hash() -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = fnv1a_mix_u64(h, VEIN_ABI_VERSION.to_u64())
+    h = fnv1a_mix_u64(h, std.mem.size_of<VeinFrameHdr>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<VeinFrameHdr>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<NodeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<NodeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<EdgeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<EdgeInstance>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<BusInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<BusInstance>())
+    h = fnv1a_mix_u64(h, std.mem.size_of<LabelInstance>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<LabelInstance>())
+    h = fnv1a_mix_u64(h, NODE_INSTANCE_WORDS.to_u64())
+    h = fnv1a_mix_u64(h, std.mem.size_of<SpatialBox>())
+    h = fnv1a_mix_u64(h, std.mem.align_of<SpatialBox>())
+    h = fnv1a_mix_u64(h, VEIN_ABI_SURFACE_REV.to_u64())
+    h
+}

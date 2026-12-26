@@ -1,0 +1,4 @@
+Package {
+    name: "vein_crdt"
+    caps: []
+}

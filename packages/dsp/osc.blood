@@ -1,0 +1,155 @@
+namespace vein.dsp
+
+// PolyBLEP anti-aliased oscillators, MIDI-to-Hz conversion, and LFO.
+// Pure, zero-unsafe, zero-allocation audio sample generation.
+
+/// Default WebAudio studio sample rate (48 kHz).
+pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0f32
+
+/// Oscillator waveform shape.
+@derive(Copy, Eq, Hash, Show)
+pub enum OscShape {
+    Sine
+    Saw
+    Square
+    Triangle
+    Noise
+}
+
+/// Replace any non-finite (`NaN`/`Inf`) float with `fallback`.
+pub fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// Sanitize and clamp `x` into `[lo, hi]`, substituting `fallback` if non-finite.
+pub fn clamp_finite(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 requires lo <= hi {
+    let v = sanitize_f32(x, fallback)
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Convert MIDI note number (`0..=127`, A4 = 69 -> 440 Hz) to frequency in Hz.
+pub fn midi_to_hz(midi_note: f32) -> f32 {
+    let note = clamp_finite(midi_note, 0.0f32, 127.0f32, 69.0f32)
+    440.0f32 * std.f32.exp2((note - 69.0f32) * (1.0f32 / 12.0f32))
+}
+
+priv fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 1e-6f32 { return 0.0f32 }
+    if t < dt {
+        let u = t / dt
+        u + u - u * u - 1.0f32
+    } else if t > 1.0f32 - dt {
+        let u = (t - 1.0f32) / dt
+        u * u + u + u + 1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+/// PolyBLEP anti-aliased oscillator supporting Sine, Saw, Square, Triangle, and deterministic Noise.
+@derive(Copy, Eq, Show)
+pub struct PolyBlepOsc {
+    pub shape: OscShape
+    pub phase: f32
+    pub pulse_width: f32
+    priv tri_integrator: f32
+    priv rng_state: u64
+}
+
+/// Create a new PolyBLEP oscillator with initial shape and deterministic noise seed.
+pub fn PolyBlepOsc.new(shape: OscShape, seed: u64) -> PolyBlepOsc {
+    let safe_seed = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    PolyBlepOsc {
+        shape
+        phase: 0.0f32
+        pulse_width: 0.5f32
+        tri_integrator: 0.0f32
+        rng_state: safe_seed
+    }
+}
+
+/// Reset oscillator phase and leaky triangle integrator to zero.
+pub fn PolyBlepOsc.reset(mut osc: PolyBlepOsc) {
+    osc.phase = 0.0f32
+    osc.tri_integrator = 0.0f32
+}
+
+/// Advance oscillator by one sample at `freq_hz` and `sample_rate` (zero allocations).
+pub fn PolyBlepOsc.next_sample(mut osc: PolyBlepOsc, freq_hz: f32, sample_rate: f32) -> f32 {
+    let sr = clamp_finite(sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    let freq = clamp_finite(freq_hz, 0.0f32, sr * 0.45f32, 110.0f32)
+    let dt = freq / sr
+    let t = clamp_finite(osc.phase, 0.0f32, 1.0f32, 0.0f32)
+    let pw = clamp_finite(osc.pulse_width, 0.05f32, 0.95f32, 0.5f32)
+
+    let out = match osc.shape {
+        .Sine => std.f32.sin(t * std.f32.TAU)
+        .Saw => (2.0f32 * t - 1.0f32) - poly_blep(t, dt)
+        .Square => {
+            let naive = if t < pw { 1.0f32 } else { -1.0f32 }
+            let shifted = t - pw
+            let t2 = if shifted < 0.0f32 { shifted + 1.0f32 } else { shifted }
+            naive + poly_blep(t, dt) - poly_blep(t2, dt)
+        }
+        .Triangle => {
+            if dt < 1e-4f32 {
+                // Direct triangle at ultra-low frequencies so integrator never drifts.
+                if t < 0.5f32 { 4.0f32 * t - 1.0f32 } else { 3.0f32 - 4.0f32 * t }
+            } else {
+                let sq = (if t < 0.5f32 { 1.0f32 } else { -1.0f32 })
+                    + poly_blep(t, dt)
+                    - poly_blep(if t >= 0.5f32 { t - 0.5f32 } else { t + 0.5f32 }, dt)
+                osc.tri_integrator = dt * sq * 4.0f32 + (1.0f32 - dt * 2.0f32) * osc.tri_integrator
+                clamp_finite(osc.tri_integrator, -1.0f32, 1.0f32, 0.0f32)
+            }
+        }
+        .Noise => {
+            osc.rng_state = xorshift64_step(osc.rng_state)
+            let norm = (osc.rng_state >> 40).to_f32() * (1.0f32 / 16777216.0f32)
+            norm * 2.0f32 - 1.0f32
+        }
+    }
+
+    let next_p = t + dt
+    osc.phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
+    sanitize_f32(out, 0.0f32)
+}
+
+/// Low-Frequency Oscillator (`0.01..40 Hz`) for rhythmic modulation.
+@derive(Copy, Eq, Show)
+pub struct Lfo {
+    pub shape: OscShape
+    pub rate_hz: f32
+    pub phase: f32
+    priv rng_state: u64
+}
+
+/// Create a new LFO with shape and rate in Hz.
+pub fn Lfo.new(shape: OscShape, rate_hz: f32) -> Lfo {
+    Lfo {
+        shape
+        rate_hz: clamp_finite(rate_hz, 0.01f32, 40.0f32, 1.0f32)
+        phase: 0.0f32
+        rng_state: 0xA5A5_5A5A_1234_5678u64
+    }
+}
+
+/// Advance LFO by one sample and return modulation value in `[-1.0, 1.0]`.
+pub fn Lfo.next_sample(mut lfo: Lfo, sample_rate: f32) -> f32 {
+    let sr = clamp_finite(sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    let rate = clamp_finite(lfo.rate_hz, 0.01f32, 40.0f32, 1.0f32)
+    let t = clamp_finite(lfo.phase, 0.0f32, 1.0f32, 0.0f32)
+    let out = match lfo.shape {
+        .Sine => std.f32.sin(t * std.f32.TAU)
+        .Saw => 2.0f32 * t - 1.0f32
+        .Square => if t < 0.5f32 { 1.0f32 } else { -1.0f32 }
+        .Triangle => if t < 0.5f32 { 4.0f32 * t - 1.0f32 } else { 3.0f32 - 4.0f32 * t }
+        .Noise => {
+            lfo.rng_state = xorshift64_step(lfo.rng_state)
+            ((lfo.rng_state >> 40).to_f32() * (1.0f32 / 16777216.0f32)) * 2.0f32 - 1.0f32
+        }
+    }
+    let next_p = t + rate / sr
+    lfo.phase = if next_p >= 1.0f32 { next_p - 1.0f32 } else { next_p }
+    clamp_finite(out, -1.0f32, 1.0f32, 0.0f32)
+}

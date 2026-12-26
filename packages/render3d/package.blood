@@ -1,0 +1,9 @@
+Package {
+    name: "vein_render3d"
+    entry: "vein.render3d.main"
+    caps: []
+    ffi: Ffi {
+        symbols: ["vein3d_*"]
+    }
+    deps: []
+}

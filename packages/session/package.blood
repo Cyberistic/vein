@@ -1,0 +1,10 @@
+Package {
+    name: "vein_session"
+    caps: []
+    deps: [
+        Dep { name: "vein_core" }
+        Dep { name: "vein_spatial" }
+        Dep { name: "vein_graph" }
+        Dep { name: "vein_lod" }
+    ]
+}

@@ -1,0 +1,229 @@
+namespace vein.city
+
+// Failure-first and property fuzz tests for vein_city.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_tick(mut sim: CitySim) -> CityStats {
+    sim.step_tick()
+}
+
+// --- 1. Error & Rejection Invariants ---
+
+test "city rejects invalid nodes, self-links, overlaps, non-upgradeable buildings, and insufficient funds" {
+    let sim = CitySim.new(100i64)
+
+    // Invalid coords and insufficient funds.
+    assert (try sim.place_building(.House, std.f32.NAN, 0.0f32, false)) is .Err(.InvalidCoord)
+    assert (try sim.place_building(.PowerPlant, 0.0f32, 0.0f32, false)) is .Err(.InsufficientFunds)
+
+    // Place valid house (cost 50 -> treasury 50).
+    let h0 = sim.place_building(.House, 10.0f32, 10.0f32, false)?
+    // Overlapping placement rejected cleanly via BVH.
+    assert (try sim.place_building(.House, 11.0f32, 10.5f32, false)) is .Err(.OverlapBuilding)
+
+    // Self-link & invalid node/edge rejections.
+    assert (try sim.connect_infra(h0, h0, .PowerLine)) is .Err(.SelfLink)
+    assert (try sim.connect_infra(h0, 99u32, .PowerLine)) is .Err(.InvalidNode)
+    assert (try sim.cut_infra(0u32)) is .Err(.InvalidEdge)
+    assert (try sim.upgrade_building(99u32)) is .Err(.InvalidNode)
+
+    // Richer city for non-upgradeable & duplicate-edge checks.
+    let rich = CitySim.new(5000i64)
+    let p = rich.place_building(.PowerPlant, 0.0f32, 0.0f32, false)?
+    let h = rich.place_building(.House, 20.0f32, 0.0f32, false)?
+    assert (try rich.upgrade_building(p)) is .Err(.CannotUpgrade)
+    let e0 = rich.connect_infra(p, h, .PowerLine)?
+    assert (try rich.connect_infra(h, p, .PowerLine)) is .Err(.DuplicateEdge)
+    rich.cut_infra(e0)?
+    assert (try rich.cut_infra(e0)) is .Err(.InvalidEdge)
+}
+
+// --- 2. Blackout Cascade & Reconnect Recovery ---
+
+test "cutting bridge power line triggers immediate blackout and reconnecting restores power" {
+    let sim = CitySim.new(5000i64)
+    let plant = sim.place_building(.PowerPlant, 0.0f32, 0.0f32, false)?
+    let sub = sim.place_building(.Substation, 15.0f32, 0.0f32, false)?
+    let h1 = sim.place_building(.House, 30.0f32, 0.0f32, false)?
+    let h2 = sim.place_building(.House, 45.0f32, 0.0f32, false)?
+    let wt = sim.place_building(.WaterTower, 15.0f32, 15.0f32, false)?
+    let fac = sim.place_building(.Factory, 0.0f32, 15.0f32, false)?
+
+    let bridge = sim.connect_infra(plant, sub, .PowerLine)?
+    let _e1 = sim.connect_infra(sub, h1, .PowerLine)?
+    let _e2 = sim.connect_infra(h1, h2, .PowerLine)?
+    let _w1 = sim.connect_infra(wt, h1, .WaterPipe)?
+    let _w2 = sim.connect_infra(h1, h2, .WaterPipe)?
+    let _r1 = sim.connect_infra(fac, h1, .Road)?
+    let _r2 = sim.connect_infra(h1, h2, .Road)?
+
+    let s1 = sim.step_tick()
+    assert s1.blackout_count == 2u32 // wt and fac not wired to power, h1 and h2 ARE powered!
+    assert sim.node(h1)?.powered && sim.node(h2)?.powered
+    assert sim.node(h1)?.watered && sim.node(h2)?.watered
+    assert sim.node(h1)?.road_connected && sim.node(h2)?.road_connected
+
+    // Sever bridge PowerLine -> residential district immediately loses power!
+    sim.cut_infra(bridge)?
+    let s2 = sim.step_tick()
+    assert !sim.node(h1)?.powered
+    assert !sim.node(h2)?.powered
+    assert s2.blackout_count == 4u32
+
+    // Reconnect bridge -> power immediately returns!
+    let _re = sim.connect_infra(plant, sub, .PowerLine)?
+    let s3 = sim.step_tick()
+    assert sim.node(h1)?.powered && sim.node(h2)?.powered
+    assert s3.blackout_count == 2u32
+}
+
+// --- 3. Capacity Overload Partial Brownout & Building Upgrades ---
+
+test "power plant overload causes deterministic partial brownout and upgrades raise demand and population" {
+    let sim = CitySim.new(10_000i64)
+    let plant = sim.place_building(.PowerPlant, 0.0f32, 0.0f32, false)? // 100 MW
+    let wt = sim.place_building(.WaterTower, 0.0f32, 20.0f32, false)?
+    let a = sim.place_building(.House, 15.0f32, 0.0f32, false)?
+    let b = sim.place_building(.House, 30.0f32, 0.0f32, false)?
+    let c = sim.place_building(.House, 45.0f32, 0.0f32, false)?
+
+    let _p1 = sim.connect_infra(plant, a, .PowerLine)?
+    let _p2 = sim.connect_infra(a, b, .PowerLine)?
+    let _p3 = sim.connect_infra(b, c, .PowerLine)?
+    let _w1 = sim.connect_infra(wt, a, .WaterPipe)?
+    let _w2 = sim.connect_infra(a, b, .WaterPipe)?
+    let _w3 = sim.connect_infra(b, c, .WaterPipe)?
+
+    // As 3 Houses (15 MW total <= 100 MW), all three are powered.
+    let st0 = sim.step_tick()
+    assert st0.power_supply_mw == 100.0f32
+    assert sim.node(a)?.powered && sim.node(b)?.powered && sim.node(c)?.powered
+
+    // Upgrade House -> Apartment -> Skyscraper on all three (3 x 45 MW = 135 MW > 100 MW!).
+    sim.upgrade_building(a)?
+    sim.upgrade_building(a)?
+    assert sim.node(a)?.kind == .Skyscraper && sim.node(a)?.level == 3u8
+    assert (try sim.upgrade_building(a)) is .Err(.CannotUpgrade)
+
+    sim.upgrade_building(b)?
+    sim.upgrade_building(b)?
+    sim.upgrade_building(c)?
+    sim.upgrade_building(c)?
+
+    let st1 = sim.step_tick()
+    // Closest 2 Skyscrapers take 90 MW <= 100 MW; 3rd (45 MW) deterministically browns out!
+    assert st1.power_demand_mw >= 135.0f32
+    assert sim.node(a)?.powered
+    assert sim.node(b)?.powered
+    assert !sim.node(c)?.powered
+    assert st1.blackout_count >= 1u32
+
+    // Population grows rapidly for powered & watered Skyscrapers.
+    for _t in 0u64..10u64 {
+        let _s = sim.step_tick()
+    }
+    assert sim.node(a)?.population > 80u32
+    assert sim.node(a)?.population > sim.node(c)?.population
+}
+
+// --- 4. Starter City Vein Metropolis & Auto-Wiring + Zero-Alloc Tick ---
+
+test "vein_metropolis runs with zero blackouts, auto-wires new buildings, and ticks with zero heap allocs" {
+    let city = vein_metropolis()
+    let st = zero_alloc_step_tick(mut city)
+    assert st.node_count >= 18u32
+    assert st.edge_count >= 25u32
+    assert st.blackout_count == 0u32
+    assert st.power_supply_mw >= st.power_demand_mw
+    assert st.water_supply >= st.water_demand
+    assert st.happiness_pct > 70.0f32
+
+    // Run 10 steady-state zero-alloc ticks and confirm population & treasury stay healthy.
+    let pop0 = st.population
+    for _i in 0u64..10u64 {
+        let s = zero_alloc_step_tick(mut city)
+        assert s.blackout_count == 0u32
+    }
+    assert city.stats().population >= pop0
+    assert city.nodes_view().len() == city.stats().node_count.to_u64()
+    assert city.edges_view().len() == city.stats().edge_count.to_u64()
+
+    // Auto-wire a new House near existing metropolis buildings.
+    let edges_before = city.stats().edge_count
+    let new_house = city.place_building(.House, 52.0f32, 6.0f32, true)?
+    assert city.stats().edge_count > edges_before
+    let after = zero_alloc_step_tick(mut city)
+    assert city.node(new_house)?.powered
+    assert after.blackout_count == 0u32
+}
+
+// --- 5. Property Fuzz Test ---
+
+test "city sim preserves conservation, non-negative metrics, and zero-alloc ticks under fuzzing" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let sim = CitySim.new(50_000i64)
+    let _p = sim.place_building(.PowerPlant, 0.0f32, 0.0f32, false)?
+    let _w = sim.place_building(.WaterTower, 12.0f32, 0.0f32, false)?
+    let _f = sim.place_building(.Factory, 24.0f32, 0.0f32, false)?
+
+    let steps = random.uint_span(15, 45)
+    for _step in 0u64..steps {
+        let act = random.pick(5)
+        if act == 0 {
+            let kind = match random.pick(9) {
+                0 => BuildingKind.House,
+                1 => BuildingKind.Apartment,
+                2 => BuildingKind.Skyscraper,
+                3 => BuildingKind.PowerPlant,
+                4 => BuildingKind.Substation,
+                5 => BuildingKind.WaterTower,
+                6 => BuildingKind.Factory,
+                7 => BuildingKind.Park,
+                _ => BuildingKind.RoadHub,
+            }
+            let x = (random.int_span(-40, 40) * 2).to_f32()
+            let y = (random.int_span(-40, 40) * 2).to_f32()
+            let _r = try sim.place_building(kind, x, y, random.bool())
+        } else if act == 1 && sim.nodes_view().len() >= 2u64 {
+            let n = sim.nodes_view().len()
+            let a = random.pick(n).to_u32()
+            let b = random.pick(n).to_u32()
+            let ik = match random.pick(3) {
+                0 => InfraKind.Road,
+                1 => InfraKind.PowerLine,
+                _ => InfraKind.WaterPipe,
+            }
+            let _r = try sim.connect_infra(a, b, ik)
+        } else if act == 2 && !sim.edges_view().is_empty() {
+            let e = random.pick(sim.edges_view().len()).to_u32()
+            let _r = try sim.cut_infra(e)
+        } else if act == 3 && !sim.nodes_view().is_empty() {
+            let n = random.pick(sim.nodes_view().len()).to_u32()
+            let _r = try sim.upgrade_building(n)
+        } else {
+            let st = zero_alloc_step_tick(mut sim)
+            assert st.power_supply_mw >= 0.0f32 && std.f32.is_finite(st.power_supply_mw)
+            assert st.power_demand_mw >= 0.0f32 && std.f32.is_finite(st.power_demand_mw)
+            assert st.water_supply >= 0.0f32 && std.f32.is_finite(st.water_supply)
+            assert st.water_demand >= 0.0f32 && std.f32.is_finite(st.water_demand)
+            assert st.happiness_pct >= 0.0f32 && st.happiness_pct <= 100.0f32
+            assert st.blackout_count <= st.node_count
+        }
+    }
+
+    // Unconditional final conservation & consistency check.
+    let final_st = zero_alloc_step_tick(mut sim)
+    let sum_pop: u32 = 0u32
+    let sum_blackouts: u32 = 0u32
+    for node in sim.nodes_view() {
+        sum_pop += node.population
+        assert node.population <= max_population(node.kind)
+        assert node.happiness >= 0.0f32 && node.happiness <= 100.0f32
+        if power_demand_mw(node.kind) > 0.0f32 && !node.powered {
+            sum_blackouts += 1u32
+        }
+    }
+    assert final_st.population == sum_pop
+    assert final_st.blackout_count == sum_blackouts
+    assert final_st.node_count == sim.nodes_view().len().to_u32()
+}

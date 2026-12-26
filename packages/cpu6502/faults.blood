@@ -1,0 +1,448 @@
+namespace vein.cpu6502
+
+// 64-lane parallel hardware fault lab running Lane 0 (Golden) + Lanes 1..63 (SA0/SA1/X)
+// simultaneously inside a single zero-allocation `CircuitSim.tick_clock()` step.
+
+/// Compact snapshot of a single lane's architectural state and fault status.
+@derive(Copy, Eq, Hash, Show)
+pub struct LaneSnapshot {
+    pub a: u8
+    pub x: u8
+    pub y: u8
+    pub pc: u8
+    pub flags: u8
+    pub status: u8
+    pub fault_site: u8
+    pub fault_kind: u8
+}
+
+/// Bit-parallel 64-universe fault simulator for the gate-level 6502 CPU.
+pub struct Cpu6502FaultLab {
+    priv sim: vein.exec.CircuitSim
+    priv cpu: GateCpu6502
+    priv program_id: u8
+    priv rom: [u8; 64]
+    priv cycle_count: u64
+    priv lane_site: [u8; 64]
+    priv lane_kind: [u8; 64]
+    priv site_fault_en: [vein.exec.Val64; 64]
+    priv site_fault_val: [vein.exec.Val64; 64]
+    priv site_lane_count: [u8; 64]
+    priv active_faults: u8
+    priv detected_bits: u64
+    priv silent_bits: u64
+    priv x_corrupted_bits: u64
+    priv lane_a: [u8; 64]
+    priv lane_x: [u8; 64]
+    priv lane_y: [u8; 64]
+    priv lane_pc: [u8; 64]
+    priv lane_flags: [u8; 64]
+    priv lane_status: [u8; 64]
+    priv lane_zp_vis: [u8; 512]
+}
+
+priv fn popcount_u64(x: u64) -> u8 {
+    let v = x
+    let c: u8 = 0u8
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c += 1u8
+    }
+    c
+}
+
+priv fn init_from_rom(rom: [u8; 64], program_id: u8) -> Cpu6502FaultLab fails { Cpu6502Error } {
+    let sim = vein.exec.CircuitSim.new()
+    let cpu = build_gate_cpu6502(mut sim) catch { e => fail .CircuitFault(e) }
+    let z64 = vein.exec.Val64.zero()
+    let lab = Cpu6502FaultLab {
+        sim,
+        cpu,
+        program_id,
+        rom,
+        cycle_count: 0u64,
+        lane_site: [255u8; 64],
+        lane_kind: [FAULT_NONE; 64],
+        site_fault_en: [z64; 64],
+        site_fault_val: [z64; 64],
+        site_lane_count: [0u8; 64],
+        active_faults: 0u8,
+        detected_bits: 0u64,
+        silent_bits: 0u64,
+        x_corrupted_bits: 0u64,
+        lane_a: [0u8; 64],
+        lane_x: [0u8; 64],
+        lane_y: [0u8; 64],
+        lane_pc: [0u8; 64],
+        lane_flags: [0u8; 64],
+        lane_status: [LANE_STATUS_GOLDEN; 64],
+        lane_zp_vis: [0u8; 512],
+    }
+    lab.reset_with_rom(rom, program_id)?
+    lab
+}
+
+/// Create a fault lab initialized with one of the 3 built-in demo ROMs (`0..=2`).
+pub fn Cpu6502FaultLab.new(program_id: u8) -> Cpu6502FaultLab fails { Cpu6502Error } {
+    let rom = demo_rom(program_id)?
+    let lab = Cpu6502FaultLab.from_rom(rom)?
+    lab.program_id = program_id
+    lab
+}
+
+/// Create a fault lab loaded with an arbitrary 64-byte 6502 ROM (used by tests & fuzzers).
+pub fn Cpu6502FaultLab.from_rom(rom: [u8; 64]) -> Cpu6502FaultLab fails { Cpu6502Error } {
+    init_from_rom(rom, 0u8)?
+}
+
+priv fn Cpu6502FaultLab.reset_with_rom(
+    mut lab: Cpu6502FaultLab,
+    rom: [u8; 64],
+    program_id: u8,
+) fails { Cpu6502Error } {
+    lab.clear_faults()?
+    lab.rom = rom
+    lab.program_id = program_id
+    lab.cpu.load_rom(mut lab.sim, rom) catch { e => fail .CircuitFault(e) }
+    // Pulse synchronous reset across all 64 lanes to clear all DFFs with zero allocations.
+    lab.sim.set_input(lab.cpu.rst_in, vein.exec.Val64.one()) catch { e => fail .CircuitFault(e) }
+    lab.sim.tick_clock() catch { e => fail .CircuitFault(e) }
+    lab.sim.set_input(lab.cpu.rst_in, vein.exec.Val64.zero()) catch { e => fail .CircuitFault(e) }
+    lab.sim.eval_comb() catch { e => fail .CircuitFault(e) }
+    lab.cycle_count = 0u64
+    lab.refresh_telemetry()?
+}
+
+/// Reset CPU state, clear all faults, and load built-in demo ROM `program_id` (`0..=2`).
+pub fn Cpu6502FaultLab.reset(mut lab: Cpu6502FaultLab, program_id: u8) fails { Cpu6502Error } {
+    let rom = demo_rom(program_id)?
+    lab.reset_with_rom(rom, program_id)?
+}
+
+/// Clear all active faults across Lanes 1..63 (zero heap allocations).
+pub fn Cpu6502FaultLab.clear_faults(mut lab: Cpu6502FaultLab) fails { Cpu6502Error } {
+    for s in 0u64..FAULT_SITE_COUNT {
+        if lab.site_lane_count[s] > 0u8 || lab.site_fault_en[s].val != 0u64 {
+            lab.site_fault_en[s] = vein.exec.Val64.zero()
+            lab.site_fault_val[s] = vein.exec.Val64.zero()
+            lab.site_lane_count[s] = 0u8
+            let site = lab.cpu.sites[s]
+            lab.sim.set_input(site.fault_en, vein.exec.Val64.zero()) catch { e => fail .CircuitFault(e) }
+            lab.sim.set_input(site.fault_val, vein.exec.Val64.zero()) catch { e => fail .CircuitFault(e) }
+        }
+    }
+    for k in mut lab.lane_site { k = 255u8 }
+    for k in mut lab.lane_kind { k = FAULT_NONE }
+    lab.active_faults = 0u8
+    lab.sim.eval_comb() catch { e => fail .CircuitFault(e) }
+    lab.refresh_telemetry()?
+}
+
+/// Inject (or clear with `kind = FAULT_NONE`) a fault on `lane` (`1..=63`) at `site_idx` (`0..64`).
+pub fn Cpu6502FaultLab.inject_fault(
+    mut lab: Cpu6502FaultLab,
+    lane: u8,
+    site_idx: u16,
+    kind: u8,
+) fails { Cpu6502Error } {
+    if lane == 0u8 || lane >= 64u8 {
+        fail .InvalidLane(lane)
+    }
+    if site_idx.to_u64() >= FAULT_SITE_COUNT {
+        fail .InvalidSite(site_idx)
+    }
+    if kind > FAULT_X_UNKNOWN {
+        fail .InvalidFaultKind(kind)
+    }
+
+    let li = lane.to_u64()
+    // Remove any existing fault previously assigned to this lane.
+    let old_kind = lab.lane_kind[li]
+    if old_kind != FAULT_NONE {
+        let old_s = lab.lane_site[li].to_u64()
+        lab.site_fault_en[old_s] = lab.site_fault_en[old_s].with_lane(li, .Zero)
+        lab.site_fault_val[old_s] = lab.site_fault_val[old_s].with_lane(li, .Zero)
+        if lab.site_lane_count[old_s] > 0u8 {
+            lab.site_lane_count[old_s] -= 1u8
+        }
+        let site_old = lab.cpu.sites[old_s]
+        lab.sim.set_input(site_old.fault_en, lab.site_fault_en[old_s]) catch {
+            e => fail .CircuitFault(e)
+        }
+        lab.sim.set_input(site_old.fault_val, lab.site_fault_val[old_s]) catch {
+            e => fail .CircuitFault(e)
+        }
+        lab.lane_site[li] = 255u8
+        lab.lane_kind[li] = FAULT_NONE
+        if lab.active_faults > 0u8 {
+            lab.active_faults -= 1u8
+        }
+    }
+
+    if kind != FAULT_NONE {
+        let si = site_idx.to_u64()
+        let fbit: vein.exec.LogicBit = match kind {
+            FAULT_SA0 => .Zero
+            FAULT_SA1 => .One
+            _ => .X
+        }
+        lab.site_fault_en[si] = lab.site_fault_en[si].with_lane(li, .One)
+        lab.site_fault_val[si] = lab.site_fault_val[si].with_lane(li, fbit)
+        lab.site_lane_count[si] += 1u8
+        let site_new = lab.cpu.sites[si]
+        lab.sim.set_input(site_new.fault_en, lab.site_fault_en[si]) catch {
+            e => fail .CircuitFault(e)
+        }
+        lab.sim.set_input(site_new.fault_val, lab.site_fault_val[si]) catch {
+            e => fail .CircuitFault(e)
+        }
+        lab.lane_site[li] = site_idx.to_u8()
+        lab.lane_kind[li] = kind
+        lab.active_faults += 1u8
+    }
+
+    lab.sim.eval_comb() catch { e => fail .CircuitFault(e) }
+    lab.refresh_telemetry()?
+}
+
+/// Inject 63 distinct hardware faults across Lanes 1..63 covering all 5 CPU blocks (SA0/SA1/X).
+pub fn Cpu6502FaultLab.inject_63_preset(mut lab: Cpu6502FaultLab) fails { Cpu6502Error } {
+    lab.clear_faults()?
+    for lane in 1u8..64u8 {
+        let site_idx = (lane - 1u8).to_u16()
+        let kind: u8 = match lane % 3u8 {
+            1u8 => FAULT_SA0
+            2u8 => FAULT_SA1
+            _ => FAULT_X_UNKNOWN
+        }
+        lab.inject_fault(lane, site_idx, kind)?
+    }
+}
+
+priv fn accumulate_bit_diff(
+    sim: vein.exec.CircuitSim,
+    id: NodeId,
+    diff_acc: u64,
+    x_acc: u64,
+) -> (u64, u64) fails { Cpu6502Error } {
+    let v = sim.value(id) catch { e => fail .CircuitFault(e) }
+    let golden_mask = if (v.val & 1u64) != 0u64 { std.u64.MAX } else { 0u64 }
+    let d = diff_acc | (v.val ^ golden_mask) | v.unk
+    let x = x_acc | v.unk
+    (d, x)
+}
+
+priv fn Cpu6502FaultLab.refresh_telemetry(mut lab: Cpu6502FaultLab) fails { Cpu6502Error } {
+    // Zero-alloc bit-parallel divergence & X-propagation detection over all 163 DFF state bits.
+    let diff: u64 = 0u64
+    let xmask: u64 = 0u64
+    for i in 0u64..8u64 {
+        let (d0, x0) = accumulate_bit_diff(lab.sim, lab.cpu.reg_a[i], diff, xmask)?
+        let (d1, x1) = accumulate_bit_diff(lab.sim, lab.cpu.reg_x[i], d0, x0)?
+        let (d2, x2) = accumulate_bit_diff(lab.sim, lab.cpu.reg_y[i], d1, x1)?
+        let (d3, x3) = accumulate_bit_diff(lab.sim, lab.cpu.pc_dff[i], d2, x2)?
+        diff = d3
+        xmask = x3
+    }
+    let (dz, xz) = accumulate_bit_diff(lab.sim, lab.cpu.flag_z, diff, xmask)?
+    let (dc, xc) = accumulate_bit_diff(lab.sim, lab.cpu.flag_c, dz, xz)?
+    let (dn, xn) = accumulate_bit_diff(lab.sim, lab.cpu.flag_n, dc, xc)?
+    diff = dn
+    xmask = xn
+    for idx in 0u64..(ZP_SIZE * 8u64) {
+        let (dm, xm) = accumulate_bit_diff(lab.sim, lab.cpu.zp_ram[idx], diff, xmask)?
+        diff = dm
+        xmask = xm
+    }
+
+    // Lane 0 is Golden by definition.
+    let keep63 = ~1u64
+    lab.detected_bits = diff & keep63
+    lab.x_corrupted_bits = xmask & keep63
+
+    // Transpose A/X/Y/PC/FLAGS into per-lane byte arrays (zero allocs).
+    for a in mut lab.lane_a { a = 0u8 }
+    for x in mut lab.lane_x { x = 0u8 }
+    for y in mut lab.lane_y { y = 0u8 }
+    for p in mut lab.lane_pc { p = 0u8 }
+    for f in mut lab.lane_flags { f = 0u8 }
+    for z in mut lab.lane_zp_vis { z = 0u8 }
+
+    for bit in 0u64..8u64 {
+        let bmask = 1u8 << bit.to_u8()
+        let va = lab.sim.value(lab.cpu.reg_a[bit]) catch { e => fail .CircuitFault(e) }
+        let vx = lab.sim.value(lab.cpu.reg_x[bit]) catch { e => fail .CircuitFault(e) }
+        let vy = lab.sim.value(lab.cpu.reg_y[bit]) catch { e => fail .CircuitFault(e) }
+        let vp = lab.sim.value(lab.cpu.pc_dff[bit]) catch { e => fail .CircuitFault(e) }
+        let ma = va.val & ~va.unk
+        let mx = vx.val & ~vx.unk
+        let my = vy.val & ~vy.unk
+        let mp = vp.val & ~vp.unk
+        for lane in 0u64..64u64 {
+            let lbit = 1u64 << lane
+            if (ma & lbit) != 0u64 { lab.lane_a[lane] |= bmask }
+            if (mx & lbit) != 0u64 { lab.lane_x[lane] |= bmask }
+            if (my & lbit) != 0u64 { lab.lane_y[lane] |= bmask }
+            if (mp & lbit) != 0u64 { lab.lane_pc[lane] |= bmask }
+        }
+    }
+
+    let vz = lab.sim.value(lab.cpu.flag_z) catch { e => fail .CircuitFault(e) }
+    let vc = lab.sim.value(lab.cpu.flag_c) catch { e => fail .CircuitFault(e) }
+    let vn = lab.sim.value(lab.cpu.flag_n) catch { e => fail .CircuitFault(e) }
+    let mz = vz.val & ~vz.unk
+    let mc = vc.val & ~vc.unk
+    let mn = vn.val & ~vn.unk
+
+    let silent: u64 = 0u64
+    for lane in 0u64..64u64 {
+        let lbit = 1u64 << lane
+        let fl: u8 = 0u8
+        if (mz & lbit) != 0u64 { fl |= FLAG_Z_BIT }
+        if (mc & lbit) != 0u64 { fl |= FLAG_C_BIT }
+        if (mn & lbit) != 0u64 { fl |= FLAG_N_BIT }
+        lab.lane_flags[lane] = fl
+
+        if lane == 0u64 {
+            lab.lane_status[0] = LANE_STATUS_GOLDEN
+        } else if (lab.x_corrupted_bits & lbit) != 0u64 {
+            lab.lane_status[lane] = LANE_STATUS_X_CORRUPTED
+        } else if (lab.detected_bits & lbit) != 0u64 {
+            lab.lane_status[lane] = LANE_STATUS_DETECTED
+        } else if lab.lane_kind[lane] != FAULT_NONE {
+            lab.lane_status[lane] = LANE_STATUS_MASKED
+            silent |= lbit
+        } else {
+            lab.lane_status[lane] = LANE_STATUS_GOLDEN
+        }
+    }
+    lab.silent_bits = silent
+
+    // Transpose visible 8x8 Zero-Page LED matrix (`ZP[0..7]`) for all 64 lanes.
+    for row in 0u64..8u64 {
+        for bit in 0u64..8u64 {
+            let bmask = 1u8 << bit.to_u8()
+            let vzp = lab.sim.value(lab.cpu.zp_ram[row * 8u64 + bit]) catch {
+                e => fail .CircuitFault(e)
+            }
+            let mzp = vzp.val & ~vzp.unk
+            for lane in 0u64..64u64 {
+                if (mzp & (1u64 << lane)) != 0u64 {
+                    lab.lane_zp_vis[lane * 8u64 + row] |= bmask
+                }
+            }
+        }
+    }
+}
+
+/// Advance ALL 64 parallel CPU fault universes by one rising clock edge (0 heap allocations).
+pub fn Cpu6502FaultLab.step_cycle(mut lab: Cpu6502FaultLab) fails { Cpu6502Error } {
+    lab.sim.tick_clock() catch { e => fail .CircuitFault(e) }
+    lab.cycle_count += 1u64
+    lab.refresh_telemetry()?
+}
+
+/// Total logic gates and flip-flops in the synthesized gate-level 6502 CPU.
+pub fn Cpu6502FaultLab.gate_count(lab: Cpu6502FaultLab) -> u32 { lab.sim.gate_count() }
+
+/// Maximum combinational gate level depth of the synthesized CPU.
+pub fn Cpu6502FaultLab.max_level(lab: Cpu6502FaultLab) -> u32 { lab.sim.max_level() }
+
+/// Number of fault-injectable datapath probe sites (`64`).
+pub fn Cpu6502FaultLab.site_count(lab: Cpu6502FaultLab) -> u32 { lab.cpu.sites.len().to_u32() }
+
+/// Architectural block ID (`0..4`) owning probe site `idx`.
+pub fn Cpu6502FaultLab.site_block(lab: Cpu6502FaultLab, idx: u64) -> u8 requires idx < 64 {
+    lab.cpu.sites[idx].block_id
+}
+
+/// Signal bit index within the architectural block for probe site `idx`.
+pub fn Cpu6502FaultLab.site_bit_index(lab: Cpu6502FaultLab, idx: u64) -> u8 requires idx < 64 {
+    lab.cpu.sites[idx].bit_index
+}
+
+/// Number of lanes currently injecting a fault at probe site `idx`.
+pub fn Cpu6502FaultLab.site_faulted_lanes(lab: Cpu6502FaultLab, idx: u64) -> u8 requires idx < 64 {
+    lab.site_lane_count[idx]
+}
+
+/// Live 64-lane 4-state `Val64` on probe site `idx`.
+pub fn Cpu6502FaultLab.site_value(lab: Cpu6502FaultLab, idx: u64) -> vein.exec.Val64
+    fails { Cpu6502Error }
+    requires idx < 64
+{
+    lab.sim.value(lab.cpu.sites[idx].probe_node) catch { e => fail .CircuitFault(e) }
+}
+
+/// Current clock cycle count since last reset.
+pub fn Cpu6502FaultLab.cycle(lab: Cpu6502FaultLab) -> u64 { lab.cycle_count }
+
+/// Active demo program ID (`0..=2`).
+pub fn Cpu6502FaultLab.program_id(lab: Cpu6502FaultLab) -> u8 { lab.program_id }
+
+/// 64-bit mask of lanes whose architectural state diverged from Lane 0.
+pub fn Cpu6502FaultLab.detected_mask(lab: Cpu6502FaultLab) -> u64 { lab.detected_bits }
+
+/// 64-bit mask of faulted lanes currently masked (identical to Lane 0, zero X).
+pub fn Cpu6502FaultLab.silent_mask(lab: Cpu6502FaultLab) -> u64 { lab.silent_bits }
+
+/// 64-bit mask of lanes containing any unknown `X`/`Z` bit in registers or zero-page RAM.
+pub fn Cpu6502FaultLab.x_corrupted_mask(lab: Cpu6502FaultLab) -> u64 { lab.x_corrupted_bits }
+
+/// Number of lanes (`0..63`) currently holding an injected fault.
+pub fn Cpu6502FaultLab.active_fault_count(lab: Cpu6502FaultLab) -> u8 { lab.active_faults }
+
+/// Number of lanes whose fault has diverged from Lane 0.
+pub fn Cpu6502FaultLab.detected_count(lab: Cpu6502FaultLab) -> u8 {
+    popcount_u64(lab.detected_bits)
+}
+
+/// Number of lanes currently corrupted with `X`/`Z`.
+pub fn Cpu6502FaultLab.x_corrupted_count(lab: Cpu6502FaultLab) -> u8 {
+    popcount_u64(lab.x_corrupted_bits)
+}
+
+/// Read ROM byte at `addr` (`0..64`).
+pub fn Cpu6502FaultLab.rom_byte(lab: Cpu6502FaultLab, addr: u64) -> u8 requires addr < 64 {
+    lab.rom[addr]
+}
+
+/// Read a single lane's visible zero-page LED row (`row` in `0..8`).
+pub fn Cpu6502FaultLab.lane_zp_row(lab: Cpu6502FaultLab, lane: u64, row: u64) -> u8
+    requires lane < 64 && row < 8
+{
+    lab.lane_zp_vis[lane * 8u64 + row]
+}
+
+/// Snapshot a single lane's architectural registers, status, and fault assignment.
+pub fn Cpu6502FaultLab.lane_snapshot(lab: Cpu6502FaultLab, lane: u64) -> LaneSnapshot
+    requires lane < 64
+{
+    LaneSnapshot {
+        a: lab.lane_a[lane],
+        x: lab.lane_x[lane],
+        y: lab.lane_y[lane],
+        pc: lab.lane_pc[lane],
+        flags: lab.lane_flags[lane],
+        status: lab.lane_status[lane],
+        fault_site: lab.lane_site[lane],
+        fault_kind: lab.lane_kind[lane],
+    }
+}
+
+/// Read any zero-page RAM byte (`0..16`) for a given lane (`0..64`); returns `.None` if any bit is X/Z.
+pub fn Cpu6502FaultLab.read_lane_zp(lab: Cpu6502FaultLab, lane: u64, addr: u64) -> Option<u8>
+    fails { Cpu6502Error }
+    requires lane < 64 && addr < 16
+{
+    let out: u8 = 0u8
+    for bit in 0u64..8u64 {
+        let v = lab.sim.value(lab.cpu.zp_ram[addr * 8u64 + bit]) catch { e => fail .CircuitFault(e) }
+        match v.lane(lane) {
+            .Zero => {}
+            .One => out |= 1u8 << bit.to_u8()
+            .Z | .X => return .None
+        }
+    }
+    .Some(out)
+}

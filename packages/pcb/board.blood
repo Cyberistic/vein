@@ -1,0 +1,587 @@
+namespace vein.pcb
+
+// Declarative tscircuit-inspired PCB board, 45-degree octilinear copper trace router
+// (built on vein_routing + vein_spatial), and the Vein Life DevBoard showcase.
+
+/// Typed errors returned by declarative PCB construction and trace routing.
+@derive(Copy, Eq, Hash, Show)
+pub enum PcbError {
+    InvalidBoardSize
+    InvalidComponent(u32)
+    InvalidPin { comp: u32, pin_num: u16 }
+    InvalidNet(u32)
+    InvalidTraceWidth
+}
+
+/// Placed electronic component instance on a PCB.
+@derive(Eq, Show)
+pub struct PcbComponent {
+    pub kind: FootprintKind
+    pub x_mm: f32
+    pub y_mm: f32
+    pub rot_deg: f32
+    pub ref_des: str
+    pub value_id: str
+    pub model_ref: ModelRef
+}
+
+/// Component pin endpoint belonging to an electrical net.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NetPin {
+    pub comp_idx: u32
+    pub pin_num: u16
+}
+
+/// Named electrical net tying two or more component pins together.
+@derive(Eq, Show)
+pub struct PcbNet {
+    pub name: str
+    pub pins: Vec<NetPin>
+}
+
+/// Routed copper trace referencing a polyline span inside `PcbBoard.trace_buf`.
+@derive(Copy, Eq, Show)
+pub struct CopperTrace {
+    pub net_idx: u32
+    pub layer: CopperLayer
+    pub width_mm: f32
+    pub route: PolylineRoute
+}
+
+/// Plated through-hole via connecting copper layers on a net.
+@derive(Copy, Eq, Show)
+pub struct PcbVia {
+    pub net_idx: u32
+    pub x_mm: f32
+    pub y_mm: f32
+    pub drill_mm: f32
+    pub pad_mm: f32
+}
+
+/// Declarative physical PCB board with components, nets, copper traces, and vias.
+pub struct PcbBoard {
+    pub board_w_mm: f32
+    pub board_h_mm: f32
+    pub thickness_mm: f32 = 1.6f32
+    priv components: Vec<PcbComponent>
+    priv nets: Vec<PcbNet>
+    priv traces: Vec<CopperTrace>
+    priv vias: Vec<PcbVia>
+    priv trace_buf: PolylineBuffer
+}
+
+/// Create an empty rectangular PCB board with default 1.6 mm FR-4 thickness.
+pub fn PcbBoard.new(board_w_mm: f32, board_h_mm: f32) -> PcbBoard fails { PcbError } {
+    if !std.f32.is_finite(board_w_mm) || !std.f32.is_finite(board_h_mm)
+        || board_w_mm <= 0.0f32 || board_h_mm <= 0.0f32
+    {
+        fail .InvalidBoardSize
+    }
+    PcbBoard {
+        board_w_mm
+        board_h_mm
+        thickness_mm: 1.6f32
+        components: []
+        nets: []
+        traces: []
+        vias: []
+        trace_buf: PolylineBuffer.new()
+    }
+}
+
+/// Place a component with its default library 3D model reference and return its component index.
+pub fn PcbBoard.add_component(
+    mut b: PcbBoard,
+    kind: FootprintKind,
+    x_mm: f32,
+    y_mm: f32,
+    rot_deg: f32,
+    ref_des: str,
+    value_id: str,
+) -> u32 {
+    b.add_component_with_model(kind, x_mm, y_mm, rot_deg, ref_des, value_id, default_model_ref(kind))
+}
+
+/// Place a component with an explicit external 3D library `ModelRef`.
+pub fn PcbBoard.add_component_with_model(
+    mut b: PcbBoard,
+    kind: FootprintKind,
+    x_mm: f32,
+    y_mm: f32,
+    rot_deg: f32,
+    ref_des: str,
+    value_id: str,
+    move model_ref: ModelRef,
+) -> u32 {
+    let idx = b.components.len().to_u32()
+    b.components.push(PcbComponent {
+        kind
+        x_mm
+        y_mm
+        rot_deg
+        ref_des: ref_des.clone()
+        value_id: value_id.clone()
+        model_ref
+    })
+    idx
+}
+
+/// Declare an electrical net connecting validated `(comp_idx, pin_num)` pins.
+pub fn PcbBoard.add_net(mut b: PcbBoard, name: str, pins: [NetPin]) -> u32 fails { PcbError } {
+    let owned: Vec<NetPin> = Vec.with_capacity<NetPin>(pins.len())
+    for i in 0..pins.len() {
+        let p = pins[i]
+        if p.comp_idx.to_u64() >= b.components.len() {
+            fail .InvalidComponent(p.comp_idx)
+        }
+        let kind = b.components[p.comp_idx.to_u64()].kind
+        if find_footprint_pad(kind, p.pin_num).is_none() {
+            fail .InvalidPin { comp: p.comp_idx, pin_num: p.pin_num }
+        }
+        owned.push(p)
+    }
+    let idx = b.nets.len().to_u32()
+    b.nets.push(PcbNet { name: name.clone(), pins: move owned })
+    idx
+}
+
+/// Update an existing component's millimetre position and rotation in-place.
+pub fn PcbBoard.move_component(
+    mut b: PcbBoard,
+    comp_idx: u32,
+    x_mm: f32,
+    y_mm: f32,
+    rot_deg: f32,
+) fails { PcbError } {
+    if comp_idx.to_u64() >= b.components.len() {
+        fail .InvalidComponent(comp_idx)
+    }
+    if !std.f32.is_finite(x_mm) || !std.f32.is_finite(y_mm) || !std.f32.is_finite(rot_deg) {
+        fail .InvalidBoardSize
+    }
+    b.components[comp_idx.to_u64()].x_mm = x_mm
+    b.components[comp_idx.to_u64()].y_mm = y_mm
+    b.components[comp_idx.to_u64()].rot_deg = rot_deg
+}
+
+/// Append a validated `(comp_idx, pin_num)` endpoint to an existing electrical net (idempotent).
+pub fn PcbBoard.connect_pin_to_net(mut b: PcbBoard, net_idx: u32, pin: NetPin) fails { PcbError } {
+    if net_idx.to_u64() >= b.nets.len() {
+        fail .InvalidNet(net_idx)
+    }
+    if pin.comp_idx.to_u64() >= b.components.len() {
+        fail .InvalidComponent(pin.comp_idx)
+    }
+    let kind = b.components[pin.comp_idx.to_u64()].kind
+    if find_footprint_pad(kind, pin.pin_num).is_none() {
+        fail .InvalidPin { comp: pin.comp_idx, pin_num: pin.pin_num }
+    }
+    let existing = b.nets[net_idx.to_u64()].pins.view_of()
+    for i in 0..existing.len() {
+        if existing[i].comp_idx == pin.comp_idx && existing[i].pin_num == pin.pin_num {
+            return
+        }
+    }
+    b.nets[net_idx.to_u64()].pins.push(pin)
+}
+
+/// Add a plated through-hole via attached to an existing electrical net.
+pub fn PcbBoard.add_via(
+    mut b: PcbBoard,
+    net_idx: u32,
+    x_mm: f32,
+    y_mm: f32,
+    drill_mm: f32,
+    pad_mm: f32,
+) fails { PcbError } {
+    if net_idx.to_u64() >= b.nets.len() {
+        fail .InvalidNet(net_idx)
+    }
+    if !std.f32.is_finite(x_mm) || !std.f32.is_finite(y_mm)
+        || !std.f32.is_finite(drill_mm) || !std.f32.is_finite(pad_mm)
+        || drill_mm <= 0.0f32 || pad_mm < drill_mm
+    {
+        fail .InvalidTraceWidth
+    }
+    b.vias.push(PcbVia { net_idx, x_mm, y_mm, drill_mm, pad_mm })
+}
+
+/// Project every placed component into a zero-copy `@repr(C)` `PcbPart3d` for 3D rendering.
+pub fn PcbBoard.project_3d_parts(b: PcbBoard) -> Vec<PcbPart3d> {
+    let n = b.components.len()
+    let out: Vec<PcbPart3d> = Vec.with_capacity<PcbPart3d>(n)
+    for i in 0..n {
+        let c = b.components[i]
+        let spec = footprint_3d_spec(c.kind)
+        out.push(PcbPart3d {
+            comp_idx: i.to_u32()
+            x_mm: c.x_mm
+            y_mm: c.y_mm
+            rot_deg: c.rot_deg
+            body_w_mm: spec.body_w_mm
+            body_h_mm: spec.body_h_mm
+            body_z_mm: spec.body_z_mm
+            elevation_mm: spec.elevation_mm
+            footprint_tag: c.kind.tag()
+            lead_style: spec.lead_style.to_u32()
+            material_id: spec.material_id.to_u32()
+            flags: 0u32
+        })
+    }
+    out
+}
+
+pub fn PcbBoard.components_view(b: PcbBoard) -> [PcbComponent] { b.components.view_of() }
+pub fn PcbBoard.nets_view(b: PcbBoard) -> [PcbNet] { b.nets.view_of() }
+pub fn PcbBoard.traces_view(b: PcbBoard) -> [CopperTrace] { b.traces.view_of() }
+pub fn PcbBoard.vias_view(b: PcbBoard) -> [PcbVia] { b.vias.view_of() }
+pub fn PcbBoard.trace_xs(b: PcbBoard, trace: CopperTrace) -> [f32] { b.trace_buf.route_xs(trace.route) }
+pub fn PcbBoard.trace_ys(b: PcbBoard, trace: CopperTrace) -> [f32] { b.trace_buf.route_ys(trace.route) }
+pub fn PcbBoard.component_count(b: PcbBoard) -> u32 { b.components.len().to_u32() }
+pub fn PcbBoard.net_count(b: PcbBoard) -> u32 { b.nets.len().to_u32() }
+pub fn PcbBoard.trace_count(b: PcbBoard) -> u32 { b.traces.len().to_u32() }
+pub fn PcbBoard.via_count(b: PcbBoard) -> u32 { b.vias.len().to_u32() }
+
+/// Clear all routed copper traces and vias while preserving components and netlist.
+pub fn PcbBoard.clear_routing(mut b: PcbBoard) {
+    b.traces.clear()
+    b.vias.clear()
+    b.trace_buf.clear()
+}
+
+/// Append a copper trace polyline on `layer` for `net_idx`.
+pub fn PcbBoard.push_trace_points(
+    mut b: PcbBoard,
+    net_idx: u32,
+    layer: CopperLayer,
+    width_mm: f32,
+    xs: [f32],
+    ys: [f32],
+) fails { PcbError } {
+    if net_idx.to_u64() >= b.nets.len() {
+        fail .InvalidNet(net_idx)
+    }
+    if !std.f32.is_finite(width_mm) || width_mm <= 0.0f32 {
+        fail .InvalidTraceWidth
+    }
+    if xs.len() < 2 || xs.len() != ys.len() {
+        return
+    }
+    let start = b.trace_buf.len().to_u32()
+    for i in 0..xs.len() {
+        b.trace_buf.push_pt(xs[i], ys[i])
+    }
+    b.traces.push(CopperTrace {
+        net_idx
+        layer
+        width_mm
+        route: PolylineRoute { start, len: xs.len().to_u32() }
+    })
+}
+
+/// Find a net index by exact name.
+pub fn PcbBoard.find_net_by_name(b: PcbBoard, name: str) -> Option<u32> {
+    for i in 0..b.nets.len() {
+        if b.nets[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn outward_port_side(comp: PcbComponent, pad_pos: Vec2f) -> PortSide {
+    let dx = pad_pos.x - comp.x_mm
+    let dy = pad_pos.y - comp.y_mm
+    if std.f32.abs(dx) >= std.f32.abs(dy) {
+        if dx >= 0.0f32 { .East } else { .West }
+    } else {
+        if dy >= 0.0f32 { .South } else { .North }
+    }
+}
+
+priv fn octilinear_from_polyline(
+    xs: [f32],
+    ys: [f32],
+    mut out_buf: PolylineBuffer,
+) -> PolylineRoute {
+    let n = xs.len()
+    if n < 2 {
+        return PolylineRoute { start: out_buf.len().to_u32(), len: 0 }
+    }
+    // Check if an obstacle-free direct 2-point octilinear path works or preserve turns via WireRope.
+    let rope_cfg = RopeConfig {
+        segments: (if n > 2 { (n - 1).to_u32() } else { 2u32 })
+        gravity: 0.0f32
+        damping: 1.0f32
+        stiffness_iters: 1u32
+        slack_ratio: 1.0f32
+        snap_angle_45: true
+    }
+    let rope = WireRope.new(xs[0], ys[0], xs[n - 1], ys[n - 1], rope_cfg)
+    if n > 2 {
+        for i in 1..(n - 1) {
+            let _ok = rope.pin_waypoint(i, xs[i], ys[i])
+        }
+    }
+    tidy_to_octilinear(rope, mut out_buf)
+}
+
+/// Route all electrical nets on `board` into crisp 45/90-degree octilinear copper traces
+/// using `vein_routing` (`route_manhattan_avoid`, `nudge_parallel_segments`, `tidy_to_octilinear`).
+pub fn route_traces(
+    mut board: PcbBoard,
+    trace_width_mm: f32,
+    bus_gap_mm: f32,
+) -> u32 fails { PcbError } {
+    if !std.f32.is_finite(trace_width_mm) || trace_width_mm <= 0.0f32
+        || !std.f32.is_finite(bus_gap_mm) || bus_gap_mm < 0.0f32
+    {
+        fail .InvalidTraceWidth
+    }
+
+    board.traces.clear()
+    board.trace_buf.clear()
+
+    // Collect component body boxes as routing obstacles for multi-hop obstacle avoidance.
+    let n_comp = board.components.len()
+    let comp_bodies: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(n_comp)
+    for i in 0..n_comp {
+        let c = board.components[i]
+        let spec = footprint_3d_spec(c.kind)
+        let hw = spec.body_w_mm * 0.45f32
+        let hh = spec.body_h_mm * 0.45f32
+        comp_bodies.push(SpatialBox.new(c.x_mm - hw, c.y_mm - hh, c.x_mm + hw, c.y_mm + hh))
+    }
+
+    let raw_buf = PolylineBuffer.new()
+    let raw_routes: Vec<PolylineRoute> = []
+    let raw_nets: Vec<u32> = []
+
+    let rcfg = RouteConfig {
+        stub_len: 0.9f32
+        obstacle_pad: 0.4f32
+        bus_gap: bus_gap_mm
+        jump_radius: 0.4f32
+    }
+
+    for ni in 0..board.nets.len() {
+        let net = board.nets[ni]
+        if net.pins.len() < 2 { continue }
+        for k in 0..(net.pins.len() - 1) {
+            let p0 = net.pins[k]
+            let p1 = net.pins[k + 1]
+            let c0 = board.components[p0.comp_idx.to_u64()]
+            let c1 = board.components[p1.comp_idx.to_u64()]
+            let .Some(pad0) = find_footprint_pad(c0.kind, p0.pin_num) else {
+                fail .InvalidPin { comp: p0.comp_idx, pin_num: p0.pin_num }
+            }
+            let .Some(pad1) = find_footprint_pad(c1.kind, p1.pin_num) else {
+                fail .InvalidPin { comp: p1.comp_idx, pin_num: p1.pin_num }
+            }
+            let pos0 = pad_world_center(pad0, c0.x_mm, c0.y_mm, c0.rot_deg)
+            let pos1 = pad_world_center(pad1, c1.x_mm, c1.y_mm, c1.rot_deg)
+
+            // Build obstacle list excluding the two endpoint components themselves.
+            let obs: Vec<SpatialBox> = []
+            for oi in 0..n_comp {
+                let o_u32 = oi.to_u32()
+                if o_u32 != p0.comp_idx && o_u32 != p1.comp_idx {
+                    obs.push(comp_bodies[oi])
+                }
+            }
+            let bvh = BvhIndex.build_slice(obs)
+
+            // Check whether direct 45-degree octilinear span is completely clear of other bodies.
+            let span_box = SpatialBox.new(pos0.x, pos0.y, pos1.x, pos1.y)
+            let hit_obs: Vec<u32> = []
+            bvh.query_rect(span_box, mut hit_obs)
+
+            if hit_obs.is_empty() {
+                // Direct crisp 0/45/90-degree bevel trace!
+                let start = raw_buf.len().to_u32()
+                raw_buf.push_pt(pos0.x, pos0.y)
+                raw_buf.push_pt(pos1.x, pos1.y)
+                raw_routes.push(PolylineRoute { start, len: 2 })
+            } else {
+                let a0 = RouteAnchor.new(pos0.x, pos0.y, outward_port_side(c0, pos0))
+                let a1 = RouteAnchor.new(pos1.x, pos1.y, outward_port_side(c1, pos1))
+                let route = route_manhattan_avoid(a0, a1, rcfg, obs, bvh, mut raw_buf)
+                raw_routes.push(route)
+            }
+            raw_nets.push(ni.to_u32())
+        }
+    }
+
+    // Separate any overlapping parallel orthogonal bus segments by bus_gap_mm.
+    if bus_gap_mm > 0.0f32 && raw_routes.len() > 1 {
+        let _nudged = nudge_parallel_segments(mut raw_buf, raw_routes, bus_gap_mm)
+    }
+
+    // Convert every route to exact 0/45/90-degree octilinear copper segments via tidy_to_octilinear.
+    for i in 0..raw_routes.len() {
+        let xs = raw_buf.route_xs(raw_routes[i])
+        let ys = raw_buf.route_ys(raw_routes[i])
+        let oct = octilinear_from_polyline(xs, ys, mut board.trace_buf)
+        board.traces.push(CopperTrace {
+            net_idx: raw_nets[i]
+            layer: .FrontCu
+            width_mm: trace_width_mm
+            route: oct
+        })
+    }
+
+    board.traces.len().to_u32()
+}
+
+/// Built-in flagship showcase PCB: Vein Life DevBoard (`100 x 65 mm`, 10 real components,
+/// 45-degree octilinear copper traces, 0 DRC violations).
+pub fn vein_life_devboard() -> PcbBoard fails { PcbError } {
+    let b = PcbBoard.new(100.0f32, 65.0f32)?
+
+    // Power / USB-C, decoupling caps, 16 MHz crystal, QFP-32 Life MCU, 4x 330R LED limiters, 8x8 Matrix.
+    let j1 = b.add_component(.UsbC, 10.0f32, 32.5f32, 0.0f32, "J1", "USB-C")
+    let c1 = b.add_component(.Smd0603Cap, 24.0f32, 24.0f32, 0.0f32, "C1", "10uF")
+    let c2 = b.add_component(.Smd0603Cap, 24.0f32, 41.0f32, 0.0f32, "C2", "100nF")
+    let x1 = b.add_component(.Crystal, 45.0f32, 14.0f32, 0.0f32, "X1", "16MHz")
+    let u1 = b.add_component(.Qfp32, 45.0f32, 32.5f32, 0.0f32, "U1", "VEIN-LIFE-MCU")
+    let r1 = b.add_component(.Smd0603Resistor, 63.0f32, 25.5f32, 0.0f32, "R1", "330R")
+    let r2 = b.add_component(.Smd0603Resistor, 63.0f32, 29.5f32, 0.0f32, "R2", "330R")
+    let r3 = b.add_component(.Smd0603Resistor, 63.0f32, 33.5f32, 0.0f32, "R3", "330R")
+    let r4 = b.add_component(.Smd0603Resistor, 63.0f32, 37.5f32, 0.0f32, "R4", "330R")
+    let d1 = b.add_component(.LedMatrix8x8, 83.0f32, 32.5f32, 0.0f32, "D1", "LED-8x8-CRIMSON")
+
+    // Power & ground rails (non-crossing top/bottom lanes).
+    let vcc_pins: [NetPin; 3] = [
+        NetPin { comp_idx: j1, pin_num: 1 },
+        NetPin { comp_idx: c1, pin_num: 1 },
+        NetPin { comp_idx: u1, pin_num: 1 },
+    ]
+    let gnd_pins: [NetPin; 3] = [
+        NetPin { comp_idx: j1, pin_num: 6 },
+        NetPin { comp_idx: c2, pin_num: 1 },
+        NetPin { comp_idx: u1, pin_num: 8 },
+    ]
+    // 16 MHz differential crystal clock lines into U1 North pins.
+    let xtal_a: [NetPin; 2] = [NetPin { comp_idx: x1, pin_num: 2 }, NetPin { comp_idx: u1, pin_num: 30 }]
+    let xtal_b: [NetPin; 2] = [NetPin { comp_idx: x1, pin_num: 3 }, NetPin { comp_idx: u1, pin_num: 28 }]
+    // 4 parallel LED display data lanes through current-limiting resistors R1..R4 into D1 rows.
+    let d0_a: [NetPin; 2] = [NetPin { comp_idx: u1, pin_num: 24 }, NetPin { comp_idx: r1, pin_num: 1 }]
+    let d0_b: [NetPin; 2] = [NetPin { comp_idx: r1, pin_num: 2 }, NetPin { comp_idx: d1, pin_num: 1 }]
+    let d1_a: [NetPin; 2] = [NetPin { comp_idx: u1, pin_num: 22 }, NetPin { comp_idx: r2, pin_num: 1 }]
+    let d1_b: [NetPin; 2] = [NetPin { comp_idx: r2, pin_num: 2 }, NetPin { comp_idx: d1, pin_num: 3 }]
+    let d2_a: [NetPin; 2] = [NetPin { comp_idx: u1, pin_num: 20 }, NetPin { comp_idx: r3, pin_num: 1 }]
+    let d2_b: [NetPin; 2] = [NetPin { comp_idx: r3, pin_num: 2 }, NetPin { comp_idx: d1, pin_num: 5 }]
+    let d3_a: [NetPin; 2] = [NetPin { comp_idx: u1, pin_num: 18 }, NetPin { comp_idx: r4, pin_num: 1 }]
+    let d3_b: [NetPin; 2] = [NetPin { comp_idx: r4, pin_num: 2 }, NetPin { comp_idx: d1, pin_num: 7 }]
+
+    let _n0 = b.add_net("VCC_5V", vcc_pins)?
+    let _n1 = b.add_net("GND", gnd_pins)?
+    let _n2 = b.add_net("XTAL_IN", xtal_a)?
+    let _n3 = b.add_net("XTAL_OUT", xtal_b)?
+    let _n4 = b.add_net("LED_ROW0_DRV", d0_a)?
+    let _n5 = b.add_net("LED_ROW0", d0_b)?
+    let _n6 = b.add_net("LED_ROW1_DRV", d1_a)?
+    let _n7 = b.add_net("LED_ROW1", d1_b)?
+    let _n8 = b.add_net("LED_ROW2_DRV", d2_a)?
+    let _n9 = b.add_net("LED_ROW2", d2_b)?
+    let _n10 = b.add_net("LED_ROW3_DRV", d3_a)?
+    let _n11 = b.add_net("LED_ROW3", d3_b)?
+
+    let _routed = route_traces(mut b, 0.25f32, 0.45f32)?
+    b
+}
+
+/// Built-in ESP32-S3 DevKit PCB preset (`76 x 44 mm`) matching `examples/esp32-pcb/`:
+/// ESP32-S3-WROOM-1 (`LCSC:C2913202`), AMS1117-3.3 (`LCSC:C6186`), USB-C (`LCSC:C2765186`),
+/// BOOT/EN tactile switches (`LCSC:C318884`), 0603 passives & crimson LED, 0 DRC violations.
+pub fn esp32_s3_devkit() -> PcbBoard fails { PcbError } {
+    let b = PcbBoard.new(76.0f32, 44.0f32)?
+
+    let j1 = b.add_component(.UsbC, 8.0f32, 15.0f32, 0.0f32, "J1", "USB-C")
+    let c1 = b.add_component(.Smd0603Cap, 18.0f32, 11.0f32, 0.0f32, "C1", "10uF")
+    let u2 = b.add_component(.Sot223, 28.0f32, 8.0f32, 0.0f32, "U2", "AMS1117-3.3")
+    let c2 = b.add_component(.Smd0603Cap, 39.0f32, 11.0f32, 0.0f32, "C2", "10uF")
+    let sw_en = b.add_component(.TactSwitch, 32.0f32, 20.0f32, 0.0f32, "SW1", "EN")
+    let sw_boot = b.add_component(.TactSwitch, 32.0f32, 27.5f32, 0.0f32, "SW2", "BOOT")
+    let r1 = b.add_component(.Smd0603Resistor, 40.0f32, 33.5f32, 0.0f32, "R1", "330R")
+    let d1 = b.add_component(.Led0603, 30.0f32, 35.0f32, 0.0f32, "D1", "LED-CRIMSON")
+    let h1 = b.add_component(.PinHeader, 14.0f32, 36.5f32, 0.0f32, "H1", "UART-HDR")
+    let u1 = b.add_component(.Esp32S3Wroom1, 58.0f32, 21.0f32, 0.0f32, "U1", "ESP32-S3-WROOM-1")
+
+    // VBUS 5V: J1 pin 1 -> C1 pin 1 -> U2 pin 1 (VIN).
+    let vbus: [NetPin; 3] = [
+        NetPin { comp_idx: j1, pin_num: 1 },
+        NetPin { comp_idx: c1, pin_num: 1 },
+        NetPin { comp_idx: u2, pin_num: 1 },
+    ]
+    // 3V3 regulated rail: U2 pin 3 (VOUT) -> C2 pin 1 -> U1 pin 2 (3V3).
+    let v3v3: [NetPin; 3] = [
+        NetPin { comp_idx: u2, pin_num: 3 },
+        NetPin { comp_idx: c2, pin_num: 1 },
+        NetPin { comp_idx: u1, pin_num: 2 },
+    ]
+    // EN reset switch -> U1 pin 5 (EN).
+    let en_net: [NetPin; 2] = [
+        NetPin { comp_idx: sw_en, pin_num: 4 },
+        NetPin { comp_idx: u1, pin_num: 5 },
+    ]
+    // BOOT switch -> U1 pin 10 (IO0).
+    let boot_net: [NetPin; 2] = [
+        NetPin { comp_idx: sw_boot, pin_num: 4 },
+        NetPin { comp_idx: u1, pin_num: 10 },
+    ]
+    // Status LED chain: U1 pin 13 -> R1 -> D1 -> H1 GND return.
+    let led_drv: [NetPin; 2] = [
+        NetPin { comp_idx: u1, pin_num: 13 },
+        NetPin { comp_idx: r1, pin_num: 2 },
+    ]
+    let led_anode: [NetPin; 2] = [
+        NetPin { comp_idx: r1, pin_num: 1 },
+        NetPin { comp_idx: d1, pin_num: 2 },
+    ]
+    let gnd_dbg: [NetPin; 2] = [
+        NetPin { comp_idx: h1, pin_num: 4 },
+        NetPin { comp_idx: d1, pin_num: 1 },
+    ]
+
+    let _n0 = b.add_net("VBUS_5V", vbus)?
+    let _n1 = b.add_net("3V3", v3v3)?
+    let _n2 = b.add_net("EN", en_net)?
+    let _n3 = b.add_net("IO0_BOOT", boot_net)?
+    let _n4 = b.add_net("IO48_LED_DRV", led_drv)?
+    let _n5 = b.add_net("IO48_LED", led_anode)?
+    let _n6 = b.add_net("GND_DBG", gnd_dbg)?
+
+    let _routed = route_traces(mut b, 0.25f32, 0.45f32)?
+    b
+}
+
+/// Full ESP32-S3 USB-C DevKit preset (`76 x 44 mm`, 10 components, 11 nets including
+/// high-speed `USB_DP` / `USB_DM` differential pair + crossing `UART_TX`/`UART_RX`)
+/// built directly on `esp32_s3_devkit()`.
+pub fn esp32_s3_usb_devkit() -> PcbBoard fails { PcbError } {
+    let b = esp32_s3_devkit()?
+    b.clear_routing()
+    // Comp 0 = J1 (USB-C), Comp 8 = H1 (UART-HDR), Comp 9 = U1 (ESP32-S3-WROOM-1).
+    let usb_dp: [NetPin; 2] = [
+        NetPin { comp_idx: 0u32, pin_num: 3u16 },
+        NetPin { comp_idx: 9u32, pin_num: 7u16 },
+    ]
+    let usb_dm: [NetPin; 2] = [
+        NetPin { comp_idx: 0u32, pin_num: 4u16 },
+        NetPin { comp_idx: 9u32, pin_num: 8u16 },
+    ]
+    let uart_tx: [NetPin; 2] = [
+        NetPin { comp_idx: 8u32, pin_num: 2u16 },
+        NetPin { comp_idx: 9u32, pin_num: 4u16 },
+    ]
+    let uart_rx: [NetPin; 2] = [
+        NetPin { comp_idx: 8u32, pin_num: 3u16 },
+        NetPin { comp_idx: 9u32, pin_num: 11u16 },
+    ]
+    let _dp = b.add_net("USB_DP", usb_dp)?
+    let _dm = b.add_net("USB_DM", usb_dm)?
+    let _tx = b.add_net("UART_TX", uart_tx)?
+    let _rx = b.add_net("UART_RX", uart_rx)?
+    b
+}

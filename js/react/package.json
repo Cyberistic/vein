@@ -1,0 +1,32 @@
+{
+  "name": "@vein/react",
+  "version": "0.1.0",
+  "description": "Zero-Effect React Flow-compatible <VeinFlow /> adapter with hardware-accelerated WebGL2 10-SDF rendering, SVG fallback, and bounded DOM leases (<= 32)",
+  "type": "module",
+  "sideEffects": false,
+  "license": "Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@vein/core": "0.1.0"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "react-dom": ">=18.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

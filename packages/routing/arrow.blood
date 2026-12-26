@@ -1,0 +1,304 @@
+// Clean-room curve-chord rotated arrowhead geometry (V-chevron, triangle, diamond, dot, bar),
+// directed/undirected edge direction presets, and KiCad-style wireless Tag Portal resolution.
+// Zero `unsafe`, zero heap allocations in all arrowhead geometry kernels.
+
+/// Terminal arrowhead glyph kind.
+@derive(Copy, Eq, Hash, Show)
+pub enum ArrowheadKind {
+    None
+    Arrow
+    Triangle
+    Diamond
+    Dot
+    Bar
+}
+
+/// High-level edge directionality controlling start/end arrowheads.
+@derive(Copy, Eq, Hash, Show)
+pub enum EdgeDirection {
+    Directed
+    Undirected
+    Bidirectional
+    Reverse
+}
+
+/// Resolve an `EdgeDirection` into `(start_arrowhead, end_arrowhead)` using `glyph` when active.
+@inline(always)
+pub fn EdgeDirection.arrowheads(dir: EdgeDirection, glyph: ArrowheadKind) -> (ArrowheadKind, ArrowheadKind) {
+    let active = if glyph is .None { ArrowheadKind.Arrow } else { glyph }
+    match dir {
+        .Directed => (.None, active)
+        .Undirected => (.None, .None)
+        .Bidirectional => (active, active)
+        .Reverse => (active, .None)
+    }
+}
+
+/// Computed 2D terminal arrowhead geometry ready for Canvas2D / SVG / GPU rendering.
+@derive(Copy, Eq, Show)
+pub struct ArrowheadGeometry {
+    pub kind: ArrowheadKind
+    pub tip_x: f32
+    pub tip_y: f32
+    pub left_x: f32
+    pub left_y: f32
+    pub right_x: f32
+    pub right_y: f32
+    pub back_x: f32
+    pub back_y: f32
+    pub radius: f32
+    pub valid: bool
+}
+
+priv fn invalid_arrowhead(kind: ArrowheadKind) -> ArrowheadGeometry {
+    ArrowheadGeometry {
+        kind
+        tip_x: 0.0f32, tip_y: 0.0f32
+        left_x: 0.0f32, left_y: 0.0f32
+        right_x: 0.0f32, right_y: 0.0f32
+        back_x: 0.0f32, back_y: 0.0f32
+        radius: 0.0f32, valid: false
+    }
+}
+
+@inline(always)
+priv fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Rotate point `(px, py)` around pivot `(cx, cy)` by `angle_rad`.
+@inline(always)
+priv fn rotate_about(px: f32, py: f32, cx: f32, cy: f32, angle_rad: f32) -> (f32, f32) {
+    let dx = px - cx
+    let dy = py - cy
+    let (s, c) = std.f32.sin_cos(angle_rad)
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+/// Construct arrowhead geometry from terminal `(tip_x, tip_y)` and curve-chord `(base_x, base_y)`.
+pub fn build_arrowhead_from_base(
+    tip_x: f32, tip_y: f32,
+    base_x: f32, base_y: f32,
+    kind: ArrowheadKind,
+) -> ArrowheadGeometry {
+    if kind is .None { return invalid_arrowhead(kind) }
+    if !std.f32.is_finite(tip_x) || !std.f32.is_finite(tip_y)
+        || !std.f32.is_finite(base_x) || !std.f32.is_finite(base_y)
+    {
+        return invalid_arrowhead(kind)
+    }
+    let dx = base_x - tip_x
+    let dy = base_y - tip_y
+    let len = std.f32.hypot(dx, dy)
+    if len <= 1e-4f32 { return invalid_arrowhead(kind) }
+
+    match kind {
+        .Arrow | .Triangle => {
+            let half_angle = std.f32.PI / 6.0f32 // 30 deg V-chevron symmetry
+            let (lx, ly) = rotate_about(base_x, base_y, tip_x, tip_y, half_angle)
+            let (rx, ry) = rotate_about(base_x, base_y, tip_x, tip_y, -half_angle)
+            ArrowheadGeometry {
+                kind, tip_x, tip_y
+                left_x: lx, left_y: ly
+                right_x: rx, right_y: ry
+                back_x: base_x, back_y: base_y
+                radius: len, valid: true
+            }
+        }
+        .Diamond => {
+            let mx = tip_x + dx * 0.72f32
+            let my = tip_y + dy * 0.72f32
+            let half_angle = std.f32.PI / 4.0f32
+            let (lx, ly) = rotate_about(mx, my, tip_x, tip_y, half_angle)
+            let (rx, ry) = rotate_about(mx, my, tip_x, tip_y, -half_angle)
+            let cx = (lx + rx) * 0.5f32
+            let cy = (ly + ry) * 0.5f32
+            let bx = cx + (cx - tip_x)
+            let by = cy + (cy - tip_y)
+            ArrowheadGeometry {
+                kind, tip_x, tip_y
+                left_x: lx, left_y: ly
+                right_x: rx, right_y: ry
+                back_x: bx, back_y: by
+                radius: len, valid: true
+            }
+        }
+        .Bar => {
+            let hx = -dy * 0.5f32
+            let hy = dx * 0.5f32
+            ArrowheadGeometry {
+                kind, tip_x, tip_y
+                left_x: tip_x + hx, left_y: tip_y + hy
+                right_x: tip_x - hx, right_y: tip_y - hy
+                back_x: base_x, back_y: base_y
+                radius: len * 0.5f32, valid: true
+            }
+        }
+        .Dot => {
+            let cx = tip_x + dx * 0.45f32
+            let cy = tip_y + dy * 0.45f32
+            let r = std.f32.hypot(cx - tip_x, cy - tip_y)
+            ArrowheadGeometry {
+                kind, tip_x, tip_y
+                left_x: cx, left_y: cy
+                right_x: cx, right_y: cy
+                back_x: cx, back_y: cy
+                radius: r, valid: true
+            }
+        }
+        .None => invalid_arrowhead(kind)
+    }
+}
+
+/// Compute curve-chord rotated arrowhead on an arbitrary polyline `(xs, ys)` at end (`at_end = true`) or start.
+pub fn compute_polyline_arrowhead(
+    xs: [f32],
+    ys: [f32],
+    at_end: bool,
+    kind: ArrowheadKind,
+    stroke_w: f32,
+) -> ArrowheadGeometry {
+    if kind is .None || xs.len() < 2u64 || xs.len() != ys.len() {
+        return invalid_arrowhead(kind)
+    }
+    let sw = if std.f32.is_finite(stroke_w) && stroke_w > 0.25f32 { stroke_w } else { 1.5f32 }
+    let n = xs.len()
+    let total_len: f32 = 0.0f32
+    for i in 1..n {
+        let ax = xs[i - 1u64]
+        let ay = ys[i - 1u64]
+        let bx = xs[i]
+        let by = ys[i]
+        if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) || !std.f32.is_finite(bx) || !std.f32.is_finite(by) {
+            return invalid_arrowhead(kind)
+        }
+        total_len += std.f32.hypot(bx - ax, by - ay)
+    }
+    if total_len <= 1e-4f32 { return invalid_arrowhead(kind) }
+
+    let tip_idx = if at_end { n - 1u64 } else { 0u64 }
+    let tip_x = xs[tip_idx]
+    let tip_y = ys[tip_idx]
+
+    let max_head = std.f32.min(sw * 5.2f32, total_len * 0.42f32)
+    let min_head = std.f32.min(sw * 2.4f32, total_len * 0.42f32)
+    let target_len = clamp_f(total_len / 5.0f32, min_head, max_head)
+
+    // Walk backward from tip along actual polyline segments until arc-length == target_len.
+    let acc: f32 = 0.0f32
+    let base_x = tip_x
+    let base_y = tip_y
+    let found = for step in 0..(n - 1u64) {
+        let i0 = if at_end { n - 1u64 - step } else { step }
+        let i1 = if at_end { i0 - 1u64 } else { i0 + 1u64 }
+        let ax = xs[i0]
+        let ay = ys[i0]
+        let bx = xs[i1]
+        let by = ys[i1]
+        let seg = std.f32.hypot(bx - ax, by - ay)
+        if seg <= 1e-5f32 { continue }
+        if acc + seg >= target_len {
+            let rem = target_len - acc
+            let u = rem / seg
+            base_x = ax + (bx - ax) * u
+            base_y = ay + (by - ay) * u
+            break true
+        }
+        acc += seg
+        base_x = bx
+        base_y = by
+    } else {
+        false
+    }
+    if !found && std.f32.hypot(base_x - tip_x, base_y - tip_y) <= 1e-4f32 {
+        return invalid_arrowhead(kind)
+    }
+    build_arrowhead_from_base(tip_x, tip_y, base_x, base_y, kind)
+}
+
+@inline(always)
+priv fn arrow_eval_cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let it = 1.0f32 - t
+    it * it * it * p0 + 3.0f32 * it * it * t * p1 + 3.0f32 * it * t * t * p2 + t * t * t * p3
+}
+
+/// Zero-alloc curve-chord arrowhead on a cubic Bezier curve `(x0,y0)-(cx0,cy0)-(cx1,cy1)-(x1,y1)`.
+pub fn compute_bezier_arrowhead(
+    x0: f32, y0: f32, cx0: f32, cy0: f32,
+    cx1: f32, cy1: f32, x1: f32, y1: f32,
+    at_end: bool,
+    kind: ArrowheadKind,
+    stroke_w: f32,
+) -> ArrowheadGeometry {
+    let xs: [f32; 17] = [0.0f32; 17]
+    let ys: [f32; 17] = [0.0f32; 17]
+    for i in 0..17u64 {
+        let t = i.to_f32() / 16.0f32
+        xs[i] = arrow_eval_cubic(x0, cx0, cx1, x1, t)
+        ys[i] = arrow_eval_cubic(y0, cy0, cy1, y1, t)
+    }
+    compute_polyline_arrowhead(xs, ys, at_end, kind, stroke_w)
+}
+
+// ============================================================================
+// KiCad-Style Wireless Tag Portals (Output Tag -> Input Tag Net Resolution)
+// ============================================================================
+
+/// Role of a KiCad-style net tag flag attached to a node port.
+@derive(Copy, Eq, Hash, Show)
+pub enum TagPortalRole {
+    Output
+    Input
+    Bidirectional
+}
+
+/// Named wireless tag portal attached to a specific `(node_id, port_idx)`.
+@derive(Eq, Show)
+pub struct TagPortal {
+    pub node_id: u32
+    pub port_idx: u16
+    pub role: TagPortalRole
+    pub tag: str
+}
+
+/// Logical connection resolved between a matching emitter and receiver TagPortal.
+@derive(Eq, Show)
+pub struct ResolvedTagEdge {
+    pub src_node: u32
+    pub src_port: u16
+    pub dst_node: u32
+    pub dst_port: u16
+    pub tag: str
+    pub bidirectional: bool
+}
+
+/// Resolve all matching KiCad-style output-tag -> input-tag and bidirectional tag portals.
+/// Pairwise bidirectional portals emit once (`i < j`) with `bidirectional: true` to avoid duplicate edges.
+pub fn resolve_tag_portals(portals: [TagPortal]) -> Vec<ResolvedTagEdge> {
+    let out: Vec<ResolvedTagEdge> = []
+    for i in 0..portals.len() {
+        let src = portals[i]
+        if src.tag.is_empty() { continue }
+        let can_emit = (src.role is .Output) || (src.role is .Bidirectional)
+        if !can_emit { continue }
+        for j in 0..portals.len() {
+            if i == j { continue }
+            let dst = portals[j]
+            if dst.tag != src.tag { continue }
+            let can_recv = (dst.role is .Input) || (dst.role is .Bidirectional)
+            if !can_recv { continue }
+            if src.node_id == dst.node_id && src.port_idx == dst.port_idx { continue }
+            let both_bidir = (src.role is .Bidirectional) && (dst.role is .Bidirectional)
+            if both_bidir && i > j { continue }
+            out.push(ResolvedTagEdge {
+                src_node: src.node_id
+                src_port: src.port_idx
+                dst_node: dst.node_id
+                dst_port: dst.port_idx
+                tag: src.tag.clone()
+                bidirectional: both_bidir
+            })
+        }
+    }
+    out
+}

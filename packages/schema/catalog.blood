@@ -1,0 +1,608 @@
+namespace vein.schema
+
+// Typed IR v2 structural type catalog and fail-closed `VEINCAT1` binary codec.
+
+/// Format version for binary `VEINCAT1` schema catalogs.
+pub const VEINCAT_VERSION: u16 = 1
+/// Maximum items per catalog section (prevents OOM on hostile binary inputs).
+pub const MAX_CATALOG_ITEMS: u32 = 65_536
+/// Maximum byte length of any catalog string (prevents OOM on hostile binary inputs).
+pub const MAX_CATALOG_STR_LEN: u32 = 65_536
+
+priv const CAT_HEADER_LEN: u64 = 16
+priv const CAT_TRAILER_LEN: u64 = 8
+
+/// Semantic version pinned by each node kind in a catalog.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeKindVersion {
+    pub major: u16
+    pub minor: u16
+}
+
+/// Primitive scalar type tag in the structural type table.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PrimitiveKind {
+    Unit
+    Bool
+    I64
+    U64
+    F32
+    F64
+    Str
+    Bytes
+}
+
+/// Named field in a structural `Record` or tagged `Union`.
+@derive(Eq, Show)
+pub struct StructField {
+    pub name: str
+    pub ty: TypeId
+}
+
+/// Structural type definition stored in `SchemaCatalog.types`.
+@derive(Eq, Show)
+pub enum TypeDef {
+    Primitive(PrimitiveKind)
+    Vec { elem: TypeId, lanes: u8 }
+    BitVec { width: u16, signed: bool }
+    Record(Vec<StructField>)
+    Union(Vec<StructField>)
+    GenericParam(u16)
+}
+
+/// Port contract with optional/variadic arity referencing a structural `TypeId`.
+@derive(Eq, Show)
+pub struct CatalogPortSpec {
+    pub name: str
+    pub dir: PortDir
+    pub ty: TypeId
+    pub min_links: u16
+    pub max_links: u16
+    pub variadic: bool
+    pub optional: bool
+}
+
+/// Versioned node kind entry inside a `SchemaCatalog`.
+@derive(Eq, Show)
+pub struct CatalogNodeKind {
+    pub namespace_name: str
+    pub name: str
+    pub version: NodeKindVersion
+    pub shape_hint: ShapeHint
+    pub allows_children: bool
+    pub is_subgraph_def: bool
+    pub ports: Vec<CatalogPortSpec>
+}
+
+/// Typed errors for catalog validation and fail-closed `VEINCAT1` binary decoding.
+@derive(Copy, Eq, Hash, Show)
+pub enum CatalogError {
+    BadMagic
+    UnsupportedVersion(u16)
+    Truncated
+    ChecksumMismatch { expected: u64, actual: u64 }
+    BoundsExceeded
+    InvalidTag(u8)
+    InvalidUtf8
+    DanglingTypeRef(TypeId)
+    DuplicateKind
+}
+
+/// Versioned, serializable Typed IR v2 schema catalog.
+@derive(Eq, Show)
+pub struct SchemaCatalog {
+    pub catalog_name: str
+    pub format_major: u16
+    priv types: Vec<TypeDef>
+    priv kinds: Vec<CatalogNodeKind>
+    priv coercions: Vec<CoercionRule>
+    priv constraints: Vec<Constraint>
+}
+
+/// Create an empty `SchemaCatalog`.
+pub fn SchemaCatalog.new(catalog_name: str) -> SchemaCatalog {
+    SchemaCatalog {
+        catalog_name: catalog_name.clone()
+        format_major: VEINCAT_VERSION
+        types: []
+        kinds: []
+        coercions: []
+        constraints: []
+    }
+}
+
+/// Register a structural `TypeDef` and return its `TypeId`.
+pub fn SchemaCatalog.add_type(mut cat: SchemaCatalog, move def: TypeDef) -> TypeId {
+    let id = TypeId.new(cat.types.len().to_u32())
+    cat.types.push(move def)
+    id
+}
+
+/// Register a versioned `CatalogNodeKind` and return its `NodeKindId`.
+pub fn SchemaCatalog.add_kind(mut cat: SchemaCatalog, move kind: CatalogNodeKind) -> NodeKindId {
+    let id = NodeKindId.new(cat.kinds.len().to_u32())
+    cat.kinds.push(move kind)
+    id
+}
+
+/// Register a data-driven `CoercionRule`.
+pub fn SchemaCatalog.add_coercion(mut cat: SchemaCatalog, rule: CoercionRule) -> u32 {
+    let idx = cat.coercions.len().to_u32()
+    cat.coercions.push(rule)
+    idx
+}
+
+/// Register a `Constraint` (deduplicated).
+pub fn SchemaCatalog.add_constraint(mut cat: SchemaCatalog, c: Constraint) {
+    for i in 0..cat.constraints.len() {
+        if cat.constraints[i] == c { return }
+    }
+    cat.constraints.push(c)
+}
+
+pub fn SchemaCatalog.type_count(cat: SchemaCatalog) -> u32 { cat.types.len().to_u32() }
+pub fn SchemaCatalog.kind_count(cat: SchemaCatalog) -> u32 { cat.kinds.len().to_u32() }
+pub fn SchemaCatalog.type_def(cat: SchemaCatalog, id: TypeId) -> Option<view TypeDef> {
+    cat.types.get_view(id.raw.to_u64())
+}
+
+/// Find a node kind by `(namespace_name, name, major)` version tuple.
+pub fn SchemaCatalog.find_kind(
+    cat: SchemaCatalog,
+    namespace_name: str,
+    name: str,
+    major: u16,
+) -> Option<NodeKindId> {
+    for i in 0..cat.kinds.len() {
+        let k = cat.kinds[i]
+        if k.namespace_name == namespace_name && k.name == name && k.version.major == major {
+            return .Some(NodeKindId.new(i.to_u32()))
+        }
+    }
+    .None
+}
+
+/// Validate all internal `TypeId` references and kind uniqueness.
+pub fn SchemaCatalog.validate(cat: SchemaCatalog) fails { CatalogError } {
+    let n_types = cat.types.len()
+    for i in 0..n_types {
+        match cat.types[i] {
+            .Vec { elem, .. } => if elem.raw.to_u64() >= n_types { fail .DanglingTypeRef(elem) }
+            .Record(fields) | .Union(fields) => {
+                for f in 0..fields.len() {
+                    if fields[f].ty.raw.to_u64() >= n_types { fail .DanglingTypeRef(fields[f].ty) }
+                }
+            }
+            _ => {}
+        }
+    }
+    let n_kinds = cat.kinds.len()
+    for i in 0..n_kinds {
+        let k = cat.kinds[i]
+        for j in 0..i {
+            let prev = cat.kinds[j]
+            if prev.namespace_name == k.namespace_name
+                && prev.name == k.name
+                && prev.version.major == k.version.major
+            {
+                fail .DuplicateKind
+            }
+        }
+        for p in 0..k.ports.len() {
+            if k.ports[p].ty.raw.to_u64() >= n_types {
+                fail .DanglingTypeRef(k.ports[p].ty)
+            }
+        }
+    }
+}
+
+/// Deterministic FNV-1a/64 checksum over raw bytes.
+@overflow(wrap)
+pub fn catalog_fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        h ^= bytes[i].to_u64()
+        h *= 0x100000001b3u64
+    }
+    h
+}
+
+/// Content digest of the canonical `VEINCAT1` encoding of `cat`.
+pub fn SchemaCatalog.digest_hash(cat: SchemaCatalog) -> u64 {
+    let enc = encode_catalog(cat)
+    catalog_fnv1a_64(enc)
+}
+
+// ============================================================================
+// Binary VEINCAT1 Encoder / Fail-Closed Decoder
+// ============================================================================
+
+priv fn push_str_bin(mut b: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    b.push_u32_le(bytes.len().to_u32())
+    b.push_bytes(bytes)
+}
+
+priv fn push_port_dir(mut b: std.bytes.Bytes, d: PortDir) {
+    let tag: u8 = match d { .In => 0, .Out => 1, .InOut => 2, .BiDir => 3 }
+    b.push_byte(tag)
+}
+
+priv fn push_shape_hint(mut b: std.bytes.Bytes, s: ShapeHint) {
+    match s {
+        .Rect => { b.push_byte(0); b.push_u16_le(0) }
+        .RoundedRect => { b.push_byte(1); b.push_u16_le(0) }
+        .Circle => { b.push_byte(2); b.push_u16_le(0) }
+        .Diamond => { b.push_byte(3); b.push_u16_le(0) }
+        .Pill => { b.push_byte(4); b.push_u16_le(0) }
+        .Frame => { b.push_byte(5); b.push_u16_le(0) }
+        .Gate => { b.push_byte(6); b.push_u16_le(0) }
+        .Pin => { b.push_byte(7); b.push_u16_le(0) }
+        .State => { b.push_byte(8); b.push_u16_le(0) }
+        .Custom(c) => { b.push_byte(9); b.push_u16_le(c) }
+    }
+}
+
+priv fn push_value_kind(mut b: std.bytes.Bytes, vk: ValueKind) {
+    match vk {
+        .Signal => b.push_byte(0)
+        .BitVec(w) => { b.push_byte(1); b.push_u16_le(w) }
+        .ScalarF64 => b.push_byte(2)
+        .VecF32(n) => { b.push_byte(3); b.push_byte(n) }
+        .Json => b.push_byte(4)
+        .Stream => b.push_byte(5)
+        .StateEvent => b.push_byte(6)
+        .Probability => b.push_byte(7)
+        .Any => b.push_byte(8)
+        .Custom(c) => { b.push_byte(9); b.push_u32_le(c) }
+    }
+}
+
+priv fn push_constraint(mut b: std.bytes.Bytes, c: Constraint) {
+    match c {
+        .Acyclic => b.push_byte(0)
+        .SingleParent => b.push_byte(1)
+        .MaxFanIn(m) => { b.push_byte(2); b.push_u16_le(m) }
+        .MaxFanOut(m) => { b.push_byte(3); b.push_u16_le(m) }
+        .TypeCompatible => b.push_byte(4)
+        .BitWidthExact => b.push_byte(5)
+        .OutgoingProbSumOne => b.push_byte(6)
+    }
+}
+
+/// Encode `cat` into a checksummed `VEINCAT1` binary catalog frame.
+pub fn encode_catalog(cat: SchemaCatalog) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(128)
+    push_str_bin(mut p, cat.catalog_name)
+    p.push_u32_le(cat.types.len().to_u32())
+    for i in 0..cat.types.len() {
+        match cat.types[i] {
+            .Primitive(pk) => {
+                p.push_byte(0)
+                let pt: u8 = match pk {
+                    .Unit => 0, .Bool => 1, .I64 => 2, .U64 => 3,
+                    .F32 => 4, .F64 => 5, .Str => 6, .Bytes => 7,
+                }
+                p.push_byte(pt)
+            }
+            .Vec { elem, lanes } => {
+                p.push_byte(1)
+                p.push_u32_le(elem.raw)
+                p.push_byte(lanes)
+            }
+            .BitVec { width, signed } => {
+                p.push_byte(2)
+                p.push_u16_le(width)
+                p.push_byte(if signed { 1u8 } else { 0u8 })
+            }
+            .Record(fields) => {
+                p.push_byte(3)
+                p.push_u32_le(fields.len().to_u32())
+                for f in 0..fields.len() {
+                    push_str_bin(mut p, fields[f].name)
+                    p.push_u32_le(fields[f].ty.raw)
+                }
+            }
+            .Union(fields) => {
+                p.push_byte(4)
+                p.push_u32_le(fields.len().to_u32())
+                for f in 0..fields.len() {
+                    push_str_bin(mut p, fields[f].name)
+                    p.push_u32_le(fields[f].ty.raw)
+                }
+            }
+            .GenericParam(slot) => {
+                p.push_byte(5)
+                p.push_u16_le(slot)
+            }
+        }
+    }
+
+    p.push_u32_le(cat.kinds.len().to_u32())
+    for i in 0..cat.kinds.len() {
+        let k = cat.kinds[i]
+        push_str_bin(mut p, k.namespace_name)
+        push_str_bin(mut p, k.name)
+        p.push_u16_le(k.version.major)
+        p.push_u16_le(k.version.minor)
+        push_shape_hint(mut p, k.shape_hint)
+        p.push_byte(if k.allows_children { 1u8 } else { 0u8 })
+        p.push_byte(if k.is_subgraph_def { 1u8 } else { 0u8 })
+        p.push_u32_le(k.ports.len().to_u32())
+        for j in 0..k.ports.len() {
+            let ps = k.ports[j]
+            push_str_bin(mut p, ps.name)
+            push_port_dir(mut p, ps.dir)
+            p.push_u32_le(ps.ty.raw)
+            p.push_u16_le(ps.min_links)
+            p.push_u16_le(ps.max_links)
+            p.push_byte(if ps.variadic { 1u8 } else { 0u8 })
+            p.push_byte(if ps.optional { 1u8 } else { 0u8 })
+        }
+    }
+
+    p.push_u32_le(cat.coercions.len().to_u32())
+    for i in 0..cat.coercions.len() {
+        let r = cat.coercions[i]
+        push_value_kind(mut p, r.from_kind)
+        push_value_kind(mut p, r.to_kind)
+        p.push_u16_le(r.cost)
+        p.push_byte(if r.implicit { 1u8 } else { 0u8 })
+    }
+
+    p.push_u32_le(cat.constraints.len().to_u32())
+    for i in 0..cat.constraints.len() {
+        push_constraint(mut p, cat.constraints[i])
+    }
+
+    let payload = p.view_of()
+    let frame = std.bytes.Bytes.with_capacity(CAT_HEADER_LEN + payload.len() + CAT_TRAILER_LEN)
+    frame.push_bytes(b"VEINCAT1")
+    frame.push_u16_le(VEINCAT_VERSION)
+    frame.push_u16_le(0u16)
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_bytes(payload)
+    let csum = catalog_fnv1a_64(frame.view_of())
+    frame.push_u64_le(csum)
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+@derive(Copy)
+priv struct CatCursor {
+    priv pos: u64
+    priv end: u64
+}
+
+priv fn c_u8(raw: [u8], mut c: CatCursor) -> u8 fails { CatalogError } {
+    if c.pos + 1 > c.end { fail .Truncated }
+    let v = raw[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn c_bool(raw: [u8], mut c: CatCursor) -> bool fails { CatalogError } {
+    let b = c_u8(raw, mut c)?
+    if b == 0u8 { false } else if b == 1u8 { true } else { fail .InvalidTag(b) }
+}
+
+priv fn c_u16(raw: [u8], mut c: CatCursor) -> u16 fails { CatalogError } {
+    if c.pos + 2 > c.end { fail .Truncated }
+    let v = std.bytes.load_u16_le(raw, c.pos)
+    c.pos += 2
+    v
+}
+
+priv fn c_u32(raw: [u8], mut c: CatCursor) -> u32 fails { CatalogError } {
+    if c.pos + 4 > c.end { fail .Truncated }
+    let v = std.bytes.load_u32_le(raw, c.pos)
+    c.pos += 4
+    v
+}
+
+priv fn c_str(raw: [u8], mut c: CatCursor) -> str fails { CatalogError } {
+    let len = c_u32(raw, mut c)?
+    if len > MAX_CATALOG_STR_LEN { fail .BoundsExceeded }
+    let n = len.to_u64()
+    if c.pos + n > c.end { fail .Truncated }
+    let slice = raw[c.pos..(c.pos + n)]
+    c.pos += n
+    std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+priv fn c_count(raw: [u8], mut c: CatCursor) -> u64 fails { CatalogError } {
+    let cnt = c_u32(raw, mut c)?
+    if cnt > MAX_CATALOG_ITEMS { fail .BoundsExceeded }
+    let n = cnt.to_u64()
+    if n > (c.end - c.pos) { fail .Truncated }
+    n
+}
+
+priv fn c_fields(raw: [u8], mut c: CatCursor) -> Vec<StructField> fails { CatalogError } {
+    let n = c_count(raw, mut c)?
+    let out: Vec<StructField> = Vec.with_capacity<StructField>(n)
+    for _ in 0..n {
+        let name = c_str(raw, mut c)?
+        let ty = TypeId.new(c_u32(raw, mut c)?)
+        out.push(StructField { name: move name, ty })
+    }
+    out
+}
+
+priv fn c_value_kind(raw: [u8], mut c: CatCursor) -> ValueKind fails { CatalogError } {
+    match c_u8(raw, mut c)? {
+        0 => .Signal
+        1 => .BitVec(c_u16(raw, mut c)?)
+        2 => .ScalarF64
+        3 => .VecF32(c_u8(raw, mut c)?)
+        4 => .Json
+        5 => .Stream
+        6 => .StateEvent
+        7 => .Probability
+        8 => .Any
+        9 => .Custom(c_u32(raw, mut c)?)
+        bad => fail .InvalidTag(bad)
+    }
+}
+
+/// Fail-closed decoder for a binary `VEINCAT1` schema catalog (zero traps on arbitrary bytes).
+pub fn decode_catalog(raw: [u8]) -> SchemaCatalog fails { CatalogError } {
+    if raw.len() < CAT_HEADER_LEN + CAT_TRAILER_LEN {
+        fail .Truncated
+    }
+    let magic = b"VEINCAT1"
+    for i in 0..8u64 {
+        if raw[i] != magic[i] { fail .BadMagic }
+    }
+    let body_end = raw.len() - CAT_TRAILER_LEN
+    let expected = std.bytes.load_u64_le(raw, body_end)
+    let actual = catalog_fnv1a_64(raw[0..body_end])
+    if actual != expected {
+        fail .ChecksumMismatch { expected, actual }
+    }
+
+    let version = std.bytes.load_u16_le(raw, 8)
+    if version != VEINCAT_VERSION {
+        fail .UnsupportedVersion(version)
+    }
+    let flags = std.bytes.load_u16_le(raw, 10)
+    if flags != 0u16 {
+        fail .InvalidTag((flags & 0xFFu16).to_u8())
+    }
+    let payload_len = std.bytes.load_u32_le(raw, 12).to_u64()
+    if CAT_HEADER_LEN + payload_len != body_end {
+        fail .Truncated
+    }
+
+    let cur = CatCursor { pos: CAT_HEADER_LEN, end: body_end }
+    let catalog_name = c_str(raw, mut cur)?
+
+    let n_types = c_count(raw, mut cur)?
+    let types: Vec<TypeDef> = Vec.with_capacity<TypeDef>(n_types)
+    for _ in 0..n_types {
+        let td = match c_u8(raw, mut cur)? {
+            0 => {
+                let pk = match c_u8(raw, mut cur)? {
+                    0 => PrimitiveKind.Unit
+                    1 => PrimitiveKind.Bool
+                    2 => PrimitiveKind.I64
+                    3 => PrimitiveKind.U64
+                    4 => PrimitiveKind.F32
+                    5 => PrimitiveKind.F64
+                    6 => PrimitiveKind.Str
+                    7 => PrimitiveKind.Bytes
+                    bad => fail .InvalidTag(bad)
+                }
+                TypeDef.Primitive(pk)
+            }
+            1 => {
+                let elem = TypeId.new(c_u32(raw, mut cur)?)
+                let lanes = c_u8(raw, mut cur)?
+                TypeDef.Vec { elem, lanes }
+            }
+            2 => {
+                let width = c_u16(raw, mut cur)?
+                let signed = c_bool(raw, mut cur)?
+                TypeDef.BitVec { width, signed }
+            }
+            3 => TypeDef.Record(c_fields(raw, mut cur)?)
+            4 => TypeDef.Union(c_fields(raw, mut cur)?)
+            5 => TypeDef.GenericParam(c_u16(raw, mut cur)?)
+            bad => fail .InvalidTag(bad)
+        }
+        types.push(move td)
+    }
+
+    let n_kinds = c_count(raw, mut cur)?
+    let kinds: Vec<CatalogNodeKind> = Vec.with_capacity<CatalogNodeKind>(n_kinds)
+    for _ in 0..n_kinds {
+        let namespace_name = c_str(raw, mut cur)?
+        let name = c_str(raw, mut cur)?
+        let major = c_u16(raw, mut cur)?
+        let minor = c_u16(raw, mut cur)?
+        let sh_tag = c_u8(raw, mut cur)?
+        let sh_ext = c_u16(raw, mut cur)?
+        let shape_hint = match sh_tag {
+            0 => ShapeHint.Rect
+            1 => ShapeHint.RoundedRect
+            2 => ShapeHint.Circle
+            3 => ShapeHint.Diamond
+            4 => ShapeHint.Pill
+            5 => ShapeHint.Frame
+            6 => ShapeHint.Gate
+            7 => ShapeHint.Pin
+            8 => ShapeHint.State
+            9 => ShapeHint.Custom(sh_ext)
+            bad => fail .InvalidTag(bad)
+        }
+        let allows_children = c_bool(raw, mut cur)?
+        let is_subgraph_def = c_bool(raw, mut cur)?
+        let n_ports = c_count(raw, mut cur)?
+        let ports: Vec<CatalogPortSpec> = Vec.with_capacity<CatalogPortSpec>(n_ports)
+        for _ in 0..n_ports {
+            let pname = c_str(raw, mut cur)?
+            let dir = match c_u8(raw, mut cur)? {
+                0 => PortDir.In
+                1 => PortDir.Out
+                2 => PortDir.InOut
+                3 => PortDir.BiDir
+                bad => fail .InvalidTag(bad)
+            }
+            let ty = TypeId.new(c_u32(raw, mut cur)?)
+            let min_links = c_u16(raw, mut cur)?
+            let max_links = c_u16(raw, mut cur)?
+            let variadic = c_bool(raw, mut cur)?
+            let optional = c_bool(raw, mut cur)?
+            ports.push(CatalogPortSpec { name: move pname, dir, ty, min_links, max_links, variadic, optional })
+        }
+        kinds.push(CatalogNodeKind {
+            namespace_name: move namespace_name
+            name: move name
+            version: NodeKindVersion { major, minor }
+            shape_hint
+            allows_children
+            is_subgraph_def
+            ports: move ports
+        })
+    }
+
+    let n_coerc = c_count(raw, mut cur)?
+    let coercions: Vec<CoercionRule> = Vec.with_capacity<CoercionRule>(n_coerc)
+    for _ in 0..n_coerc {
+        let from_kind = c_value_kind(raw, mut cur)?
+        let to_kind = c_value_kind(raw, mut cur)?
+        let cost = c_u16(raw, mut cur)?
+        let implicit = c_bool(raw, mut cur)?
+        coercions.push(CoercionRule { from_kind, to_kind, cost, implicit })
+    }
+
+    let n_cons = c_count(raw, mut cur)?
+    let constraints: Vec<Constraint> = Vec.with_capacity<Constraint>(n_cons)
+    for _ in 0..n_cons {
+        let con = match c_u8(raw, mut cur)? {
+            0 => Constraint.Acyclic
+            1 => Constraint.SingleParent
+            2 => Constraint.MaxFanIn(c_u16(raw, mut cur)?)
+            3 => Constraint.MaxFanOut(c_u16(raw, mut cur)?)
+            4 => Constraint.TypeCompatible
+            5 => Constraint.BitWidthExact
+            6 => Constraint.OutgoingProbSumOne
+            bad => fail .InvalidTag(bad)
+        }
+        constraints.push(con)
+    }
+
+    if cur.pos != cur.end {
+        fail .Truncated
+    }
+
+    let cat = SchemaCatalog {
+        catalog_name: move catalog_name
+        format_major: version
+        types: move types
+        kinds: move kinds
+        coercions: move coercions
+        constraints: move constraints
+    }
+    cat.validate()?
+    cat
+}

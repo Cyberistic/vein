@@ -1,0 +1,689 @@
+// Failure-first and property fuzz tests for vein_spatial.
+
+priv fn oracle_rect(boxes: [SpatialBox], alive: [bool], view: SpatialBox, mut out: Vec<u32>) {
+    out.clear()
+    for i in 0u64..boxes.len() {
+        if alive[i] && boxes[i].overlaps(view) {
+            out.push(i.to_u32())
+        }
+    }
+}
+
+priv fn oracle_point(boxes: [SpatialBox], alive: [bool], px: f32, py: f32, mut out: Vec<u32>) {
+    out.clear()
+    for i in 0u64..boxes.len() {
+        if alive[i] && boxes[i].contains_point(px, py) {
+            out.push(i.to_u32())
+        }
+    }
+}
+
+priv fn oracle_nearest(boxes: [SpatialBox], alive: [bool], px: f32, py: f32, max_dist: f32) -> Option<NearestHit> {
+    if max_dist < 0.0 || std.f32.is_nan(max_dist) {
+        return .None
+    }
+    let max_d2 = max_dist * max_dist
+    let best_item: u32 = 0xFFFF_FFFFu32
+    let best_d2: f32 = max_d2
+    for i in 0u64..boxes.len() {
+        if !alive[i] {
+            continue
+        }
+        let d2 = boxes[i].dist_sq_to_point(px, py)
+        let id = i.to_u32()
+        if d2 < best_d2 || (d2 == best_d2 && (best_item == 0xFFFF_FFFFu32 || id < best_item)) {
+            best_d2 = d2
+            best_item = id
+        }
+    }
+    if best_item == 0xFFFF_FFFFu32 {
+        .None
+    } else {
+        .Some(NearestHit { item: best_item, dist_sq: best_d2 })
+    }
+}
+
+priv fn assert_same_set(mut got: Vec<u32>, mut want: Vec<u32>) needs { std.test.Asserts } {
+    got.sort()
+    want.sort()
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert got[i] == want[i]
+    }
+}
+
+priv fn draw_coord(mut t: std.Tape, scale: f32) -> f32 {
+    let raw = t.int_span(-1000i64, 1000i64)
+    (raw.to_f64() / 10.0).to_f32() * scale
+}
+
+priv fn draw_box(mut t: std.Tape) -> SpatialBox {
+    let mode = t.pick(10u64)
+    if mode == 0u64 {
+        // Degenerate zero-area point box.
+        let x = draw_coord(mut t, 1.0)
+        let y = draw_coord(mut t, 1.0)
+        SpatialBox.from_point(x, y)
+    } else if mode == 1u64 {
+        // Huge enclosing container box (CPU -> transistor scale).
+        let x = draw_coord(mut t, 50.0)
+        let y = draw_coord(mut t, 50.0)
+        let w = (t.pick(5000u64) + 500u64).to_f64().to_f32()
+        let h = (t.pick(5000u64) + 500u64).to_f64().to_f32()
+        SpatialBox.new(x, y, x + w, y + h)
+    } else {
+        let x = draw_coord(mut t, 1.0)
+        let y = draw_coord(mut t, 1.0)
+        let w = (t.pick(200u64)).to_f64().to_f32() * 0.25
+        let h = (t.pick(200u64)).to_f64().to_f32() * 0.25
+        SpatialBox.new(x, y, x + w, y + h)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_query_rect(bvh: BvhIndex, view: SpatialBox, mut out: Vec<u32>) {
+    bvh.query_rect(view, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_query_point(bvh: BvhIndex, px: f32, py: f32, mut out: Vec<u32>) {
+    bvh.query_point(px, py, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_query_nearest(bvh: BvhIndex, px: f32, py: f32, max_dist: f32) -> Option<NearestHit> {
+    bvh.query_nearest(px, py, max_dist)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_simd_rect(boxes: SpatialBox.SoA, view: SpatialBox, mut out: Vec<u32>) {
+    query_rect_simd(boxes, view, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hit_cubic(px: f32, py: f32, tol: f32) -> bool {
+    hit_cubic_bezier(px, py, 0.0, 0.0, 40.0, 0.0, 60.0, 100.0, 100.0, 100.0, tol)
+}
+
+test "morton2d basic interleaving and degenerate bounds" {
+    assert morton2d(0u16, 0u16) == 0u32
+    assert morton2d(1u16, 0u16) == 1u32
+    assert morton2d(0u16, 1u16) == 2u32
+    assert morton2d(1u16, 1u16) == 3u32
+    assert morton2d(2u16, 0u16) == 4u32
+    assert morton2d(0u16, 2u16) == 8u32
+    assert morton2d(65535u16, 65535u16) == 0xFFFF_FFFFu32
+
+    // Zero-area world bounds must not divide by zero or produce NaN.
+    let pt = SpatialBox.from_point(42.0, -17.0)
+    assert morton_code_in_bounds(42.0, -17.0, pt) == 0u32
+
+    // Negative world bounds and clamping out-of-range coordinates.
+    let neg = SpatialBox.new(-100.0, -100.0, -10.0, -10.0)
+    assert morton_code_in_bounds(-100.0, -100.0, neg) == 0u32
+    assert morton_code_in_bounds(-10.0, -10.0, neg) == 0xFFFF_FFFFu32
+    assert morton_code_in_bounds(-999.0, -999.0, neg) == 0u32
+    assert morton_code_in_bounds(999.0, 999.0, neg) == 0xFFFF_FFFFu32
+
+    // morton_order_soa clusters 2x2 quadrants in Z-order: (0,0), (1,0), (0,1), (1,1).
+    let quad = SpatialBox.SoA.with_capacity(4u64)
+    quad.push(SpatialBox.new(10.0, 10.0, 12.0, 12.0)) // item 0: top-right (1,1)
+    quad.push(SpatialBox.new(0.0, 10.0, 2.0, 12.0))   // item 1: top-left (0,1)
+    quad.push(SpatialBox.new(10.0, 0.0, 12.0, 2.0))   // item 2: bottom-right (1,0)
+    quad.push(SpatialBox.new(0.0, 0.0, 2.0, 2.0))     // item 3: bottom-left (0,0)
+    let order = morton_order_soa(quad)
+    assert order.len() == 4u64
+    assert order[0] == 3u32
+    assert order[1] == 2u32
+    assert order[2] == 1u32
+    assert order[3] == 0u32
+}
+
+test "bvh adversarial sorted inserts and auto-rebuild drags stay balanced and exact" {
+    let bvh = BvhIndex.new()
+    let boxes: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(300u64)
+    let alive: Vec<bool> = Vec.with_capacity<bool>(300u64)
+
+    // Strictly monotonic inserts would create depth=300 without AVL balancing.
+    for i in 0u64..300u64 {
+        let x = i.to_f64().to_f32() * 5.0
+        let b = SpatialBox.new(x, 0.0, x + 2.0, 2.0)
+        let id = bvh.insert(b)
+        assert id == i.to_u32()
+        boxes.push(b)
+        alive.push(true)
+    }
+
+    // Trigger auto-rebuild via >150 large drags outside fat margins.
+    for step in 0u64..160u64 {
+        let idx = (step * 3u64) % 300u64
+        let nx = (step.to_f64().to_f32()) * 17.0 - 500.0
+        let ny = (step.to_f64().to_f32()) * 11.0 - 300.0
+        let nb = SpatialBox.new(nx, ny, nx + 4.0, ny + 4.0)
+        assert bvh.update_box(idx.to_u32(), nb)
+        boxes[idx] = nb
+    }
+
+    let got: Vec<u32> = Vec.with_capacity<u32>(300u64)
+    let want: Vec<u32> = Vec.with_capacity<u32>(300u64)
+    let view = SpatialBox.new(-200.0, -200.0, 400.0, 400.0)
+    bvh.query_rect(view, mut got)
+    oracle_rect(boxes, alive, view, mut want)
+    assert_same_set(mut got, mut want)
+
+    // max_dist = 0.0 matches only containing boxes (tie-broken by lowest item_id).
+    let n0 = bvh.query_nearest(boxes[0].min_x + 0.5, boxes[0].min_y + 0.5, 0.0)
+    let w0 = oracle_nearest(boxes, alive, boxes[0].min_x + 0.5, boxes[0].min_y + 0.5, 0.0)
+    assert n0 == w0
+
+    // max_dist = INFINITY finds global nearest even from very far away.
+    let ninf = bvh.query_nearest(-99999.0, 99999.0, std.f32.INFINITY)
+    let winf = oracle_nearest(boxes, alive, -99999.0, 99999.0, std.f32.INFINITY)
+    assert ninf == winf
+}
+
+test "bvh empty and single-item edge cases" {
+    let bvh = BvhIndex.new()
+    let out: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    assert bvh.live_count() == 0u32
+    bvh.query_rect(SpatialBox.new(-10.0, -10.0, 10.0, 10.0), mut out)
+    assert out.len() == 0u64
+    bvh.query_point(0.0, 0.0, mut out)
+    assert out.len() == 0u64
+    assert bvh.query_nearest(0.0, 0.0, 100.0) is .None
+    assert !bvh.update_box(0u32, SpatialBox.new(0.0, 0.0, 1.0, 1.0))
+    assert !bvh.remove(0u32)
+
+    // Single degenerate point item at negative coordinates.
+    let id = bvh.insert(SpatialBox.from_point(-5.0, -7.0))
+    assert id == 0u32
+    assert bvh.live_count() == 1u32
+
+    bvh.query_point(-5.0, -7.0, mut out)
+    assert out.len() == 1u64
+    assert out[0] == 0u32
+
+    bvh.query_point(-5.01, -7.0, mut out)
+    assert out.len() == 0u64
+
+    let hit = bvh.query_nearest(-2.0, -3.0, 5.0)
+    assert hit is .Some(_)
+    let .Some(h) = hit else { return }
+    assert h.item == 0u32
+    assert std.f32.abs(h.dist_sq - 25.0) < 0.001
+
+    assert bvh.query_nearest(-2.0, -3.0, 4.99) is .None
+
+    // Drag outside fat margin and re-query.
+    assert bvh.update_box(0u32, SpatialBox.new(100.0, 200.0, 110.0, 210.0))
+    bvh.query_point(-5.0, -7.0, mut out)
+    assert out.len() == 0u64
+    bvh.query_point(105.0, 205.0, mut out)
+    assert out.len() == 1u64
+    assert out[0] == 0u32
+
+    // Remove last item -> empty again.
+    assert bvh.remove(0u32)
+    assert !bvh.remove(0u32)
+    assert bvh.live_count() == 0u32
+    bvh.query_rect(SpatialBox.new(-1000.0, -1000.0, 1000.0, 1000.0), mut out)
+    assert out.len() == 0u64
+    assert bvh.query_nearest(105.0, 205.0, 1000.0) is .None
+}
+
+test "bvh multiscale cpu-to-transistor enclosing boxes" {
+    let boxes: Vec<SpatialBox> = []
+    let alive: Vec<bool> = []
+    // Giant CPU chip box enclosing everything.
+    boxes.push(SpatialBox.new(-1000000.0, -1000000.0, 1000000.0, 1000000.0))
+    alive.push(true)
+    // Medium ALU block.
+    boxes.push(SpatialBox.new(-1000.0, -1000.0, 1000.0, 1000.0))
+    alive.push(true)
+    // Tiny transistor cells clustered at 0.01 scale.
+    for i in 0u64..100u64 {
+        let fx = (i % 10u64).to_f64().to_f32() * 0.02
+        let fy = (i / 10u64).to_f64().to_f32() * 0.02
+        boxes.push(SpatialBox.new(fx, fy, fx + 0.01, fy + 0.01))
+        alive.push(true)
+    }
+
+    let bvh = BvhIndex.build_slice(boxes)
+    let got: Vec<u32> = Vec.with_capacity<u32>(128u64)
+    let want: Vec<u32> = Vec.with_capacity<u32>(128u64)
+
+    // Zoomed-in transistor viewport must still include enclosing CPU + ALU boxes.
+    let zoom_view = SpatialBox.new(0.015, 0.015, 0.045, 0.045)
+    bvh.query_rect(zoom_view, mut got)
+    oracle_rect(boxes, alive, zoom_view, mut want)
+    assert_same_set(mut got, mut want)
+
+    // Point inside a tiny transistor hits CPU, ALU, and that transistor.
+    bvh.query_point(0.025, 0.025, mut got)
+    oracle_point(boxes, alive, 0.025, 0.025, mut want)
+    assert_same_set(mut got, mut want)
+
+    // Nearest outside transistors but inside ALU.
+    let n_got = bvh.query_nearest(500.0, 500.0, 10.0)
+    let n_want = oracle_nearest(boxes, alive, 500.0, 500.0, 10.0)
+    assert n_got == n_want
+}
+
+test "simd rect query matches scalar across all tail alignments" {
+    let lens: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 9u64, 15u64, 16u64, 65u64]
+    let view = SpatialBox.new(-5.0, -5.0, 15.0, 15.0)
+    let got_simd: Vec<u32> = Vec.with_capacity<u32>(128u64)
+    let got_scalar: Vec<u32> = Vec.with_capacity<u32>(128u64)
+
+    for li in 0u64..12u64 {
+        let n = lens[li]
+        let soa = SpatialBox.SoA.with_capacity(n)
+        for i in 0u64..n {
+            let x = (i.to_i64() - 10i64).to_f64().to_f32() * 1.5
+            let y = ((i % 7u64).to_i64() - 3i64).to_f64().to_f32() * 3.0
+            soa.push(SpatialBox.new(x, y, x + 2.0, y + 2.0))
+        }
+        query_rect_simd(soa, view, mut got_simd)
+        query_rect_scalar(soa, view, mut got_scalar)
+        assert_same_set(mut got_simd, mut got_scalar)
+    }
+}
+
+test "bvh zero heap allocations on steady-state queries" {
+    let soa = SpatialBox.SoA.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        let x = (i % 16u64).to_f64().to_f32() * 10.0
+        let y = (i / 16u64).to_f64().to_f32() * 10.0
+        soa.push(SpatialBox.new(x, y, x + 6.0, y + 6.0))
+    }
+    let bvh = BvhIndex.build(soa)
+    let out: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let view = SpatialBox.new(15.0, 15.0, 85.0, 85.0)
+
+    // Repeated calls reusing pre-reserved `out` must allocate 0 heap bytes.
+    zero_alloc_query_rect(bvh, view, mut out)
+    assert out.len() > 0u64
+    zero_alloc_query_rect(bvh, view, mut out)
+    assert out.len() > 0u64
+
+    zero_alloc_query_point(bvh, 22.0, 22.0, mut out)
+    assert out.len() == 1u64
+
+    let nearest = zero_alloc_query_nearest(bvh, 22.0, 22.0, 50.0)
+    assert nearest is .Some(_)
+
+    zero_alloc_simd_rect(soa, view, mut out)
+    assert out.len() > 0u64
+
+    assert zero_alloc_hit_cubic(50.0, 50.0, 1.0)
+    assert !zero_alloc_hit_cubic(0.0, 100.0, 1.0)
+}
+
+test "bvh bulk build exact differential parity" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(80u64)
+    let boxes: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(n)
+    let alive: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0u64..n {
+        boxes.push(draw_box(mut random))
+        alive.push(true)
+    }
+
+    let bvh = BvhIndex.build_slice(boxes)
+    let got: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+    let want: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+
+    for _ in 0u64..15u64 {
+        let q = draw_box(mut random)
+        bvh.query_rect(q, mut got)
+        oracle_rect(boxes, alive, q, mut want)
+        assert_same_set(mut got, mut want)
+
+        let px = draw_coord(mut random, 1.0)
+        let py = draw_coord(mut random, 1.0)
+        bvh.query_point(px, py, mut got)
+        oracle_point(boxes, alive, px, py, mut want)
+        assert_same_set(mut got, mut want)
+
+        let max_d = (random.pick(500u64)).to_f64().to_f32() * 0.5
+        let ng = bvh.query_nearest(px, py, max_d)
+        let nw = oracle_nearest(boxes, alive, px, py, max_d)
+        assert ng == nw
+    }
+}
+
+test "bvh dynamic update insert remove differential parity" (seed: u64, mut random: std.Tape) {
+    let init_n = random.pick(40u64)
+    let boxes: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(init_n + 40u64)
+    let alive: Vec<bool> = Vec.with_capacity<bool>(init_n + 40u64)
+    for _ in 0u64..init_n {
+        boxes.push(draw_box(mut random))
+        alive.push(true)
+    }
+
+    let bvh = BvhIndex.build_slice(boxes)
+    let got: Vec<u32> = Vec.with_capacity<u32>(128u64)
+    let want: Vec<u32> = Vec.with_capacity<u32>(128u64)
+
+    // Interleave random drags (small & large), inserts, removes, and rebuilds.
+    for step in 0u64..60u64 {
+        let op = random.pick(10u64)
+        if op < 5u64 && boxes.len() > 0u64 {
+            // update_box: half small drag inside fat margin, half big teleport.
+            let idx = random.pick(boxes.len())
+            let new_b = if op < 3u64 {
+                let cur = boxes[idx]
+                let dx = (random.int_span(-10i64, 10i64)).to_f64().to_f32() * 0.1
+                let dy = (random.int_span(-10i64, 10i64)).to_f64().to_f32() * 0.1
+                SpatialBox.new(cur.min_x + dx, cur.min_y + dy, cur.max_x + dx, cur.max_y + dy)
+            } else {
+                draw_box(mut random)
+            }
+            let ok = bvh.update_box(idx.to_u32(), new_b)
+            assert ok == alive[idx]
+            if alive[idx] {
+                boxes[idx] = new_b
+            }
+        } else if op < 8u64 {
+            // insert
+            let nb = draw_box(mut random)
+            let id = bvh.insert(nb)
+            assert id == boxes.len().to_u32()
+            boxes.push(nb)
+            alive.push(true)
+        } else if op == 8u64 && boxes.len() > 0u64 {
+            // remove
+            let idx = random.pick(boxes.len())
+            let ok = bvh.remove(idx.to_u32())
+            assert ok == alive[idx]
+            alive[idx] = false
+        } else {
+            // explicit rebuild
+            bvh.rebuild()
+        }
+
+        if step % 6u64 == 5u64 {
+            let q = draw_box(mut random)
+            bvh.query_rect(q, mut got)
+            oracle_rect(boxes, alive, q, mut want)
+            assert_same_set(mut got, mut want)
+
+            let px = draw_coord(mut random, 1.0)
+            let py = draw_coord(mut random, 1.0)
+            bvh.query_point(px, py, mut got)
+            oracle_point(boxes, alive, px, py, mut want)
+            assert_same_set(mut got, mut want)
+
+            let max_d = (random.pick(400u64)).to_f64().to_f32() * 0.5
+            let ng = bvh.query_nearest(px, py, max_d)
+            let nw = oracle_nearest(boxes, alive, px, py, max_d)
+            assert ng == nw
+        }
+    }
+
+    // Unconditional final parity verification across all three query kinds.
+    let expected_live: u32 = 0u32
+    for i in 0u64..alive.len() {
+        if alive[i] {
+            expected_live += 1u32
+        }
+    }
+    assert bvh.live_count() == expected_live
+    let final_q = draw_box(mut random)
+    bvh.query_rect(final_q, mut got)
+    oracle_rect(boxes, alive, final_q, mut want)
+    assert_same_set(mut got, mut want)
+}
+
+test "hit_segment and hit_polyline edge cases" {
+    // Segment (0,0) -> (10,0)
+    assert dist_sq_segment(5.0, 3.0, 0.0, 0.0, 10.0, 0.0) == 9.0
+    assert dist_sq_segment(-3.0, 4.0, 0.0, 0.0, 10.0, 0.0) == 25.0
+    assert dist_sq_segment(13.0, -4.0, 0.0, 0.0, 10.0, 0.0) == 25.0
+    assert hit_segment(5.0, 3.0, 0.0, 0.0, 10.0, 0.0, 3.0)
+    assert !hit_segment(5.0, 3.01, 0.0, 0.0, 10.0, 0.0, 3.0)
+    assert !hit_segment(5.0, 0.0, 0.0, 0.0, 10.0, 0.0, -0.1)
+
+    // Degenerate zero-length segment
+    assert dist_sq_segment(4.0, 5.0, 1.0, 1.0, 1.0, 1.0) == 25.0
+    assert hit_segment(4.0, 5.0, 1.0, 1.0, 1.0, 1.0, 5.0)
+    assert !hit_segment(4.0, 5.0, 1.0, 1.0, 1.0, 1.0, 4.99)
+
+    // Polyline: empty, single vertex, and Manhattan L/Z wire
+    let empty: Vec<f32> = []
+    assert !hit_polyline(0.0, 0.0, empty, empty, 10.0)
+
+    let single_x: Vec<f32> = [2.0]
+    let single_y: Vec<f32> = [3.0]
+    assert hit_polyline(2.0, 3.5, single_x, single_y, 0.5)
+    assert !hit_polyline(2.0, 4.0, single_x, single_y, 0.5)
+
+    let px: Vec<f32> = [0.0, 10.0, 10.0, 25.0]
+    let py: Vec<f32> = [0.0, 0.0, 20.0, 20.0]
+    assert hit_polyline(10.2, 12.0, px, py, 0.5)
+    assert hit_polyline(20.0, 20.4, px, py, 0.5)
+    assert !hit_polyline(5.0, 10.0, px, py, 1.0)
+}
+
+test "hit_cubic_bezier endpoints s-curve cusp loop foldback and misses" {
+    // 1. Standard n8n horizontal-tangent S-curve from (0,0) to (100,100).
+    // At t=0.5, B(0.5) = (50, 50).
+    assert hit_cubic_bezier(0.0, 0.0, 0.0, 0.0, 50.0, 0.0, 50.0, 100.0, 100.0, 100.0, 0.001)
+    assert hit_cubic_bezier(100.0, 100.0, 0.0, 0.0, 50.0, 0.0, 50.0, 100.0, 100.0, 100.0, 0.001)
+    assert hit_cubic_bezier(50.0, 50.0, 0.0, 0.0, 50.0, 0.0, 50.0, 100.0, 100.0, 100.0, 0.001)
+    assert !hit_cubic_bezier(50.0, 0.0, 0.0, 0.0, 50.0, 0.0, 50.0, 100.0, 100.0, 100.0, 5.0)
+    assert !hit_cubic_bezier(50.0, 50.0, 0.0, 0.0, 50.0, 0.0, 50.0, 100.0, 100.0, 100.0, -1.0)
+
+    // 2. Degenerate point cubic (all control points identical).
+    assert hit_cubic_bezier(3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 0.0)
+    assert !hit_cubic_bezier(3.5, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 0.25)
+
+    // 3. Cusp cubic: P0=(-1,1), P1=(1,-1), P2=(-1,-1), P3=(1,1).
+    // At t=0.5: x=0, y = 0.125*1 + 0.375*(-1) + 0.375*(-1) + 0.125*1 = -0.5.
+    assert hit_cubic_bezier(0.0, -0.5, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 0.001)
+    assert !hit_cubic_bezier(0.0, -0.8, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 0.1)
+
+    // 4. Foldback where P0 == P3 == (0,0), P1 == P2 == (10,0): apex is at (7.5, 0) at t=0.5!
+    assert hit_cubic_bezier(7.5, 0.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.001)
+    assert !hit_cubic_bezier(8.5, 0.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.5)
+
+    // 5. Self-crossing loop: P0=(0,0), P1=(10,10), P2=(0,10), P3=(10,0), B(0.5)=(5, 7.5).
+    assert hit_cubic_bezier(5.0, 7.5, 0.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 0.0, 0.001)
+}
+
+test "hit_cubic_bezier fuzz never misses curve points or overestimates distance" (seed: u64, mut random: std.Tape) {
+    let p0x = draw_coord(mut random, 1.0)
+    let p0y = draw_coord(mut random, 1.0)
+    let p1x = draw_coord(mut random, 1.0)
+    let p1y = draw_coord(mut random, 1.0)
+    let p2x = draw_coord(mut random, 1.0)
+    let p2y = draw_coord(mut random, 1.0)
+    let p3x = draw_coord(mut random, 1.0)
+    let p3y = draw_coord(mut random, 1.0)
+
+    // Evaluate random parameter t in [0, 1] and verify hit_cubic_bezier accepts exact curve point.
+    for _ in 0u64..8u64 {
+        let t = (random.pick(1001u64)).to_f64() / 1000.0
+        let mt = 1.0 - t
+        let bx = (mt * mt * mt * p0x.to_f64()
+            + 3.0 * mt * mt * t * p1x.to_f64()
+            + 3.0 * mt * t * t * p2x.to_f64()
+            + t * t * t * p3x.to_f64()).to_f32()
+        let by = (mt * mt * mt * p0y.to_f64()
+            + 3.0 * mt * mt * t * p1y.to_f64()
+            + 3.0 * mt * t * t * p2y.to_f64()
+            + t * t * t * p3y.to_f64()).to_f32()
+        assert hit_cubic_bezier(bx, by, p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, 0.01)
+    }
+
+    // For a random query point, exact dist_sq must never exceed any sampled curve point's dist_sq (+ tiny f32 eps).
+    let qx = draw_coord(mut random, 1.0)
+    let qy = draw_coord(mut random, 1.0)
+    let d2 = dist_sq_cubic_bezier(qx, qy, p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y)
+    let sample_min: f64 = 1.0e30
+    for s in 0u64..=64u64 {
+        let t = s.to_f64() / 64.0
+        let mt = 1.0 - t
+        let bx = mt * mt * mt * p0x.to_f64()
+            + 3.0 * mt * mt * t * p1x.to_f64()
+            + 3.0 * mt * t * t * p2x.to_f64()
+            + t * t * t * p3x.to_f64()
+        let by = mt * mt * mt * p0y.to_f64()
+            + 3.0 * mt * mt * t * p1y.to_f64()
+            + 3.0 * mt * t * t * p2y.to_f64()
+            + t * t * t * p3y.to_f64()
+        let dx = bx - qx.to_f64()
+        let dy = by - qy.to_f64()
+        let sd2 = dx * dx + dy * dy
+        if sd2 < sample_min {
+            sample_min = sd2
+        }
+    }
+    assert d2.to_f64() <= sample_min + 0.05
+}
+
+// --- QBox16 + 32-bit Hilbert SpatialPageForest tests ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_page_forest_query(
+    forest: SpatialPageForest,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    mut out: Vec<u32>,
+) {
+    forest.query_rect_f64(min_x, min_y, max_x, max_y, mut out)
+}
+
+test "hilbert2d_u16 bijectivity and adjacency" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let x = random.uint_span(0, 65535).to_u16()
+    let y = random.uint_span(0, 65535).to_u16()
+    let d = hilbert2d_u16(x, y)
+    let xy = hilbert_decode_u16(d)
+    assert xy.0 == x && xy.1 == y
+
+    let code = random.draw<u32>()
+    let p = hilbert_decode_u16(code)
+    assert hilbert2d_u16(p.0, p.1) == code
+
+    // Consecutive Hilbert indices are strictly Manhattan distance 1 apart.
+    if code < std.u32.MAX {
+        let p2 = hilbert_decode_u16(code + 1u32)
+        let dx = if p.0 >= p2.0 { p.0 - p2.0 } else { p2.0 - p.0 }
+        let dy = if p.1 >= p2.1 { p.1 - p2.1 } else { p2.1 - p.1 }
+        assert dx.to_u32() + dy.to_u32() == 1u32
+    }
+}
+
+test "spatial page forest handles empty, 1e9 f64 scale, dirty rebuild, and zero-alloc query" {
+    let empty = SpatialPageForest.new(64u32)
+    let out: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    zero_alloc_page_forest_query(empty, 0.0, 0.0, 10.0, 10.0, mut out)
+    assert out.is_empty()
+    assert !empty.mark_item_dirty(0u32)
+    assert empty.page_size() == 64u32
+
+    // Multi-scale f64 world at 1e9 coordinates with tiny sub-millimeter boxes!
+    let boxes: Vec<Box64> = Vec.with_capacity<Box64>(100u64)
+    for i in 0u64..100u64 {
+        let base_x = 1_000_000_000.0 + i.to_f64() * 0.01
+        let base_y = -1_000_000_000.0 + (i % 10u64).to_f64() * 0.01
+        boxes.push(Box64.new(base_x, base_y, base_x + 0.002, base_y + 0.002))
+    }
+    let forest = SpatialPageForest.build(boxes.view_of(), 16u32)
+    assert forest.item_count() == 100u32
+    assert forest.page_count() == 7u32
+    assert forest.dirty_page_count() == 0u32
+
+    // Query strictly inside 1e9 offset with zero heap allocations.
+    zero_alloc_page_forest_query(
+        forest,
+        1_000_000_000.099,
+        -1_000_000_000.001,
+        1_000_000_000.125,
+        -999_999_999.97,
+        mut out,
+    )
+    assert out.contains(10u32) && out.contains(11u32) && out.contains(12u32)
+
+    // Move item 5 far outside its page bounds -> conservatively preserved + localized dirty rebuild!
+    let moved = Box64.new(1_000_000_500.0, -1_000_000_500.0, 1_000_000_501.0, -1_000_000_499.0)
+    boxes[5] = moved
+    assert forest.update_item_f64(5u32, moved)
+    assert forest.dirty_page_count() == 1u32
+    zero_alloc_page_forest_query(forest, 1_000_000_500.2, -1_000_000_499.8, 1_000_000_500.8, -1_000_000_499.2, mut out)
+    assert out.contains(5u32)
+    assert forest.rebuild_dirty_pages(boxes.view_of()) == 1u32
+    assert forest.dirty_page_count() == 0u32
+    zero_alloc_page_forest_query(forest, 1_000_000_500.2, -1_000_000_499.8, 1_000_000_500.8, -1_000_000_499.2, mut out)
+    assert out.contains(5u32)
+}
+
+test "spatial page forest guarantees 100% conservative recall (zero false negatives) under fuzzing" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.uint_span(8, 80)
+    let scale_shift = if random.bool() { 1_000_000_000.0 } else { 0.0 }
+    let boxes: Vec<Box64> = Vec.with_capacity<Box64>(n)
+    for _ in 0u64..n {
+        let x0 = scale_shift + random.int_span(-1000, 1000).to_f64() * 0.1
+        let y0 = scale_shift + random.int_span(-1000, 1000).to_f64() * 0.1
+        let w = random.uint_span(0, 200).to_f64() * 0.05
+        let h = random.uint_span(0, 200).to_f64() * 0.05
+        boxes.push(Box64.new(x0, y0, x0 + w, y0 + h))
+    }
+
+    let forest = SpatialPageForest.build(boxes.view_of(), random.uint_span(4, 24).to_u32())
+
+    // Perform random dynamic updates (both in-page and out-of-page) before querying.
+    let updates = random.uint_span(1, 10)
+    for _ in 0u64..updates {
+        let id = random.pick(n).to_u32()
+        let x0 = scale_shift + random.int_span(-1500, 1500).to_f64() * 0.1
+        let y0 = scale_shift + random.int_span(-1500, 1500).to_f64() * 0.1
+        let w = random.uint_span(0, 300).to_f64() * 0.05
+        let h = random.uint_span(0, 300).to_f64() * 0.05
+        let nb = Box64.new(x0, y0, x0 + w, y0 + h)
+        boxes[id.to_u64()] = nb
+        assert forest.update_item_f64(id, nb)
+    }
+
+    if random.bool() {
+        let _r = forest.rebuild_dirty_pages(boxes.view_of())
+    }
+
+    let got: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..6u64 {
+        let qx0 = scale_shift + random.int_span(-1200, 1200).to_f64() * 0.1
+        let qy0 = scale_shift + random.int_span(-1200, 1200).to_f64() * 0.1
+        let qx1 = qx0 + random.uint_span(0, 600).to_f64() * 0.1
+        let qy1 = qy0 + random.uint_span(0, 600).to_f64() * 0.1
+        let qbox = Box64.new(qx0, qy0, qx1, qy1)
+        zero_alloc_page_forest_query(forest, qbox.min_x, qbox.min_y, qbox.max_x, qbox.max_y, mut got)
+
+        // Exact f64 brute-force oracle: EVERY truly overlapping item MUST be present in `got`!
+        for i in 0u64..n {
+            if Box64.overlaps(boxes[i], qbox) {
+                assert got.contains(i.to_u32())
+            }
+        }
+    }
+}
+
+test "spatial page forest QBox16 footprint stays <= 21 B/item and zero-alloc query holds" {
+    let n: u64 = 1024u64
+    let boxes: Vec<Box64> = Vec.with_capacity<Box64>(n)
+    for i in 0u64..n {
+        let x = (i % 32u64).to_f64() * 20.0
+        let y = (i / 32u64).to_f64() * 20.0
+        boxes.push(Box64.new(x, y, x + 10.0, y + 10.0))
+    }
+    let forest = SpatialPageForest.build(boxes.view_of(), 256u32)
+    assert forest.item_count() == 1024u32
+    assert forest.page_count() == 4u32
+    // 8 B QBox16 + 4 B item_id + 8 B reverse map + 49 B/page header <= 21 B/item!
+    assert forest.approx_bytes() <= n * 21u64
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    zero_alloc_page_forest_query(forest, 0.0, 0.0, 50.0, 50.0, mut out)
+    assert out.len() >= 9u64
+}

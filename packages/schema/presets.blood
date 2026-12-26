@@ -1,0 +1,317 @@
+namespace vein.schema
+
+// Built-in minimal preset builders proving all 7 Vein domains on one schema model.
+
+priv fn add_pin(
+    mut reg: SchemaRegistry,
+    name: str,
+    dir: PortDir,
+    value_kind: ValueKind,
+    min_links: u16,
+    max_links: u16,
+    required: bool,
+) -> PortSpecId {
+    reg.add_port(PortSpec { name: name.clone(), dir, value_kind, min_links, max_links, required })
+}
+
+/// Domain 1: Digital circuits / EDA (1-bit & N-bit buses, gates, transistors, inout pins, clocks).
+pub fn digital_circuit_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(1), "digital_circuit")
+    reg.add_constraint(.TypeCompatible)
+    reg.add_constraint(.BitWidthExact)
+    reg.add_constraint(.Acyclic)
+
+    // 1-bit logic gate (single-driver inputs, fan-out output).
+    let and_a = add_pin(mut reg, "a", .In, .BitVec(1), 1, 1, true)
+    let and_b = add_pin(mut reg, "b", .In, .BitVec(1), 1, 1, true)
+    let and_y = add_pin(mut reg, "y", .Out, .BitVec(1), 0, UNBOUNDED_LINKS, false)
+    let _and = reg.add_node_kind(NodeKindSpec {
+        name: "gate.and"
+        ports: [and_a, and_b, and_y]
+        shape_hint: .Gate
+    })
+
+    // 8-bit clocked bus register.
+    let reg_clk = add_pin(mut reg, "clk", .In, .BitVec(1), 1, 1, true)
+    let reg_d = add_pin(mut reg, "d", .In, .BitVec(8), 1, 1, true)
+    let reg_q = add_pin(mut reg, "q", .Out, .BitVec(8), 0, UNBOUNDED_LINKS, false)
+    let _reg8 = reg.add_node_kind(NodeKindSpec {
+        name: "bus.reg8"
+        ports: [reg_clk, reg_d, reg_q]
+        shape_hint: .Rect
+    })
+
+    // Clock generator.
+    let clk_out = add_pin(mut reg, "clk", .Out, .BitVec(1), 0, UNBOUNDED_LINKS, false)
+    let _clk = reg.add_node_kind(NodeKindSpec {
+        name: "clock.source"
+        ports: [clk_out]
+        shape_hint: .Circle
+    })
+
+    // Switch-level NMOS transistor (multi-driver bidirectional channel).
+    let n_gate = add_pin(mut reg, "gate", .In, .BitVec(1), 1, 1, true)
+    let n_drain = add_pin(mut reg, "drain", .InOut, .BitVec(1), 0, UNBOUNDED_LINKS, false)
+    let n_src = add_pin(mut reg, "source", .InOut, .BitVec(1), 0, UNBOUNDED_LINKS, false)
+    let _nmos = reg.add_node_kind(NodeKindSpec {
+        name: "transistor.nmos"
+        ports: [n_gate, n_drain, n_src]
+        shape_hint: .Gate
+    })
+
+    // Multi-driver InOut bus pin.
+    let io_pin = add_pin(mut reg, "io", .InOut, .BitVec(1), 0, UNBOUNDED_LINKS, false)
+    let _pin = reg.add_node_kind(NodeKindSpec {
+        name: "pin.inout"
+        ports: [io_pin]
+        shape_hint: .Pin
+    })
+
+    // Hierarchical reusable circuit module.
+    let _mod = reg.add_node_kind(NodeKindSpec {
+        name: "module"
+        ports: []
+        allows_children: true
+        is_subgraph_def: true
+        shape_hint: .Frame
+    })
+
+    reg
+}
+
+/// Domain 2: n8n-style dataflow workflows (typed items, main/error outputs, nested sub-workflows).
+pub fn workflow_n8n_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(2), "workflow_n8n")
+    reg.add_constraint(.TypeCompatible)
+    reg.add_constraint(.Acyclic)
+    reg.add_constraint(.SingleParent)
+
+    // Implicit JSON batch -> Stream lifting; Stream -> JSON requires explicit aggregation.
+    let _c1 = reg.add_coercion(CoercionRule { from_kind: .Json, to_kind: .Stream, cost: 1, implicit: true })
+    let _c2 = reg.add_coercion(CoercionRule { from_kind: .Stream, to_kind: .Json, cost: 4, implicit: false })
+
+    let trig_out = add_pin(mut reg, "main", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let _trig = reg.add_node_kind(NodeKindSpec {
+        name: "trigger"
+        ports: [trig_out]
+        shape_hint: .RoundedRect
+    })
+
+    let http_in = add_pin(mut reg, "main_in", .In, .Json, 1, UNBOUNDED_LINKS, true)
+    let http_out = add_pin(mut reg, "main", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let http_err = add_pin(mut reg, "error", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let _http = reg.add_node_kind(NodeKindSpec {
+        name: "http_request"
+        ports: [http_in, http_out, http_err]
+        shape_hint: .RoundedRect
+    })
+
+    let if_in = add_pin(mut reg, "main_in", .In, .Json, 1, UNBOUNDED_LINKS, true)
+    let if_t = add_pin(mut reg, "true", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let if_f = add_pin(mut reg, "false", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let _if = reg.add_node_kind(NodeKindSpec {
+        name: "if_branch"
+        ports: [if_in, if_t, if_f]
+        shape_hint: .Diamond
+    })
+
+    let m_in = add_pin(mut reg, "in", .In, .Json, 1, UNBOUNDED_LINKS, true)
+    let m_out = add_pin(mut reg, "main", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let _merge = reg.add_node_kind(NodeKindSpec {
+        name: "merge"
+        ports: [m_in, m_out]
+        shape_hint: .RoundedRect
+    })
+
+    let s_out = add_pin(mut reg, "stream_out", .Out, .Stream, 0, UNBOUNDED_LINKS, false)
+    let _ssrc = reg.add_node_kind(NodeKindSpec { name: "stream_source", ports: [s_out], shape_hint: .RoundedRect })
+
+    let s_in = add_pin(mut reg, "stream_in", .In, .Stream, 1, UNBOUNDED_LINKS, true)
+    let _ssink = reg.add_node_kind(NodeKindSpec { name: "stream_sink", ports: [s_in], shape_hint: .RoundedRect })
+
+    let sub_in = add_pin(mut reg, "in", .In, .Json, 0, UNBOUNDED_LINKS, false)
+    let sub_out = add_pin(mut reg, "out", .Out, .Json, 0, UNBOUNDED_LINKS, false)
+    let _sub = reg.add_node_kind(NodeKindSpec {
+        name: "sub_workflow"
+        ports: [sub_in, sub_out]
+        allows_children: true
+        is_subgraph_def: true
+        shape_hint: .Frame
+    })
+
+    reg
+}
+
+/// Domain 3: Shader / VFX graphs (float/vec2/vec3/vec4 with implicit widening coercions).
+pub fn shader_graph_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(3), "shader_graph")
+    reg.add_constraint(.TypeCompatible)
+    reg.add_constraint(.Acyclic)
+    reg.add_constraint(.MaxFanIn(1))
+
+    // Implicit widening coercions (scalar/smaller vec -> wider vec).
+    let _w0 = reg.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(1), cost: 1, implicit: true })
+    let _w1 = reg.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(2), cost: 2, implicit: true })
+    let _w2 = reg.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(3), cost: 2, implicit: true })
+    let _w3 = reg.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(4), cost: 2, implicit: true })
+    let _w4 = reg.add_coercion(CoercionRule { from_kind: .VecF32(1), to_kind: .VecF32(2), cost: 1, implicit: true })
+    let _w5 = reg.add_coercion(CoercionRule { from_kind: .VecF32(1), to_kind: .VecF32(3), cost: 1, implicit: true })
+    let _w6 = reg.add_coercion(CoercionRule { from_kind: .VecF32(1), to_kind: .VecF32(4), cost: 1, implicit: true })
+    let _w7 = reg.add_coercion(CoercionRule { from_kind: .VecF32(2), to_kind: .VecF32(3), cost: 1, implicit: true })
+    let _w8 = reg.add_coercion(CoercionRule { from_kind: .VecF32(2), to_kind: .VecF32(4), cost: 1, implicit: true })
+    let _w9 = reg.add_coercion(CoercionRule { from_kind: .VecF32(3), to_kind: .VecF32(4), cost: 1, implicit: true })
+
+    // Narrowing requires explicit swizzle/extract node.
+    let _n0 = reg.add_coercion(CoercionRule { from_kind: .VecF32(4), to_kind: .VecF32(1), cost: 5, implicit: false })
+    let _n1 = reg.add_coercion(CoercionRule { from_kind: .VecF32(3), to_kind: .VecF32(1), cost: 5, implicit: false })
+
+    let uf_out = add_pin(mut reg, "out", .Out, .ScalarF64, 0, UNBOUNDED_LINKS, false)
+    let _uf = reg.add_node_kind(NodeKindSpec { name: "uniform_float", ports: [uf_out], shape_hint: .Pill })
+
+    let v2_out = add_pin(mut reg, "out", .Out, .VecF32(2), 0, UNBOUNDED_LINKS, false)
+    let _v2 = reg.add_node_kind(NodeKindSpec { name: "const_vec2", ports: [v2_out], shape_hint: .RoundedRect })
+
+    let v3_out = add_pin(mut reg, "out", .Out, .VecF32(3), 0, UNBOUNDED_LINKS, false)
+    let _v3 = reg.add_node_kind(NodeKindSpec { name: "const_vec3", ports: [v3_out], shape_hint: .RoundedRect })
+
+    let sin_x = add_pin(mut reg, "x", .In, .VecF32(1), 1, 1, true)
+    let sin_y = add_pin(mut reg, "out", .Out, .VecF32(1), 0, UNBOUNDED_LINKS, false)
+    let _sin = reg.add_node_kind(NodeKindSpec { name: "math_sin", ports: [sin_x, sin_y], shape_hint: .RoundedRect })
+
+    let tex_uv = add_pin(mut reg, "uv", .In, .VecF32(2), 1, 1, true)
+    let tex_rgba = add_pin(mut reg, "rgba", .Out, .VecF32(4), 0, UNBOUNDED_LINKS, false)
+    let _tex = reg.add_node_kind(NodeKindSpec { name: "texture_sample", ports: [tex_uv, tex_rgba], shape_hint: .RoundedRect })
+
+    let frag_c = add_pin(mut reg, "color", .In, .VecF32(4), 1, 1, true)
+    let _frag = reg.add_node_kind(NodeKindSpec { name: "frag_output", ports: [frag_c], shape_hint: .RoundedRect })
+
+    let _grp = reg.add_node_kind(NodeKindSpec {
+        name: "shader_group"
+        ports: []
+        allows_children: true
+        is_subgraph_def: true
+        shape_hint: .Frame
+    })
+
+    reg
+}
+
+/// Domain 4: Statecharts (compound/parallel states, guarded transitions, self-loops).
+pub fn statechart_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(4), "statechart")
+    reg.add_constraint(.TypeCompatible)
+    reg.add_constraint(.SingleParent)
+
+    let a_in = add_pin(mut reg, "in", .In, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let a_out = add_pin(mut reg, "out", .Out, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let _atom = reg.add_node_kind(NodeKindSpec {
+        name: "state.atomic"
+        ports: [a_in, a_out]
+        shape_hint: .State
+    })
+
+    let c_in = add_pin(mut reg, "in", .In, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let c_out = add_pin(mut reg, "out", .Out, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let _comp = reg.add_node_kind(NodeKindSpec {
+        name: "state.compound"
+        ports: [c_in, c_out]
+        allows_children: true
+        shape_hint: .Frame
+    })
+
+    let p_in = add_pin(mut reg, "in", .In, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let p_out = add_pin(mut reg, "out", .Out, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let _par = reg.add_node_kind(NodeKindSpec {
+        name: "state.parallel"
+        ports: [p_in, p_out]
+        allows_children: true
+        shape_hint: .Frame
+    })
+
+    let init_out = add_pin(mut reg, "out", .Out, .StateEvent, 1, 1, true)
+    let _init = reg.add_node_kind(NodeKindSpec { name: "initial", ports: [init_out], shape_hint: .Circle })
+
+    let fin_in = add_pin(mut reg, "in", .In, .StateEvent, 0, UNBOUNDED_LINKS, false)
+    let _fin = reg.add_node_kind(NodeKindSpec { name: "final", ports: [fin_in], shape_hint: .Circle })
+
+    reg
+}
+
+/// Domain 5: Markov chains (weighted probability transitions summing to 1).
+pub fn markov_chain_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(5), "markov_chain")
+    reg.add_constraint(.TypeCompatible)
+    reg.add_constraint(.OutgoingProbSumOne)
+
+    let s_in = add_pin(mut reg, "in", .In, .Probability, 0, UNBOUNDED_LINKS, false)
+    let s_out = add_pin(mut reg, "out", .Out, .Probability, 1, UNBOUNDED_LINKS, true)
+    let _st = reg.add_node_kind(NodeKindSpec { name: "state", ports: [s_in, s_out], shape_hint: .Circle })
+
+    let abs_in = add_pin(mut reg, "in", .In, .Probability, 0, UNBOUNDED_LINKS, false)
+    let abs_out = add_pin(mut reg, "out", .Out, .Probability, 0, 0, false)
+    let _abs = reg.add_node_kind(NodeKindSpec {
+        name: "absorbing_state"
+        ports: [abs_in, abs_out]
+        shape_hint: .Circle
+    })
+
+    reg
+}
+
+/// Domain 6: Trees / ASTs / mindmaps (strict single-parent acyclic hierarchy).
+pub fn tree_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(6), "tree")
+    reg.add_constraint(.TypeCompatible)
+    reg.add_constraint(.SingleParent)
+    reg.add_constraint(.Acyclic)
+    reg.add_constraint(.MaxFanIn(1))
+
+    let r_child = add_pin(mut reg, "child", .Out, .Signal, 0, UNBOUNDED_LINKS, false)
+    let _root = reg.add_node_kind(NodeKindSpec {
+        name: "root"
+        ports: [r_child]
+        allows_children: true
+        shape_hint: .RoundedRect
+    })
+
+    let b_par = add_pin(mut reg, "parent", .In, .Signal, 1, 1, true)
+    let b_child = add_pin(mut reg, "child", .Out, .Signal, 0, UNBOUNDED_LINKS, false)
+    let _branch = reg.add_node_kind(NodeKindSpec {
+        name: "branch"
+        ports: [b_par, b_child]
+        allows_children: true
+        shape_hint: .RoundedRect
+    })
+
+    let l_par = add_pin(mut reg, "parent", .In, .Signal, 1, 1, true)
+    let _leaf = reg.add_node_kind(NodeKindSpec {
+        name: "leaf"
+        ports: [l_par]
+        allows_children: false
+        shape_hint: .Pill
+    })
+
+    reg
+}
+
+/// Domain 7: Freeform canvas & diagrams (circles, rects, frames, bidirectional links).
+pub fn freeform_schema() -> SchemaRegistry {
+    let reg = SchemaRegistry.new(DomainId.new(7), "freeform")
+    reg.add_constraint(.TypeCompatible)
+
+    let c_p = add_pin(mut reg, "anchor", .BiDir, .Any, 0, UNBOUNDED_LINKS, false)
+    let _circle = reg.add_node_kind(NodeKindSpec { name: "circle", ports: [c_p], shape_hint: .Circle })
+
+    let r_p = add_pin(mut reg, "anchor", .BiDir, .Any, 0, UNBOUNDED_LINKS, false)
+    let _rect = reg.add_node_kind(NodeKindSpec { name: "rect", ports: [r_p], shape_hint: .Rect })
+
+    let f_p = add_pin(mut reg, "anchor", .BiDir, .Any, 0, UNBOUNDED_LINKS, false)
+    let _frame = reg.add_node_kind(NodeKindSpec {
+        name: "frame"
+        ports: [f_p]
+        allows_children: true
+        shape_hint: .Frame
+    })
+
+    reg
+}

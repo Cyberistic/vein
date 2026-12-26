@@ -1,0 +1,459 @@
+namespace vein.exec
+
+// Glitch-free push-pull reactive execution engine with rank-indexed dirty bitset
+// and value-equality cutoff. Zero heap allocations in steady-state propagate().
+
+/// Errors returned by execution graph construction, compilation, and stepping.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecError {
+    InvalidNode(NodeId)
+    NotAnInput(NodeId)
+    InvalidSlot(u8)
+    InvalidTick(u64)
+    ArityMismatch
+    NotCompiled
+    CycleDetected
+    CombinationalCycle
+    CapacityExceeded
+}
+
+/// Scalar reactive node operation.
+@derive(Copy, Eq, Show)
+pub enum ReactiveOp {
+    Const(f64)
+    Input
+    Add
+    Sub
+    Mul
+    Div
+    Clamp
+    Select
+    CompareGt
+    WeightedSum { w0: f64, w1: f64 }
+}
+
+@derive(Copy)
+priv struct ReactiveNode {
+    priv op: ReactiveOp
+    priv in0: u32
+    priv in1: u32
+    priv in2: u32
+    priv arity: u8
+}
+
+/// Glitch-free incremental reactive DAG with topological rank scheduling
+/// and value-equality cutoff.
+pub struct ReactiveGraph {
+    priv handles: HandleTable
+    priv node_ids: Vec<NodeId>
+    priv nodes: Vec<ReactiveNode>
+    priv values: Vec<f64>
+    priv pending: Vec<f64>
+    priv fault_active: Vec<bool>
+    priv fault_vals: Vec<f64>
+    priv rank: Vec<u32>
+    priv topo_order: Vec<u32>
+    priv fanout_off: Vec<u32>
+    priv fanout_dst: Vec<u32>
+    priv dirty_words: Vec<u64>
+    priv dirty_min_word: u64
+    priv dirty_max_word: u64
+    priv has_dirty: bool
+    priv prop_gen: u64
+    priv last_eval_gen: Vec<u64>
+    priv last_evals: Vec<u32>
+    priv total_evals: Vec<u64>
+    priv compiled: bool
+}
+
+/// Create an empty ReactiveGraph.
+pub fn ReactiveGraph.new() -> ReactiveGraph {
+    ReactiveGraph {
+        handles: HandleTable.new()
+        node_ids: []
+        nodes: []
+        values: []
+        pending: []
+        fault_active: []
+        fault_vals: []
+        rank: []
+        topo_order: []
+        fanout_off: []
+        fanout_dst: []
+        dirty_words: []
+        dirty_min_word: 0
+        dirty_max_word: 0
+        has_dirty: false
+        prop_gen: 0
+        last_eval_gen: []
+        last_evals: []
+        total_evals: []
+        compiled: false
+    }
+}
+
+priv fn alloc_reactive_node(mut g: ReactiveGraph, node: ReactiveNode, init_val: f64) -> NodeId fails { ExecError } {
+    let h = g.handles.allocate() catch { HandleError.CapacityExceeded => fail .CapacityExceeded }
+    let nid = NodeId.from_handle(h)
+    g.node_ids.push(nid)
+    g.nodes.push(node)
+    g.values.push(init_val)
+    g.pending.push(init_val)
+    g.fault_active.push(false)
+    g.fault_vals.push(0.0)
+    g.rank.push(0)
+    g.last_eval_gen.push(0)
+    g.last_evals.push(0)
+    g.total_evals.push(0)
+    g.compiled = false
+    nid
+}
+
+priv fn resolve_reactive(g: ReactiveGraph, id: NodeId) -> u32 fails { ExecError } {
+    let .Some(idx) = g.handles.resolve(id.to_handle()) else {
+        fail .InvalidNode(id)
+    }
+    idx
+}
+
+/// Add a constant scalar node.
+pub fn ReactiveGraph.add_const(mut g: ReactiveGraph, val: f64) -> NodeId fails { ExecError } {
+    alloc_reactive_node(mut g, ReactiveNode { op: .Const(val), in0: 0, in1: 0, in2: 0, arity: 0 }, val)?
+}
+
+/// Add an external reactive input node initialized to `initial`.
+pub fn ReactiveGraph.add_input(mut g: ReactiveGraph, initial: f64) -> NodeId fails { ExecError } {
+    alloc_reactive_node(mut g, ReactiveNode { op: .Input, in0: 0, in1: 0, in2: 0, arity: 0 }, initial)?
+}
+
+/// Add a 2-input reactive operator node (`Add`, `Sub`, `Mul`, `Div`, `CompareGt`, `WeightedSum`).
+pub fn ReactiveGraph.add_binary(mut g: ReactiveGraph, op: ReactiveOp, a: NodeId, b: NodeId) -> NodeId fails { ExecError } {
+    if !(op is .Add | .Sub | .Mul | .Div | .CompareGt | .WeightedSum { .. }) {
+        fail .ArityMismatch
+    }
+    let ia = resolve_reactive(g, a)?
+    let ib = resolve_reactive(g, b)?
+    alloc_reactive_node(mut g, ReactiveNode { op, in0: ia, in1: ib, in2: 0, arity: 2 }, 0.0)?
+}
+
+/// Add a 3-input reactive operator node (`Clamp`, `Select`).
+pub fn ReactiveGraph.add_ternary(
+    mut g: ReactiveGraph,
+    op: ReactiveOp,
+    a: NodeId,
+    b: NodeId,
+    c: NodeId,
+) -> NodeId fails { ExecError } {
+    if !(op is .Clamp | .Select) {
+        fail .ArityMismatch
+    }
+    let ia = resolve_reactive(g, a)?
+    let ib = resolve_reactive(g, b)?
+    let ic = resolve_reactive(g, c)?
+    alloc_reactive_node(mut g, ReactiveNode { op, in0: ia, in1: ib, in2: ic, arity: 3 }, 0.0)?
+}
+
+/// Rewire an input slot (`0..arity`) of an existing node; invalidates compilation.
+pub fn ReactiveGraph.rewire_input(mut g: ReactiveGraph, node: NodeId, slot: u8, src: NodeId) fails { ExecError } {
+    let idx = resolve_reactive(g, node)?.to_u64()
+    let s = resolve_reactive(g, src)?
+    let n = g.nodes[idx]
+    if slot >= n.arity {
+        fail .InvalidSlot(slot)
+    }
+    match slot {
+        0 => g.nodes[idx].in0 = s
+        1 => g.nodes[idx].in1 = s
+        _ => g.nodes[idx].in2 = s
+    }
+    g.compiled = false
+}
+
+priv fn eval_reactive_node(g: ReactiveGraph, u: u64) -> f64 {
+    if g.fault_active[u] {
+        return g.fault_vals[u]
+    }
+    let n = g.nodes[u]
+    match n.op {
+        .Const(c) => c
+        .Input => g.pending[u]
+        .Add => g.values[n.in0.to_u64()] + g.values[n.in1.to_u64()]
+        .Sub => g.values[n.in0.to_u64()] - g.values[n.in1.to_u64()]
+        .Mul => g.values[n.in0.to_u64()] * g.values[n.in1.to_u64()]
+        .Div => {
+            let d = g.values[n.in1.to_u64()]
+            if d == 0.0 { 0.0 } else { g.values[n.in0.to_u64()] / d }
+        }
+        .Clamp => {
+            let x = g.values[n.in0.to_u64()]
+            let a = g.values[n.in1.to_u64()]
+            let b = g.values[n.in2.to_u64()]
+            let lo = if a <= b { a } else { b }
+            let hi = if a <= b { b } else { a }
+            if x < lo { lo } else if x > hi { hi } else { x }
+        }
+        .Select => {
+            if g.values[n.in0.to_u64()] > 0.0 {
+                g.values[n.in1.to_u64()]
+            } else {
+                g.values[n.in2.to_u64()]
+            }
+        }
+        .CompareGt => if g.values[n.in0.to_u64()] > g.values[n.in1.to_u64()] { 1.0 } else { 0.0 }
+        .WeightedSum { w0, w1 } => g.values[n.in0.to_u64()] * w0 + g.values[n.in1.to_u64()] * w1
+    }
+}
+
+priv fn mark_rank_dirty(mut g: ReactiveGraph, r: u32) {
+    let ru = r.to_u64()
+    let word_idx = ru >> 6
+    let bit = ru & 63u64
+    g.dirty_words[word_idx] = g.dirty_words[word_idx] | (1u64 << bit)
+    if !g.has_dirty {
+        g.dirty_min_word = word_idx
+        g.dirty_max_word = word_idx
+        g.has_dirty = true
+    } else {
+        if word_idx < g.dirty_min_word { g.dirty_min_word = word_idx }
+        if word_idx > g.dirty_max_word { g.dirty_max_word = word_idx }
+    }
+}
+
+/// Compile topological schedule, reject cycles, build fan-out CSR, and initialize node values.
+pub fn ReactiveGraph.compile(mut g: ReactiveGraph) fails { ExecError } {
+    let n = g.nodes.len()
+    let out_deg: Vec<u32> = Vec.with_capacity<u32>(n)
+    let in_deg: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        out_deg.push(0)
+        in_deg.push(0)
+    }
+
+    let edge_total: u64 = 0
+    for i in 0..n {
+        let nd = g.nodes[i]
+        in_deg[i] = nd.arity.to_u32()
+        if nd.arity >= 1 { out_deg[nd.in0.to_u64()] += 1; edge_total += 1 }
+        if nd.arity >= 2 { out_deg[nd.in1.to_u64()] += 1; edge_total += 1 }
+        if nd.arity >= 3 { out_deg[nd.in2.to_u64()] += 1; edge_total += 1 }
+    }
+
+    // Build forward fan-out CSR.
+    g.fanout_off.clear()
+    g.fanout_dst.clear()
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(n)
+    let acc: u32 = 0
+    for i in 0..n {
+        g.fanout_off.push(acc)
+        cursor.push(acc)
+        acc += out_deg[i]
+    }
+    g.fanout_off.push(acc)
+    for _ in 0..edge_total {
+        g.fanout_dst.push(0)
+    }
+    for i in 0..n {
+        let nd = g.nodes[i]
+        let dst_u32 = i.to_u32()
+        if nd.arity >= 1 {
+            let s = nd.in0.to_u64()
+            let pos = cursor[s].to_u64()
+            g.fanout_dst[pos] = dst_u32
+            cursor[s] += 1
+        }
+        if nd.arity >= 2 {
+            let s = nd.in1.to_u64()
+            let pos = cursor[s].to_u64()
+            g.fanout_dst[pos] = dst_u32
+            cursor[s] += 1
+        }
+        if nd.arity >= 3 {
+            let s = nd.in2.to_u64()
+            let pos = cursor[s].to_u64()
+            g.fanout_dst[pos] = dst_u32
+            cursor[s] += 1
+        }
+    }
+
+    // Kahn's topological sort for dense rank assignment and cycle rejection.
+    g.topo_order.clear()
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        if in_deg[i] == 0 {
+            queue.push(i.to_u32())
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let r = g.topo_order.len().to_u32()
+        g.rank[u.to_u64()] = r
+        g.topo_order.push(u)
+
+        let start = g.fanout_off[u.to_u64()].to_u64()
+        let end = g.fanout_off[u.to_u64() + 1].to_u64()
+        for e in start..end {
+            let v = g.fanout_dst[e].to_u64()
+            in_deg[v] -= 1
+            if in_deg[v] == 0 {
+                queue.push(v.to_u32())
+            }
+        }
+    }
+
+    if g.topo_order.len() != n {
+        g.compiled = false
+        fail .CycleDetected
+    }
+
+    // Allocate rank-indexed dirty bitset once for zero-alloc steady-state propagation.
+    let words = (n + 63) >> 6
+    g.dirty_words.clear()
+    for _ in 0..words {
+        g.dirty_words.push(0)
+    }
+    g.dirty_min_word = 0
+    g.dirty_max_word = 0
+    g.has_dirty = false
+    g.prop_gen += 1u64
+
+    // Initial full evaluation in topological rank order.
+    for r in 0..n {
+        let u = g.topo_order[r].to_u64()
+        g.values[u] = eval_reactive_node(g, u)
+    }
+    g.compiled = true
+}
+
+/// Update an input node's pending value and mark its topological rank dirty (zero allocations).
+pub fn ReactiveGraph.set_input(mut g: ReactiveGraph, id: NodeId, val: f64) fails { ExecError } {
+    let idx = resolve_reactive(g, id)?.to_u64()
+    if !(g.nodes[idx].op is .Input) {
+        fail .NotAnInput(id)
+    }
+    g.pending[idx] = val
+    if g.compiled {
+        mark_rank_dirty(mut g, g.rank[idx])
+    }
+}
+
+/// Propagate all dirty inputs in strictly ascending topological rank order with value-equality
+/// cutoff. Uses O(1) generation stamps and dirty-word bounds (zero O(N) clearing, zero heap allocs).
+pub fn ReactiveGraph.propagate(mut g: ReactiveGraph) -> u32 fails { ExecError } {
+    if !g.compiled {
+        fail .NotCompiled
+    }
+    g.prop_gen += 1u64
+    if !g.has_dirty {
+        return 0u32
+    }
+    let gen = g.prop_gen
+    let evaluated: u32 = 0
+    let w = g.dirty_min_word
+    while w <= g.dirty_max_word {
+        while g.dirty_words[w] != 0 {
+            let word = g.dirty_words[w]
+            let bit = word.trailing_zeros()
+            g.dirty_words[w] = word & ~(1u64 << bit)
+
+            let r = (w << 6) + bit
+            let u = g.topo_order[r].to_u64()
+            let new_val = eval_reactive_node(g, u)
+            if g.last_eval_gen[u] != gen {
+                g.last_eval_gen[u] = gen
+                g.last_evals[u] = 1
+            } else {
+                g.last_evals[u] += 1
+            }
+            g.total_evals[u] += 1
+            evaluated += 1
+
+            // Value-equality cutoff: stop downstream propagation if bit pattern is unchanged.
+            if new_val.to_bits() != g.values[u].to_bits() {
+                g.values[u] = new_val
+                let start = g.fanout_off[u].to_u64()
+                let end = g.fanout_off[u + 1].to_u64()
+                for e in start..end {
+                    let v = g.fanout_dst[e].to_u64()
+                    mark_rank_dirty(mut g, g.rank[v])
+                }
+            }
+        }
+        w += 1u64
+    }
+    g.has_dirty = false
+    evaluated
+}
+
+/// Read the latest committed value of a reactive node.
+pub fn ReactiveGraph.value(g: ReactiveGraph, id: NodeId) -> f64 fails { ExecError } {
+    let idx = resolve_reactive(g, id)?.to_u64()
+    g.values[idx]
+}
+
+/// Number of times `id` evaluated in the most recent `propagate()` call.
+pub fn ReactiveGraph.last_eval_count(g: ReactiveGraph, id: NodeId) -> u32 fails { ExecError } {
+    let idx = resolve_reactive(g, id)?.to_u64()
+    if g.last_eval_gen[idx] == g.prop_gen { g.last_evals[idx] } else { 0u32 }
+}
+
+/// Cumulative evaluation count of `id` across all `propagate()` calls.
+pub fn ReactiveGraph.total_eval_count(g: ReactiveGraph, id: NodeId) -> u64 fails { ExecError } {
+    let idx = resolve_reactive(g, id)?.to_u64()
+    g.total_evals[idx]
+}
+
+/// Topological rank of `id` after compilation.
+pub fn ReactiveGraph.rank_of(g: ReactiveGraph, id: NodeId) -> u32 fails { ExecError } {
+    if !g.compiled { fail .NotCompiled }
+    let idx = resolve_reactive(g, id)?.to_u64()
+    g.rank[idx]
+}
+
+/// Total number of nodes in the reactive graph.
+pub fn ReactiveGraph.node_count(g: ReactiveGraph) -> u32 {
+    g.nodes.len().to_u32()
+}
+
+// Package-internal helpers supporting deterministic Time-Travel & fault injection (timetravel.blood).
+priv fn reactive_is_compiled(g: ReactiveGraph) -> bool { g.compiled }
+priv fn reactive_node_ids_view(g: ReactiveGraph) -> [NodeId] { g.node_ids.view_of() }
+priv fn reactive_values_view(g: ReactiveGraph) -> [f64] { g.values.view_of() }
+priv fn reactive_inputs_of(g: ReactiveGraph, idx: u64) -> (u8, u32, u32, u32) {
+    let n = g.nodes[idx]
+    (n.arity, n.in0, n.in1, n.in2)
+}
+
+priv fn reactive_restore_value(mut g: ReactiveGraph, id: NodeId, val: f64) fails { ExecError } {
+    let idx = resolve_reactive(g, id)?.to_u64()
+    g.values[idx] = val
+    if g.nodes[idx].op is .Input {
+        g.pending[idx] = val
+    }
+}
+
+priv fn reactive_clear_dirty(mut g: ReactiveGraph) {
+    for w in mut g.dirty_words { w = 0u64 }
+    g.dirty_min_word = 0
+    g.dirty_max_word = 0
+    g.has_dirty = false
+}
+
+priv fn reactive_set_fault(mut g: ReactiveGraph, id: NodeId, forced_val: f64) fails { ExecError } {
+    if !g.compiled { fail .NotCompiled }
+    let idx = resolve_reactive(g, id)?.to_u64()
+    g.fault_active[idx] = true
+    g.fault_vals[idx] = forced_val
+    mark_rank_dirty(mut g, g.rank[idx])
+}
+
+priv fn reactive_clear_all_faults(mut g: ReactiveGraph) fails { ExecError } {
+    if !g.compiled { fail .NotCompiled }
+    for i in 0..g.fault_active.len() {
+        if g.fault_active[i] {
+            g.fault_active[i] = false
+            mark_rank_dirty(mut g, g.rank[i])
+        }
+    }
+}

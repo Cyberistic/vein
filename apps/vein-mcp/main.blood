@@ -1,0 +1,213 @@
+namespace vein_mcp_cli
+
+// Standalone pure-Blood newline-delimited JSON-RPC 2.0 stdio MCP server (`vein-mcp`).
+// Wraps `vein.mcp.handle_jsonrpc` with O(N) bounded line framing (`MAX_LINE_BYTES = 4 MiB`),
+// notification suppression, `--version`/`--help` flags, zero `unsafe`, and clean EOF shutdown.
+
+/// Version banner printed by `--version` / `-V`.
+pub const VEIN_MCP_VERSION: str = "vein-mcp 0.1.0 (MCP 2026-07-28, pure Blood)"
+
+/// Hard upper bound per incoming JSON-RPC stdio line (4 MiB) preventing unbounded-buffer DoS.
+pub const MAX_LINE_BYTES: u64 = 4_194_304u64
+
+priv const UTF8_PARSE_ERROR_JSON: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: invalid UTF-8\"}}"
+priv const LINE_TOO_LARGE_ERROR_JSON: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: line exceeds 4 MiB limit\"}}"
+
+priv fn usage_text() -> str {
+    "vein-mcp — pure Blood stdio MCP 2026-07-28 server (10 fixed graph tools)\nUsage:\n  vein-mcp             Run newline-delimited JSON-RPC 2.0 server over stdin/stdout\n  vein-mcp --version   Print version and exit\n  vein-mcp --help      Print this help and exit\nTools: graph_inspect, graph_patch, graph_validate, graph_layout, graph_route,\n       graph_export_vn, graph_import_vn, graph_query_neighbors, graph_drc, graph_diff_vn"
+}
+
+/// Return true iff `trimmed` is a syntactically valid JSON-RPC 2.0 notification (object with method and no id).
+priv fn is_jsonrpc_notification(trimmed: str) -> bool {
+    let bytes = std.bytes.of_str(trimmed)
+    try {
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if cur.kind()? != .Object { return false }
+        let check = std.json.Cursor.new(bytes.view_of())
+        check.skip_value()?
+        if !check.at_end() { return false }
+        let .Some(ver) = cur.opt_str("jsonrpc")? else { return false }
+        if ver != "2.0" { return false }
+        let .Some(_) = cur.opt_str("method")? else { return false }
+        cur.get_field("id")?.is_none()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Process one trimmed/untrimmed JSON-RPC line; returns `.None` for blank lines and notifications.
+pub fn process_line(mut ws: vein.mcp.McpWorkspace, raw_line: str) -> Option<str> {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() { return .None }
+    if is_jsonrpc_notification(trimmed) { return .None }
+    .Some(vein.mcp.handle_jsonrpc(mut ws, trimmed))
+}
+
+priv fn process_line_bytes(mut ws: vein.mcp.McpWorkspace, line_bytes: [u8]) -> Option<str> {
+    let decoded: Option<str> = try {
+        .Some(std.text.from_utf8_slice(line_bytes)?)
+    } catch {
+        Malformed { .. } => .None,
+    }
+    match decoded {
+        .Some(line) => process_line(mut ws, line),
+        .None => .Some(UTF8_PARSE_ERROR_JSON),
+    }
+}
+
+/// O(N) bounded stdio line framer with persistent `scan_pos` cursor and oversized-line discard mode.
+pub struct LineFramer {
+    priv pending: Vec<u8>
+    priv scan_pos: u64
+    priv discarding: bool
+    priv max_line_bytes: u64
+}
+
+/// Create a `LineFramer` using the default 4 MiB `MAX_LINE_BYTES` limit.
+pub fn LineFramer.new() -> LineFramer {
+    LineFramer.with_max_bytes(MAX_LINE_BYTES)
+}
+
+/// Create a `LineFramer` enforcing a custom per-line byte limit (at least 1 byte).
+pub fn LineFramer.with_max_bytes(max_bytes: u64) -> LineFramer {
+    let limit = if max_bytes == 0u64 { 1u64 } else { max_bytes }
+    LineFramer {
+        pending: Vec.with_capacity<u8>(if limit < 4096u64 { limit } else { 4096u64 }),
+        scan_pos: 0u64,
+        discarding: false,
+        max_line_bytes: limit,
+    }
+}
+
+/// Feed a chunk of raw stdin bytes into `framer`, scanning each byte at most once (O(N))
+/// and appending any JSON-RPC response lines to `out_lines`.
+pub fn LineFramer.feed(
+    mut framer: LineFramer,
+    mut ws: vein.mcp.McpWorkspace,
+    chunk: [u8],
+    mut out_lines: Vec<str>,
+) {
+    let i: u64 = 0u64
+    let cn = chunk.len()
+    while i < cn {
+        let b = chunk[i]
+        if framer.discarding {
+            if b == 10u8 {
+                framer.discarding = false
+                out_lines.push(LINE_TOO_LARGE_ERROR_JSON.clone())
+            }
+            i += 1u64
+            continue
+        }
+        if b == 10u8 {
+            let n = framer.pending.len()
+            let end = if n > 0u64 && framer.pending[n - 1u64] == 13u8 { n - 1u64 } else { n }
+            let slice = framer.pending.slice(0u64, end)
+            framer.pending.clear()
+            framer.scan_pos = 0u64
+            if process_line_bytes(mut ws, slice.view_of()) is .Some(resp) {
+                out_lines.push(resp)
+            }
+            i += 1u64
+            continue
+        }
+        if framer.pending.len() >= framer.max_line_bytes {
+            framer.pending.clear()
+            framer.scan_pos = 0u64
+            framer.discarding = true
+            i += 1u64
+            continue
+        }
+        framer.pending.push(b)
+        framer.scan_pos = framer.pending.len()
+        i += 1u64
+    }
+}
+
+/// Flush any remaining unterminated bytes (or in-progress oversized line) on EOF.
+pub fn LineFramer.finish(
+    mut framer: LineFramer,
+    mut ws: vein.mcp.McpWorkspace,
+    mut out_lines: Vec<str>,
+) {
+    if framer.discarding {
+        framer.discarding = false
+        framer.pending.clear()
+        framer.scan_pos = 0u64
+        out_lines.push(LINE_TOO_LARGE_ERROR_JSON.clone())
+        return
+    }
+    if framer.pending.is_empty() { return }
+    let end = framer.pending.len()
+    let trim_end = if framer.pending[end - 1u64] == 13u8 { end - 1u64 } else { end }
+    let slice = framer.pending.slice(0u64, trim_end)
+    framer.pending.clear()
+    framer.scan_pos = 0u64
+    if process_line_bytes(mut ws, slice.view_of()) is .Some(resp) {
+        out_lines.push(resp)
+    }
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn serve_stdio(mut ws: vein.mcp.McpWorkspace) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let framer = LineFramer.new()
+    let out_lines: Vec<str> = []
+
+    loop () {
+        chunk.clear()
+        let got = std.sys.Stdio.read_in(mut chunk)?
+        if got == 0u64 {
+            out_lines.clear()
+            framer.finish(mut ws, mut out_lines)
+            for resp in out_lines { write_line(resp)? }
+            break
+        }
+        out_lines.clear()
+        framer.feed(mut ws, chunk.view_of(), mut out_lines)
+        for resp in out_lines { write_line(resp)? }
+        continue()
+    }
+}
+
+/// CLI entry point for the `vein-mcp` stdio JSON-RPC 2.0 server.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 {
+            let flag = args[0]
+            if flag == "--version" || flag == "-V" {
+                return try {
+                    write_line(VEIN_MCP_VERSION)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8,
+                }
+            }
+            if flag == "--help" || flag == "-h" {
+                return try {
+                    write_line(usage_text())?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8,
+                }
+            }
+            std.sys.Stdio.eprintln("vein-mcp: unknown argument '${flag}' (try --help)")
+            return 2u8
+        }
+
+        let ws = vein.mcp.McpWorkspace.new()
+        try {
+            serve_stdio(mut ws)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+}

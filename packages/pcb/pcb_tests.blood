@@ -1,0 +1,320 @@
+namespace vein.pcb
+
+// Failure-first and property fuzz tests for vein_pcb:
+// 1. All 9 real component footprints (millimetre pad counts, courtyards, 3D package specs).
+// 2. Declarative board validation errors (invalid board dims, bad component/pin/net refs).
+// 3. DRC failure cases: CourtyardOverlap, BoardEdgeOverhang, ClearanceViolation, TraceTooNarrow.
+// 4. Showcase `vein_life_devboard()`: 45-degree octilinear traces, 0 DRC violations, 3D parts.
+// 5. std.Tape property fuzzer proving 100% exact parity between BVH DRC courtyard overlap
+//    detection and an independent O(N^2) brute-force pairwise oracle.
+
+priv fn is_octilinear_seg(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    let dx = std.f32.abs(bx - ax)
+    let dy = std.f32.abs(by - ay)
+    dx <= 1e-3f32 || dy <= 1e-3f32 || std.f32.abs(dx - dy) <= 1e-2f32
+}
+
+test "all 12 physical footprints produce valid millimetre pads, courtyards, 3D specs, and ModelRefs" {
+    let kinds: [FootprintKind; 12] = [
+        .Qfp32, .Soic8, .Smd0603Resistor, .Smd0603Cap, .Led0603,
+        .LedMatrix8x8, .UsbC, .Crystal, .PinHeader,
+        .Esp32S3Wroom1, .Sot223, .TactSwitch,
+    ]
+    let expected_pins: [u64; 12] = [32, 8, 2, 2, 2, 16, 6, 4, 4, 40, 4, 4]
+
+    for i in 0..12u64 {
+        let k = kinds[i]
+        let pads = footprint_pads(k)
+        assert pads.len() == expected_pins[i]
+
+        let court = footprint_courtyard(k)
+        assert court.max_x > court.min_x && court.max_y > court.min_y
+        // Every pad must lie strictly inside its component courtyard.
+        for p in 0..pads.len() {
+            let pb = pad_world_box(pads[p], 0.0f32, 0.0f32, 0.0f32)
+            assert court.contains_box(pb)
+        }
+
+        let spec = footprint_3d_spec(k)
+        assert spec.body_w_mm > 0.0f32 && spec.body_h_mm > 0.0f32 && spec.body_z_mm > 0.0f32
+
+        let mref = default_model_ref(k)
+        assert !mref.library.is_empty() && !mref.part_id.is_empty()
+    }
+}
+
+test "board rejects invalid dimensions, bad component/pin refs, and invalid trace widths" {
+    assert (try PcbBoard.new(0.0f32, 50.0f32)).err() == .Some(.InvalidBoardSize)
+    assert (try PcbBoard.new(50.0f32, -10.0f32)).err() == .Some(.InvalidBoardSize)
+    assert (try PcbBoard.new(std.f32.NAN, 50.0f32)).err() == .Some(.InvalidBoardSize)
+
+    let b = PcbBoard.new(50.0f32, 40.0f32)?
+    let r1 = b.add_component(.Smd0603Resistor, 10.0f32, 10.0f32, 0.0f32, "R1", "10k")
+    let bad_comp_pins: [NetPin; 1] = [NetPin { comp_idx: 99, pin_num: 1 }]
+    assert (try b.add_net("BAD", bad_comp_pins)).err() == .Some(.InvalidComponent(99))
+
+    let bad_pin_pins: [NetPin; 1] = [NetPin { comp_idx: r1, pin_num: 7 }]
+    assert (try b.add_net("BADP", bad_pin_pins)).err() == .Some(.InvalidPin { comp: r1, pin_num: 7 })
+
+    assert (try route_traces(mut b, 0.0f32, 0.3f32)).err() == .Some(.InvalidTraceWidth)
+    assert (try b.add_via(5, 10.0f32, 10.0f32, 0.3f32, 0.6f32)).err() == .Some(.InvalidNet(5))
+}
+
+test "DRC catches CourtyardOverlap when two components overlap" {
+    let b = PcbBoard.new(50.0f32, 40.0f32)?
+    let c0 = b.add_component(.Soic8, 20.0f32, 20.0f32, 0.0f32, "U1", "LM358")
+    let c1 = b.add_component(.Soic8, 22.0f32, 21.0f32, 0.0f32, "U2", "LM358")
+
+    let viols = run_drc(b, DrcRules.default())
+    let found = false
+    for i in 0..viols.len() {
+        if viols[i] is .CourtyardOverlap { comp_a, comp_b } && comp_a == c0 && comp_b == c1 {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "DRC catches BoardEdgeOverhang when a component extends past board edges" {
+    let b = PcbBoard.new(40.0f32, 30.0f32)?
+    let c0 = b.add_component(.Qfp32, 2.0f32, 15.0f32, 0.0f32, "U1", "MCU")
+
+    let viols = run_drc(b, DrcRules.default())
+    let found = false
+    for i in 0..viols.len() {
+        if viols[i] is .BoardEdgeOverhang { comp } && comp == c0 {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "DRC catches ClearanceViolation when different-net pads or traces are too close" {
+    let b = PcbBoard.new(60.0f32, 40.0f32)?
+    // Place two 0603 resistors whose net-wired pads are only 0.05 mm apart (< 0.15 mm clearance).
+    let r1 = b.add_component(.Smd0603Resistor, 20.0f32, 20.0f32, 0.0f32, "R1", "1k")
+    let r2 = b.add_component(.Smd0603Resistor, 20.0f32, 21.05f32, 0.0f32, "R2", "1k")
+    let r3 = b.add_component(.Smd0603Resistor, 35.0f32, 20.0f32, 0.0f32, "R3", "1k")
+    let r4 = b.add_component(.Smd0603Resistor, 35.0f32, 21.05f32, 0.0f32, "R4", "1k")
+
+    let n0_pins: [NetPin; 2] = [NetPin { comp_idx: r1, pin_num: 2 }, NetPin { comp_idx: r3, pin_num: 1 }]
+    let n1_pins: [NetPin; 2] = [NetPin { comp_idx: r2, pin_num: 2 }, NetPin { comp_idx: r4, pin_num: 1 }]
+    let n0 = b.add_net("SIG_A", n0_pins)?
+    let n1 = b.add_net("SIG_B", n1_pins)?
+    let _tr = route_traces(mut b, 0.25f32, 0.4f32)?
+
+    let viols = run_drc(b, DrcRules.default())
+    let found_clr = false
+    for i in 0..viols.len() {
+        if viols[i] is .ClearanceViolation { net_a, net_b, dist_mm } {
+            if (net_a == n0 && net_b == n1) || (net_a == n1 && net_b == n0) {
+                assert dist_mm < DrcRules.default().min_clearance_mm
+                found_clr = true
+            }
+        }
+    }
+    assert found_clr
+
+    // Narrow trace (< 0.12 mm) triggers TraceTooNarrow.
+    let _narrow = route_traces(mut b, 0.08f32, 0.4f32)?
+    let viols_narrow = run_drc(b, DrcRules.default())
+    let found_narrow = false
+    for i in 0..viols_narrow.len() {
+        if viols_narrow[i] is .TraceTooNarrow { width_mm, .. } && width_mm == 0.08f32 {
+            found_narrow = true
+        }
+    }
+    assert found_narrow
+}
+
+test "showcase vein_life_devboard routes 45-degree traces, passes 0 DRC violations, and emits 3D parts" {
+    let board = vein_life_devboard()?
+    assert board.component_count() >= 10
+    assert board.net_count() >= 6
+    assert board.trace_count() >= 6
+
+    // Every routed copper trace must be valid 0/45/90-degree octilinear geometry.
+    let traces = board.traces_view()
+    for i in 0..traces.len() {
+        let xs = board.trace_xs(traces[i])
+        let ys = board.trace_ys(traces[i])
+        assert xs.len() >= 2 && xs.len() == ys.len()
+        for k in 1..xs.len() {
+            assert is_octilinear_seg(xs[k - 1], ys[k - 1], xs[k], ys[k])
+        }
+    }
+
+    // Zero DRC violations on the full showcase board!
+    let viols = run_drc(board, DrcRules.default())
+    assert viols.len() == 0
+
+    // 3D physical package projection emits valid @repr(C) PcbPart3d for every component.
+    let parts = board.project_3d_parts()
+    assert parts.len() == board.component_count().to_u64()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        assert p.comp_idx == i.to_u32()
+        assert p.body_w_mm > 0.0f32 && p.body_h_mm > 0.0f32 && p.body_z_mm > 0.0f32
+    }
+}
+
+test "showcase esp32_s3_devkit routes 45-degree traces, passes 0 DRC violations, and carries LCSC ModelRefs" {
+    let board = esp32_s3_devkit()?
+    assert board.component_count() == 10
+    assert board.net_count() == 7
+    assert board.trace_count() >= 7
+
+    let traces = board.traces_view()
+    for i in 0..traces.len() {
+        let xs = board.trace_xs(traces[i])
+        let ys = board.trace_ys(traces[i])
+        assert xs.len() >= 2 && xs.len() == ys.len()
+        for k in 1..xs.len() {
+            assert is_octilinear_seg(xs[k - 1], ys[k - 1], xs[k], ys[k])
+        }
+    }
+
+    let viols = run_drc(board, DrcRules.default())
+    assert viols.len() == 0
+
+    let comps = board.components_view()
+    let saw_esp32 = false
+    for i in 0..comps.len() {
+        assert !comps[i].model_ref.library.is_empty()
+        assert !comps[i].model_ref.part_id.is_empty()
+        if comps[i].model_ref.part_id == "C2913202" {
+            saw_esp32 = true
+        }
+    }
+    assert saw_esp32
+}
+
+priv fn draw_footprint(mut t: std.Tape) -> FootprintKind {
+    match t.pick(12) {
+        0 => .Qfp32
+        1 => .Soic8
+        2 => .Smd0603Resistor
+        3 => .Smd0603Cap
+        4 => .Led0603
+        5 => .LedMatrix8x8
+        6 => .UsbC
+        7 => .Crystal
+        8 => .PinHeader
+        9 => .Esp32S3Wroom1
+        10 => .Sot223
+        _ => .TactSwitch
+    }
+}
+
+test "fuzz BVH DRC courtyard overlap detection has 100% exact parity with O(N^2) brute-force oracle" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let b = PcbBoard.new(120.0f32, 90.0f32)?
+    let n = t.uint_span(2, 24)
+    for i in 0..n {
+        let k = draw_footprint(mut t)
+        let x = t.uint_span(10, 110).to_f32()
+        let y = t.uint_span(10, 80).to_f32()
+        let rot = (t.pick(4) * 90).to_f32()
+        let _id = b.add_component(k, x, y, rot, "C$i", "val")
+    }
+
+    // Extract CourtyardOverlap pairs reported by BVH-accelerated run_drc.
+    let viols = run_drc(b, DrcRules.default())
+    let bvh_pairs: Vec<(u32, u32)> = []
+    for i in 0..viols.len() {
+        if viols[i] is .CourtyardOverlap { comp_a, comp_b } {
+            bvh_pairs.push((comp_a, comp_b))
+        }
+    }
+    bvh_pairs.sort_by { a, b =>
+        let c0 = a.0.cmp(b.0)
+        if c0 is .Equal { a.1.cmp(b.1) } else { c0 }
+    }
+
+    // Independent O(N^2) brute-force pairwise oracle over component courtyards.
+    let comps = b.components_view()
+    let oracle_pairs: Vec<(u32, u32)> = []
+    for i in 0..comps.len() {
+        let bi = footprint_world_courtyard(comps[i].kind, comps[i].x_mm, comps[i].y_mm, comps[i].rot_deg)
+        for j in (i + 1)..comps.len() {
+            let bj = footprint_world_courtyard(comps[j].kind, comps[j].x_mm, comps[j].y_mm, comps[j].rot_deg)
+            if bi.overlaps(bj) {
+                oracle_pairs.push((i.to_u32(), j.to_u32()))
+            }
+        }
+    }
+
+    assert bvh_pairs.len() == oracle_pairs.len()
+    for i in 0..oracle_pairs.len() {
+        assert bvh_pairs[i].0 == oracle_pairs[i].0
+        assert bvh_pairs[i].1 == oracle_pairs[i].1
+    }
+}
+
+test "dynamic custom PCB ABI rejects invalid inputs without trapping and routes custom schematic boards with 0 DRC" {
+    // 1. Failure modes: bad board sizes, bad handles, bad tags, bad comp/pin/net indices, NaN coords.
+    assert pcb_create_custom(0.0f32, 28.0f32) == 0u64
+    assert pcb_create_custom(-10.0f32, 28.0f32) == 0u64
+    assert pcb_create_custom(std.f32.NAN, 28.0f32) == 0u64
+    assert pcb_add_component(0u64, 3u32, 10.0f32, 10.0f32, 0.0f32) == PCB_E_HANDLE
+    assert pcb_move_component(0u64, 0u32, 10.0f32, 10.0f32, 0.0f32) == PCB_E_HANDLE
+    assert pcb_add_net(0u64, 0i32) == PCB_E_HANDLE
+    assert pcb_connect_pin(0u64, 0u32, 0u32, 1u32) == PCB_E_HANDLE
+
+    let h = pcb_create_custom(54.0f32, 28.0f32)
+    assert h != 0u64
+
+    // Invalid footprint tags & non-finite coordinates fail cleanly.
+    assert pcb_add_component(h, 0u32, 10.0f32, 10.0f32, 0.0f32) < 0i32
+    assert pcb_add_component(h, 99u32, 10.0f32, 10.0f32, 0.0f32) < 0i32
+    assert pcb_add_component(h, 3u32, std.f32.NAN, 10.0f32, 0.0f32) < 0i32
+
+    // 2. Build a custom 4-part circuit from scratch (USB-C -> SOT-223 LDO -> 0603 R -> 0603 LED).
+    let c_usb = pcb_add_component(h, FootprintKind.UsbC.tag(), 8.0f32, 14.0f32, 0.0f32)
+    let c_ldo = pcb_add_component(h, FootprintKind.Sot223.tag(), 22.0f32, 10.0f32, 0.0f32)
+    let c_r1 = pcb_add_component(h, FootprintKind.Smd0603Resistor.tag(), 34.0f32, 10.0f32, 0.0f32)
+    let c_led = pcb_add_component(h, FootprintKind.Led0603.tag(), 44.0f32, 14.0f32, 0.0f32)
+    assert c_usb == 0i32 && c_ldo == 1i32 && c_r1 == 2i32 && c_led == 3i32
+
+    let n_vbus = pcb_add_net(h, 0i32)
+    let n_3v3 = pcb_add_net(h, 0i32)
+    let n_led = pcb_add_net(h, 0i32)
+    let n_gnd = pcb_add_net(h, 0i32)
+    assert n_vbus == 0i32 && n_3v3 == 1i32 && n_led == 2i32 && n_gnd == 3i32
+
+    // Invalid component/pin/net connections fail cleanly.
+    assert pcb_connect_pin(h, 99u32, 0u32, 1u32) < 0i32
+    assert pcb_connect_pin(h, 0u32, 99u32, 1u32) < 0i32
+    assert pcb_connect_pin(h, 0u32, c_r1.to_u32(), 9u32) < 0i32
+
+    // Wire valid pins (duplicate connect must be idempotent).
+    assert pcb_connect_pin(h, n_vbus.to_u32(), c_usb.to_u32(), 1u32) == PCB_OK
+    assert pcb_connect_pin(h, n_vbus.to_u32(), c_ldo.to_u32(), 3u32) == PCB_OK
+    assert pcb_connect_pin(h, n_vbus.to_u32(), c_ldo.to_u32(), 3u32) == PCB_OK
+    assert pcb_connect_pin(h, n_3v3.to_u32(), c_ldo.to_u32(), 2u32) == PCB_OK
+    assert pcb_connect_pin(h, n_3v3.to_u32(), c_r1.to_u32(), 1u32) == PCB_OK
+    assert pcb_connect_pin(h, n_led.to_u32(), c_r1.to_u32(), 2u32) == PCB_OK
+    assert pcb_connect_pin(h, n_led.to_u32(), c_led.to_u32(), 1u32) == PCB_OK
+    assert pcb_connect_pin(h, n_gnd.to_u32(), c_usb.to_u32(), 2u32) == PCB_OK
+    assert pcb_connect_pin(h, n_gnd.to_u32(), c_ldo.to_u32(), 1u32) == PCB_OK
+    assert pcb_connect_pin(h, n_gnd.to_u32(), c_led.to_u32(), 2u32) == PCB_OK
+
+    // Autoroute + optimize custom board -> 0 DRC violations and > 0 copper.
+    assert pcb_autoroute(h, 4i32) == PCB_OK
+    assert pcb_optimize(h) == PCB_OK
+    let sum: [f32; 20] = [0.0f32; 20]
+    assert pcb_read_summary(h, mut sum) == 20i32
+    assert sum[2] == 4.0f32
+    assert sum[3] == 4.0f32
+    assert sum[4] >= 4.0f32
+    assert sum[8] > 5.0f32
+    assert sum[13] == 0.0f32
+
+    // Move LED component and re-autoroute -> still 0 DRC violations!
+    assert pcb_move_component(h, 99u32, 30.0f32, 20.0f32, 0.0f32) < 0i32
+    assert pcb_move_component(h, c_led.to_u32(), 42.0f32, 20.0f32, 90.0f32) == PCB_OK
+    assert pcb_autoroute(h, 4i32) == PCB_OK
+    assert pcb_read_summary(h, mut sum) == 20i32
+    assert sum[13] == 0.0f32
+    assert pcb_destroy(h) == PCB_OK
+}

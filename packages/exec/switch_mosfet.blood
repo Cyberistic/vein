@@ -1,0 +1,345 @@
+namespace vein.exec
+
+// Real Bryant MOSSIM/COSMOS-style Switch-Level CMOS Transistor Simulator.
+// Models PMOS and NMOS bidirectional channels over the 4-level drive strength lattice
+// (`HighZ < Weak < Strong < Supply`) using exact two-extremal fixed-point relaxation
+// (all unknown-gate switches Open vs all unknown-gate switches Closed).
+
+/// Physical MOSFET channel polarity.
+@derive(Copy, Eq, Hash, Show)
+pub enum MosfetKind {
+    Pmos
+    Nmos
+}
+
+/// Ordered electrical drive strength lattice: `HighZ < Weak < Strong < Supply`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DriveStrength {
+    HighZ
+    Weak
+    Strong
+    Supply
+}
+
+/// Electrical state of a single switch-level net: 4-state logic value + drive strength.
+@derive(Copy, Eq, Hash, Show)
+pub struct SwitchNodeVal {
+    pub bit: LogicBit
+    pub strength: DriveStrength
+}
+
+/// Single physical MOSFET transistor connecting bidirectional `src` and `drain` via `gate`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Mosfet {
+    pub kind: MosfetKind
+    pub gate: u32
+    pub src: u32
+    pub drain: u32
+    pub strength: DriveStrength
+    pub cut: bool
+}
+
+/// Typed errors returned by switch-level CMOS simulation.
+@derive(Copy, Eq, Hash, Show)
+pub enum SwitchError {
+    InvalidNet(u32)
+    InvalidMosfet(u32)
+    ConvergenceLimit
+}
+
+priv fn min_strength(a: DriveStrength, b: DriveStrength) -> DriveStrength {
+    if a <= b { a } else { b }
+}
+
+/// Exact strength-ordered lattice join of two simultaneous drivers on one net.
+/// Stronger driver wins; equal-strength opposing drivers (`0` vs `1`) produce contention `X`.
+pub fn resolve_drive(a: SwitchNodeVal, b: SwitchNodeVal) -> SwitchNodeVal {
+    if a.strength == .HighZ { return b }
+    if b.strength == .HighZ { return a }
+    if a.strength > b.strength { return a }
+    if b.strength > a.strength { return b }
+    // Equal strength: identical definite values agree, any conflict or X yields X.
+    if a.bit == b.bit && (a.bit == .Zero || a.bit == .One) {
+        SwitchNodeVal { bit: a.bit, strength: a.strength }
+    } else {
+        SwitchNodeVal { bit: .X, strength: a.strength }
+    }
+}
+
+priv fn high_z_val() -> SwitchNodeVal {
+    SwitchNodeVal { bit: .Z, strength: .HighZ }
+}
+
+/// Switch-level CMOS transistor network with `VDD` (net 0) and `GND` (net 1) supply rails.
+pub struct CmosNet {
+    priv base_drivers: Vec<SwitchNodeVal>
+    priv fault_drivers: Vec<SwitchNodeVal>
+    priv vals: Vec<SwitchNodeVal>
+    priv mosfets: Vec<Mosfet>
+}
+
+/// Create a new CMOS network pre-populated with `VDD` (`net 0 = One @ Supply`) and `GND` (`net 1 = Zero @ Supply`).
+pub fn CmosNet.new() -> CmosNet {
+    let vdd = SwitchNodeVal { bit: .One, strength: .Supply }
+    let gnd = SwitchNodeVal { bit: .Zero, strength: .Supply }
+    let hz = high_z_val()
+    CmosNet {
+        base_drivers: [vdd, gnd]
+        fault_drivers: [hz, hz]
+        vals: [vdd, gnd]
+        mosfets: []
+    }
+}
+
+/// Supply rail net ID for `VDD` (logic 1 at `Supply` strength).
+pub fn CmosNet.vdd_net(net: CmosNet) -> u32 {
+    let _n = net.vals.len()
+    0u32
+}
+
+/// Supply rail net ID for `GND` (logic 0 at `Supply` strength).
+pub fn CmosNet.gnd_net(net: CmosNet) -> u32 {
+    let _n = net.vals.len()
+    1u32
+}
+
+/// Add an undriven internal or output net (initial `HighZ`).
+pub fn CmosNet.add_net(mut net: CmosNet) -> u32 {
+    let id = net.vals.len().to_u32()
+    let hz = high_z_val()
+    net.base_drivers.push(hz)
+    net.fault_drivers.push(hz)
+    net.vals.push(hz)
+    id
+}
+
+/// Add a primary input net driven at `Strong` strength (or `HighZ` if `bit == .Z`).
+pub fn CmosNet.add_input(mut net: CmosNet, bit: LogicBit) -> u32 {
+    let id = net.add_net()
+    let drv = if bit == .Z { high_z_val() } else { SwitchNodeVal { bit, strength: .Strong } }
+    net.base_drivers[id.to_u64()] = drv
+    net.vals[id.to_u64()] = drv
+    id
+}
+
+/// Update a primary input net's 4-state logic drive.
+pub fn CmosNet.set_input(mut net: CmosNet, net_id: u32, bit: LogicBit) fails { SwitchError } {
+    let idx = net_id.to_u64()
+    if idx >= net.vals.len() { fail .InvalidNet(net_id) }
+    net.base_drivers[idx] = if bit == .Z { high_z_val() } else { SwitchNodeVal { bit, strength: .Strong } }
+}
+
+/// Inject a physical short-circuit fault driving `net_id` to `bit` at `strength`.
+pub fn CmosNet.set_fault_short(
+    mut net: CmosNet,
+    net_id: u32,
+    bit: LogicBit,
+    strength: DriveStrength,
+) fails { SwitchError } {
+    let idx = net_id.to_u64()
+    if idx >= net.vals.len() { fail .InvalidNet(net_id) }
+    net.fault_drivers[idx] = SwitchNodeVal { bit, strength }
+}
+
+/// Clear any injected short-circuit fault on `net_id`.
+pub fn CmosNet.clear_fault(mut net: CmosNet, net_id: u32) fails { SwitchError } {
+    let idx = net_id.to_u64()
+    if idx >= net.vals.len() { fail .InvalidNet(net_id) }
+    net.fault_drivers[idx] = high_z_val()
+}
+
+/// Add a physical PMOS or NMOS transistor connecting bidirectional `(src, drain)` controlled by `gate`.
+pub fn CmosNet.add_mosfet(
+    mut net: CmosNet,
+    kind: MosfetKind,
+    gate: u32,
+    src: u32,
+    drain: u32,
+    strength: DriveStrength,
+) -> u32 fails { SwitchError } {
+    let n = net.vals.len().to_u32()
+    if gate >= n { fail .InvalidNet(gate) }
+    if src >= n { fail .InvalidNet(src) }
+    if drain >= n { fail .InvalidNet(drain) }
+    let idx = net.mosfets.len().to_u32()
+    net.mosfets.push(Mosfet { kind, gate, src, drain, strength, cut: false })
+    idx
+}
+
+/// Permanently open (cut) a transistor channel as a physical open-circuit fault.
+pub fn CmosNet.cut_mosfet(mut net: CmosNet, mosfet_idx: u32) fails { SwitchError } {
+    let idx = mosfet_idx.to_u64()
+    if idx >= net.mosfets.len() { fail .InvalidMosfet(mosfet_idx) }
+    net.mosfets[idx].cut = true
+}
+
+/// Total number of transistors in the network.
+pub fn CmosNet.mosfet_count(net: CmosNet) -> u32 { net.mosfets.len().to_u32() }
+
+/// Read the settled `SwitchNodeVal` (bit + drive strength) of `net_id`.
+pub fn CmosNet.net_val(net: CmosNet, net_id: u32) -> SwitchNodeVal fails { SwitchError } {
+    let idx = net_id.to_u64()
+    if idx >= net.vals.len() { fail .InvalidNet(net_id) }
+    net.vals[idx]
+}
+
+/// Read the settled 4-state `LogicBit` of `net_id`.
+pub fn CmosNet.net_bit(net: CmosNet, net_id: u32) -> LogicBit fails { SwitchError } {
+    net.net_val(net_id)?.bit
+}
+
+// Switch conductance: 0 = Open, 1 = Closed, 2 = Unknown (gate is X or Z).
+priv fn switch_state(kind: MosfetKind, gate_bit: LogicBit) -> u8 {
+    match (kind, gate_bit) {
+        (.Nmos, .One) | (.Pmos, .Zero) => 1u8
+        (.Nmos, .Zero) | (.Pmos, .One) => 0u8
+        _ => 2u8
+    }
+}
+
+priv fn relax_channels(
+    base: [SwitchNodeVal],
+    mosfets: [Mosfet],
+    gate_vals: [SwitchNodeVal],
+    treat_unknown_closed: bool,
+) -> Vec<SwitchNodeVal> {
+    let n = base.len()
+    let cur: Vec<SwitchNodeVal> = Vec.with_capacity<SwitchNodeVal>(n)
+    let next: Vec<SwitchNodeVal> = Vec.with_capacity<SwitchNodeVal>(n)
+    for i in 0..n {
+        cur.push(base[i])
+        next.push(base[i])
+    }
+
+    let max_hops = n + 4
+    for _ in 0..max_hops {
+        for i in 0..n { next[i] = base[i] }
+        for mi in 0..mosfets.len() {
+            let m = mosfets[mi]
+            if m.cut { continue }
+            let st = switch_state(m.kind, gate_vals[m.gate.to_u64()].bit)
+            let conducts = st == 1u8 || (treat_unknown_closed && st == 2u8)
+            if conducts {
+                let si = m.src.to_u64()
+                let di = m.drain.to_u64()
+                let vs = cur[si]
+                let vd = cur[di]
+                if vs.strength != .HighZ {
+                    let cs = SwitchNodeVal { bit: vs.bit, strength: min_strength(vs.strength, m.strength) }
+                    next[di] = resolve_drive(next[di], cs)
+                }
+                if vd.strength != .HighZ {
+                    let cd = SwitchNodeVal { bit: vd.bit, strength: min_strength(vd.strength, m.strength) }
+                    next[si] = resolve_drive(next[si], cd)
+                }
+            }
+        }
+        let changed = false
+        for i in 0..n {
+            if next[i] != cur[i] {
+                cur[i] = next[i]
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    cur
+}
+
+/// Settle all switch-level nets to an exact fixed point via Bryant two-extremal relaxation.
+/// Returns the number of outer gate-relaxation iterations executed.
+pub fn CmosNet.settle(mut net: CmosNet, max_iters: u32) -> u32 fails { SwitchError } {
+    let n = net.vals.len()
+    let base: Vec<SwitchNodeVal> = Vec.with_capacity<SwitchNodeVal>(n)
+    for i in 0..n {
+        let combined = resolve_drive(net.base_drivers[i], net.fault_drivers[i])
+        base.push(combined)
+        net.vals[i] = combined
+    }
+
+    let iters: u32 = 0
+    while iters < max_iters {
+        iters += 1
+        let def_v = relax_channels(base, net.mosfets, net.vals, false)
+        let may_v = relax_channels(base, net.mosfets, net.vals, true)
+
+        let changed = false
+        for i in 0..n {
+            let d = def_v[i]
+            let m = may_v[i]
+            let merged = if d == m {
+                d
+            } else {
+                // Extremal worlds disagree (e.g., Z vs 1, or 1 vs X) -> true physical X!
+                let st = if m.strength >= d.strength { m.strength } else { d.strength }
+                SwitchNodeVal { bit: .X, strength: st }
+            }
+            if merged != net.vals[i] {
+                net.vals[i] = merged
+                changed = true
+            }
+        }
+        if !changed {
+            return iters
+        }
+    }
+    fail .ConvergenceLimit
+}
+
+// ============================================================================
+// Real Physical CMOS Gate Builders (100% PMOS + NMOS Transistors)
+// ============================================================================
+
+/// Build a 2-transistor static CMOS inverter (1 PMOS pull-up + 1 NMOS pull-down).
+pub fn build_cmos_not(mut net: CmosNet, a: u32) -> u32 fails { SwitchError } {
+    let y = net.add_net()
+    let _p = net.add_mosfet(.Pmos, a, net.vdd_net(), y, .Strong)?
+    let _n = net.add_mosfet(.Nmos, a, net.gnd_net(), y, .Strong)?
+    y
+}
+
+/// Build a 4-transistor static CMOS 2-input NAND gate (2 parallel PMOS + 2 series NMOS).
+pub fn build_cmos_nand2(mut net: CmosNet, a: u32, b: u32) -> u32 fails { SwitchError } {
+    let y = net.add_net()
+    let mid = net.add_net()
+    let _p0 = net.add_mosfet(.Pmos, a, net.vdd_net(), y, .Strong)?
+    let _p1 = net.add_mosfet(.Pmos, b, net.vdd_net(), y, .Strong)?
+    let _n0 = net.add_mosfet(.Nmos, a, net.gnd_net(), mid, .Strong)?
+    let _n1 = net.add_mosfet(.Nmos, b, mid, y, .Strong)?
+    y
+}
+
+/// Build a 4-transistor static CMOS 2-input NOR gate (2 series PMOS + 2 parallel NMOS).
+pub fn build_cmos_nor2(mut net: CmosNet, a: u32, b: u32) -> u32 fails { SwitchError } {
+    let y = net.add_net()
+    let mid = net.add_net()
+    let _p0 = net.add_mosfet(.Pmos, a, net.vdd_net(), mid, .Strong)?
+    let _p1 = net.add_mosfet(.Pmos, b, mid, y, .Strong)?
+    let _n0 = net.add_mosfet(.Nmos, a, net.gnd_net(), y, .Strong)?
+    let _n1 = net.add_mosfet(.Nmos, b, net.gnd_net(), y, .Strong)?
+    y
+}
+
+/// Build a 12-transistor static complementary CMOS 2-input XOR gate.
+pub fn build_cmos_xor2(mut net: CmosNet, a: u32, b: u32) -> u32 fails { SwitchError } {
+    let na = build_cmos_not(mut net, a)?
+    let nb = build_cmos_not(mut net, b)?
+    let y = net.add_net()
+
+    // Pull-up: (a=0 & nb=0) OR (na=0 & b=0) => a ^ b == 1.
+    let pu0 = net.add_net()
+    let _p0 = net.add_mosfet(.Pmos, a, net.vdd_net(), pu0, .Strong)?
+    let _p1 = net.add_mosfet(.Pmos, nb, pu0, y, .Strong)?
+    let pu1 = net.add_net()
+    let _p2 = net.add_mosfet(.Pmos, na, net.vdd_net(), pu1, .Strong)?
+    let _p3 = net.add_mosfet(.Pmos, b, pu1, y, .Strong)?
+
+    // Pull-down: (a=1 & b=1) OR (na=1 & nb=1) => a ^ b == 0.
+    let pd0 = net.add_net()
+    let _n0 = net.add_mosfet(.Nmos, a, net.gnd_net(), pd0, .Strong)?
+    let _n1 = net.add_mosfet(.Nmos, b, pd0, y, .Strong)?
+    let pd1 = net.add_net()
+    let _n2 = net.add_mosfet(.Nmos, na, net.gnd_net(), pd1, .Strong)?
+    let _n3 = net.add_mosfet(.Nmos, nb, pd1, y, .Strong)?
+    y
+}

@@ -1,0 +1,106 @@
+namespace vein.graph
+
+/// Explicit failure reasons for GraphStore mutations and queries.
+@derive(Copy, Eq, Show)
+pub enum GraphError {
+    CapacityExceeded
+    StaleNode(NodeId)
+    StalePort(PortId)
+    StaleNet(NetId)
+    StalePin(PinId)
+    StaleCell(CellId)
+    AlreadyConnected
+    HierarchyCycle
+    CellCycle
+    NotACellInstance
+    UnknownProtoNode(u32)
+    UnknownProtoPort(u32)
+    DuplicateProtoId(u32)
+    SchemaRejected(vein.schema.ConnectError)
+}
+
+/// Hot per-node geometry and topology record stored in SoA columns.
+@derive(Eq, Show, std.SoA)
+pub struct NodeRecord {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub parent: Option<NodeId>
+    pub kind: vein.schema.NodeKindId
+    pub cell_def: Option<CellId>
+    pub flags: u32
+    pub alive: bool
+}
+
+/// Hot per-port metadata record stored in SoA columns.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct PortRecord {
+    pub owner: NodeId
+    pub spec: vein.schema.PortSpecId
+    pub dir: vein.schema.PortDir
+    pub node_slot: u32
+    pub alive: bool
+}
+
+/// Hot per-net metadata record stored in SoA columns.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct NetRecord {
+    pub flags: u32
+    pub alive: bool
+}
+
+/// Hot per-pin incidence record joining one Port and one Net with O(1) back-slots.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct PinRecord {
+    pub port: PortId
+    pub net: NetId
+    pub port_slot: u32
+    pub net_slot: u32
+    pub alive: bool
+}
+
+/// Prototype node inside a reusable VLSI `CellDef`.
+@derive(Copy, Eq, Show)
+pub struct ProtoNode {
+    pub local_id: u32
+    pub kind: vein.schema.NodeKindId
+    pub bounds: Aabb64
+    pub default_val: u64
+    pub child_cell: Option<CellId>
+}
+
+/// Prototype port attached to a prototype node inside a `CellDef`.
+@derive(Copy, Eq, Show)
+pub struct ProtoPort {
+    pub local_id: u32
+    pub owner_local_node: u32
+    pub spec: vein.schema.PortSpecId
+    pub dir: vein.schema.PortDir
+}
+
+/// Prototype internal net joining prototype ports inside a `CellDef`.
+@derive(Eq, Show)
+pub struct ProtoNet {
+    pub local_id: u32
+    pub pin_ports: Vec<u32>
+}
+
+/// Reusable hierarchical subgraph definition (prototype DAG node).
+pub struct CellDef {
+    priv name: str
+    priv bounds: Aabb64
+    priv proto_nodes: Vec<ProtoNode>
+    priv proto_ports: Vec<ProtoPort>
+    priv proto_nets: Vec<ProtoNet>
+    priv alive: bool
+    priv rev: u32
+}
+
+/// Key addressing a sparse copy-on-write property override on a single cell instance.
+@derive(Copy, Eq, Hash, Show)
+pub struct OverrideKey {
+    pub instance: NodeId
+    pub local_node_id: u32
+    pub prop_id: u32
+}

@@ -1,0 +1,148 @@
+namespace vein.abi_core
+
+// Failure-first and end-to-end boundary tests for the slim production vein_abi_core package.
+
+priv fn default_query_hdr(cx: f64, cy: f64, zoom: f64, vw: f32, vh: f32) -> VeinFrameHdr {
+    VeinFrameHdr {
+        abi_version: VEIN_ABI_VERSION,
+        status: VEIN_OK,
+        flags: 0u32,
+        scale_bucket: 0u32,
+        frame_seq: 0u64,
+        graph_epoch: 0u64,
+        cx,
+        cy,
+        zoom,
+        vw,
+        vh,
+        dpr: 1.0f32,
+        time_s: 0.0f32,
+        node_count: 0u32,
+        edge_count: 0u32,
+        bus_count: 0u32,
+        label_count: 0u32,
+        total_logical_nodes: 0u32,
+        hover_key: 0u32,
+        selected_key: 0u32,
+        reserved: 0u32,
+    }
+}
+
+priv fn zero_node_instance() -> NodeInstance {
+    NodeInstance {
+        x: 0.0f32,
+        y: 0.0f32,
+        w: 0.0f32,
+        h: 0.0f32,
+        z_elevation: 0.0f32,
+        tilt_x: 0.0f32,
+        tilt_y: 0.0f32,
+        corner_radius: 0.0f32,
+        fill_rgba: 0u32,
+        border_rgba: 0u32,
+        flags: 0u32,
+        lod_alpha: 0.0f32,
+        node_key: 0u32,
+    }
+}
+
+test "abi_core handshake version layout hash and status text" {
+    assert vein_abi_version() == VEIN_ABI_VERSION
+    assert std.mem.size_of<VeinFrameHdr>() == 104u64
+    assert std.mem.align_of<VeinFrameHdr>() == 8u64
+    assert std.mem.size_of<NodeInstance>() == 52u64
+    // Must match full vein_abi v2 layout hash bit-for-bit.
+    assert vein_layout_hash() == 0x09DF_0D40_09B6_718Bu64
+
+    let buf: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0u64..64u64 { buf.push(0u8) }
+    let len = vein_status_text(VEIN_E_ROUTE_BLOCKED_START, mut buf.items.slice_mut(0u64, 64u64))
+    let txt = std.text.from_utf8_slice(buf.view_of()[0u64..len.to_u64()])?
+    assert txt == "route_blocked_start"
+}
+
+test "abi_core 1m lod cut fail-closed errors and bounded output" {
+    let hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    let small: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(4u64)
+    for _ in 0u64..4u64 { small.push(zero_node_instance()) }
+
+    assert vein_lod_cut_1m(0u64, mut hdr, 48.0f32, 24.0f32, 16u32, mut small.items.slice_mut(0u64, 4u64)) == VEIN_E_HANDLE
+    assert vein_lod_1m_destroy(0u64) == VEIN_E_HANDLE
+    assert vein_lod_1m_cluster_count(0u64) == 0u32
+
+    let h = vein_lod_1m_create()
+    assert h != 0u64
+    assert vein_lod_1m_cluster_count(h) == 69_905u32
+
+    // Bad version rejected cleanly.
+    let bad_hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    bad_hdr.abi_version = 0xDEADu32
+    assert vein_lod_cut_1m(h, mut bad_hdr, 48.0f32, 24.0f32, 64u32, mut small.items.slice_mut(0u64, 4u64)) == VEIN_E_VERSION
+
+    // Undersized buffer reports VEIN_E_CAPACITY + TRUNCATED flag.
+    let trunc_hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    assert vein_lod_cut_1m(h, mut trunc_hdr, 48.0f32, 24.0f32, 512u32, mut small.items.slice_mut(0u64, 4u64)) == VEIN_E_CAPACITY
+    assert (trunc_hdr.flags & FRAME_FLAG_TRUNCATED) != 0u32
+    assert trunc_hdr.node_count > 4u32
+
+    // Properly sized host arena succeeds.
+    let cap: u64 = 512u64
+    let nodes: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(cap)
+    for _ in 0u64..cap { nodes.push(zero_node_instance()) }
+    let ok_hdr = default_query_hdr(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    assert vein_lod_cut_1m(h, mut ok_hdr, 48.0f32, 24.0f32, 512u32, mut nodes.items.slice_mut(0u64, cap)) == VEIN_OK
+    assert ok_hdr.total_logical_nodes == 1_048_576u32
+    assert ok_hdr.node_count > 0u32 && ok_hdr.node_count <= 512u32
+
+    assert vein_lod_1m_destroy(h) == VEIN_OK
+    assert vein_lod_1m_destroy(h) == VEIN_E_HANDLE
+}
+
+test "abi_core layered layout and strict zero-collision routing" {
+    let ws: Vec<f32> = [100.0f32, 100.0f32, 100.0f32, 100.0f32]
+    let hs: Vec<f32> = [40.0f32, 40.0f32, 40.0f32, 40.0f32]
+    let src: Vec<u32> = [0u32, 1u32]
+    let dst: Vec<u32> = [3u32, 2u32]
+    let ox: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let oy: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    let crossings = vein_layout_layered(
+        ws.view_of(),
+        hs.view_of(),
+        src.view_of(),
+        dst.view_of(),
+        24.0f32,
+        48.0f32,
+        8u32,
+        mut ox.items.slice_mut(0u64, 4u64),
+        mut oy.items.slice_mut(0u64, 4u64),
+    )
+    assert crossings == 0i32
+    assert oy[3] > oy[0] && oy[2] > oy[1]
+
+    let obs: Vec<f32> = [80.0f32, 0.0f32, 120.0f32, 100.0f32]
+    let rxs: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    let rys: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    for _ in 0u64..64u64 { rxs.push(0.0f32); rys.push(0.0f32) }
+
+    assert vein_route_strict(
+        100.0f32, 50.0f32, 0u32,
+        200.0f32, 50.0f32, 1u32,
+        16.0f32, 4.0f32,
+        obs.view_of(),
+        mut rxs.items.slice_mut(0u64, 64u64),
+        mut rys.items.slice_mut(0u64, 64u64),
+    ) == VEIN_E_ROUTE_BLOCKED_START
+
+    let pts = vein_route_strict(
+        0.0f32, 50.0f32, 0u32,
+        200.0f32, 50.0f32, 1u32,
+        16.0f32, 4.0f32,
+        obs.view_of(),
+        mut rxs.items.slice_mut(0u64, 64u64),
+        mut rys.items.slice_mut(0u64, 64u64),
+    )
+    assert pts >= 4i32
+    assert rxs[0] == 0.0f32 && rys[0] == 50.0f32
+    assert rxs[(pts - 1i32).to_u64()] == 200.0f32 && rys[(pts - 1i32).to_u64()] == 50.0f32
+}

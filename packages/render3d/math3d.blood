@@ -1,0 +1,499 @@
+namespace vein.render3d
+
+// Pure-Blood 3D math, column-major Mat4, floating-origin OrbitCamera3D, and analytical ray picking.
+// Zero unsafe, zero heap allocations on all hot paths.
+
+/// 3D single-precision vector.
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// 3D double-precision world coordinate for jitter-free floating-origin cameras.
+@derive(Copy, Eq, Show)
+pub struct Vec3d {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Column-major 4x4 transformation matrix (OpenGL / WebGL2 memory layout: col c at 4*c + r).
+@derive(Copy, Eq, Show)
+pub struct Mat4 {
+    pub m0: f32
+    pub m1: f32
+    pub m2: f32
+    pub m3: f32
+    pub m4: f32
+    pub m5: f32
+    pub m6: f32
+    pub m7: f32
+    pub m8: f32
+    pub m9: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m13: f32
+    pub m14: f32
+    pub m15: f32
+}
+
+/// 3D ray with origin and unit direction.
+@derive(Copy, Eq, Show)
+pub struct Ray3 {
+    pub origin: Vec3
+    pub dir: Vec3
+}
+
+/// Smooth floating-origin orbital camera (`f64` target -> camera-local `f32` matrices).
+@derive(Copy, Eq, Show)
+pub struct OrbitCamera3D {
+    pub target_x: f64
+    pub target_y: f64
+    pub target_z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+    pub fov_y_rad: f32
+    pub aspect: f32
+    pub near: f32
+    pub far: f32
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.len_sq(v: Vec3) -> f32 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+pub fn Vec3.len(v: Vec3) -> f32 {
+    std.f32.sqrt(v.len_sq())
+}
+
+pub fn Vec3.normalize(v: Vec3) -> Vec3 {
+    let l = v.len()
+    if l > 1.0e-8f32 {
+        let inv = 1.0f32 / l
+        Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+    } else {
+        Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+    }
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+    }
+}
+
+pub fn Vec3d.new(x: f64, y: f64, z: f64) -> Vec3d {
+    Vec3d { x, y, z }
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 0.0f32,
+        m4: 0.0f32, m5: 1.0f32, m6: 0.0f32, m7: 0.0f32,
+        m8: 0.0f32, m9: 0.0f32, m10: 1.0f32, m11: 0.0f32,
+        m12: 0.0f32, m13: 0.0f32, m14: 0.0f32, m15: 1.0f32,
+    }
+}
+
+pub fn Mat4.translate(tx: f32, ty: f32, tz: f32) -> Mat4 {
+    Mat4 {
+        m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 0.0f32,
+        m4: 0.0f32, m5: 1.0f32, m6: 0.0f32, m7: 0.0f32,
+        m8: 0.0f32, m9: 0.0f32, m10: 1.0f32, m11: 0.0f32,
+        m12: tx, m13: ty, m14: tz, m15: 1.0f32,
+    }
+}
+
+pub fn Mat4.scale(sx: f32, sy: f32, sz: f32) -> Mat4 {
+    Mat4 {
+        m0: sx, m1: 0.0f32, m2: 0.0f32, m3: 0.0f32,
+        m4: 0.0f32, m5: sy, m6: 0.0f32, m7: 0.0f32,
+        m8: 0.0f32, m9: 0.0f32, m10: sz, m11: 0.0f32,
+        m12: 0.0f32, m13: 0.0f32, m14: 0.0f32, m15: 1.0f32,
+    }
+}
+
+/// Euler XYZ rotation (`Rz * Ry * Rx` applied in right-handed coordinates).
+pub fn Mat4.rotate_xyz(rx: f32, ry: f32, rz: f32) -> Mat4 {
+    let sx = std.f32.sin(rx)
+    let cx = std.f32.cos(rx)
+    let sy = std.f32.sin(ry)
+    let cy = std.f32.cos(ry)
+    let sz = std.f32.sin(rz)
+    let cz = std.f32.cos(rz)
+
+    Mat4 {
+        m0: cy * cz,
+        m1: cy * sz,
+        m2: -sy,
+        m3: 0.0f32,
+        m4: sx * sy * cz - cx * sz,
+        m5: sx * sy * sz + cx * cz,
+        m6: sx * cy,
+        m7: 0.0f32,
+        m8: cx * sy * cz + sx * sz,
+        m9: cx * sy * sz - sx * cz,
+        m10: cx * cy,
+        m11: 0.0f32,
+        m12: 0.0f32,
+        m13: 0.0f32,
+        m14: 0.0f32,
+        m15: 1.0f32,
+    }
+}
+
+/// Column-major matrix product `a * b`.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        m0: a.m0 * b.m0 + a.m4 * b.m1 + a.m8 * b.m2 + a.m12 * b.m3,
+        m1: a.m1 * b.m0 + a.m5 * b.m1 + a.m9 * b.m2 + a.m13 * b.m3,
+        m2: a.m2 * b.m0 + a.m6 * b.m1 + a.m10 * b.m2 + a.m14 * b.m3,
+        m3: a.m3 * b.m0 + a.m7 * b.m1 + a.m11 * b.m2 + a.m15 * b.m3,
+
+        m4: a.m0 * b.m4 + a.m4 * b.m5 + a.m8 * b.m6 + a.m12 * b.m7,
+        m5: a.m1 * b.m4 + a.m5 * b.m5 + a.m9 * b.m6 + a.m13 * b.m7,
+        m6: a.m2 * b.m4 + a.m6 * b.m5 + a.m10 * b.m6 + a.m14 * b.m7,
+        m7: a.m3 * b.m4 + a.m7 * b.m5 + a.m11 * b.m6 + a.m15 * b.m7,
+
+        m8: a.m0 * b.m8 + a.m4 * b.m9 + a.m8 * b.m10 + a.m12 * b.m11,
+        m9: a.m1 * b.m8 + a.m5 * b.m9 + a.m9 * b.m10 + a.m13 * b.m11,
+        m10: a.m2 * b.m8 + a.m6 * b.m9 + a.m10 * b.m10 + a.m14 * b.m11,
+        m11: a.m3 * b.m8 + a.m7 * b.m9 + a.m11 * b.m10 + a.m15 * b.m11,
+
+        m12: a.m0 * b.m12 + a.m4 * b.m13 + a.m8 * b.m14 + a.m12 * b.m15,
+        m13: a.m1 * b.m12 + a.m5 * b.m13 + a.m9 * b.m14 + a.m13 * b.m15,
+        m14: a.m2 * b.m12 + a.m6 * b.m13 + a.m10 * b.m14 + a.m14 * b.m15,
+        m15: a.m3 * b.m12 + a.m7 * b.m13 + a.m11 * b.m14 + a.m15 * b.m15,
+    }
+}
+
+/// Standard OpenGL / WebGL2 right-handed perspective projection (`z in [-1, 1]`).
+pub fn Mat4.perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let nf = 1.0f32 / (near - far)
+    Mat4 {
+        m0: f / aspect, m1: 0.0f32, m2: 0.0f32, m3: 0.0f32,
+        m4: 0.0f32, m5: f, m6: 0.0f32, m7: 0.0f32,
+        m8: 0.0f32, m9: 0.0f32, m10: (far + near) * nf, m11: -1.0f32,
+        m12: 0.0f32, m13: 0.0f32, m14: 2.0f32 * far * near * nf, m15: 0.0f32,
+    }
+}
+
+/// Reversed-Z right-handed perspective projection (`near -> 1`, `far -> 0`, WebGPU / `clip_control` depth).
+pub fn Mat4.perspective_rev_z(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let fn_inv = 1.0f32 / (far - near)
+    Mat4 {
+        m0: f / aspect, m1: 0.0f32, m2: 0.0f32, m3: 0.0f32,
+        m4: 0.0f32, m5: f, m6: 0.0f32, m7: 0.0f32,
+        m8: 0.0f32, m9: 0.0f32, m10: near * fn_inv, m11: -1.0f32,
+        m12: 0.0f32, m13: 0.0f32, m14: far * near * fn_inv, m15: 0.0f32,
+    }
+}
+
+/// Right-handed camera view matrix looking from `eye` toward `target` with hint `up`.
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let z = eye.sub(target).normalize()
+    let x_raw = up.cross(z)
+    let x = if x_raw.len_sq() > 1.0e-8f32 {
+        x_raw.normalize()
+    } else {
+        Vec3.new(1.0f32, 0.0f32, 0.0f32).cross(z).normalize()
+    }
+    let y = z.cross(x)
+
+    Mat4 {
+        m0: x.x, m1: y.x, m2: z.x, m3: 0.0f32,
+        m4: x.y, m5: y.y, m6: z.y, m7: 0.0f32,
+        m8: x.z, m9: y.z, m10: z.z, m11: 0.0f32,
+        m12: -x.dot(eye), m13: -y.dot(eye), m14: -z.dot(eye), m15: 1.0f32,
+    }
+}
+
+/// Exact cofactor 4x4 matrix inverse (returns `.None` if singular).
+pub fn Mat4.invert(m: Mat4) -> Option<Mat4> {
+    let b00 = m.m0 * m.m5 - m.m1 * m.m4
+    let b01 = m.m0 * m.m6 - m.m2 * m.m4
+    let b02 = m.m0 * m.m7 - m.m3 * m.m4
+    let b03 = m.m1 * m.m6 - m.m2 * m.m5
+    let b04 = m.m1 * m.m7 - m.m3 * m.m5
+    let b05 = m.m2 * m.m7 - m.m3 * m.m6
+    let b06 = m.m8 * m.m13 - m.m9 * m.m12
+    let b07 = m.m8 * m.m14 - m.m10 * m.m12
+    let b08 = m.m8 * m.m15 - m.m11 * m.m12
+    let b09 = m.m9 * m.m14 - m.m10 * m.m13
+    let b10 = m.m9 * m.m15 - m.m11 * m.m13
+    let b11 = m.m10 * m.m15 - m.m11 * m.m14
+
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+    if det.abs() < 1.0e-12f32 || !std.f32.is_finite(det) {
+        return .None
+    }
+    let inv = 1.0f32 / det
+    .Some(Mat4 {
+        m0: (m.m5 * b11 - m.m6 * b10 + m.m7 * b09) * inv,
+        m1: (m.m2 * b10 - m.m1 * b11 - m.m3 * b09) * inv,
+        m2: (m.m13 * b05 - m.m14 * b04 + m.m15 * b03) * inv,
+        m3: (m.m10 * b04 - m.m9 * b05 - m.m11 * b03) * inv,
+        m4: (m.m6 * b08 - m.m4 * b11 - m.m7 * b07) * inv,
+        m5: (m.m0 * b11 - m.m2 * b08 + m.m3 * b07) * inv,
+        m6: (m.m14 * b02 - m.m12 * b05 - m.m15 * b01) * inv,
+        m7: (m.m8 * b05 - m.m10 * b02 + m.m11 * b01) * inv,
+        m8: (m.m4 * b10 - m.m5 * b08 + m.m7 * b06) * inv,
+        m9: (m.m1 * b08 - m.m0 * b10 - m.m3 * b06) * inv,
+        m10: (m.m12 * b04 - m.m13 * b02 + m.m15 * b00) * inv,
+        m11: (m.m9 * b02 - m.m8 * b04 - m.m11 * b00) * inv,
+        m12: (m.m5 * b07 - m.m4 * b09 - m.m6 * b06) * inv,
+        m13: (m.m0 * b09 - m.m1 * b07 + m.m2 * b06) * inv,
+        m14: (m.m13 * b01 - m.m12 * b03 - m.m14 * b00) * inv,
+        m15: (m.m8 * b03 - m.m9 * b01 + m.m10 * b00) * inv,
+    })
+}
+
+/// Transform a 3D point `(x, y, z, 1)` with perspective divide.
+pub fn Mat4.transform_point(m: Mat4, p: Vec3) -> Vec3 {
+    let x = m.m0 * p.x + m.m4 * p.y + m.m8 * p.z + m.m12
+    let y = m.m1 * p.x + m.m5 * p.y + m.m9 * p.z + m.m13
+    let z = m.m2 * p.x + m.m6 * p.y + m.m10 * p.z + m.m14
+    let w = m.m3 * p.x + m.m7 * p.y + m.m11 * p.z + m.m15
+    if w.abs() > 1.0e-8f32 {
+        let inv = 1.0f32 / w
+        Vec3 { x: x * inv, y: y * inv, z: z * inv }
+    } else {
+        Vec3 { x, y, z }
+    }
+}
+
+/// Write 16 column-major floats into `out[offset..offset + 16]`.
+pub fn Mat4.write_into(m: Mat4, mut out: [f32], offset: u64) -> bool {
+    if offset + 16u64 > out.len() {
+        return false
+    }
+    out[offset] = m.m0
+    out[offset + 1u64] = m.m1
+    out[offset + 2u64] = m.m2
+    out[offset + 3u64] = m.m3
+    out[offset + 4u64] = m.m4
+    out[offset + 5u64] = m.m5
+    out[offset + 6u64] = m.m6
+    out[offset + 7u64] = m.m7
+    out[offset + 8u64] = m.m8
+    out[offset + 9u64] = m.m9
+    out[offset + 10u64] = m.m10
+    out[offset + 11u64] = m.m11
+    out[offset + 12u64] = m.m12
+    out[offset + 13u64] = m.m13
+    out[offset + 14u64] = m.m14
+    out[offset + 15u64] = m.m15
+    true
+}
+
+priv fn finite_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn finite_f64(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { fallback }
+}
+
+pub fn OrbitCamera3D.new(
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> OrbitCamera3D {
+    let near_c = std.f32.max(1.0e-4f32, finite_f32(near, 0.1f32))
+    let far_c = std.f32.max(near_c + 0.01f32, finite_f32(far, near_c + 100.0f32))
+    OrbitCamera3D {
+        target_x: finite_f64(target_x, 0.0),
+        target_y: finite_f64(target_y, 0.0),
+        target_z: finite_f64(target_z, 0.0),
+        yaw: finite_f32(yaw, 0.0f32),
+        pitch: std.f32.clamp(finite_f32(pitch, 0.0f32), -1.55f32, 1.55f32),
+        distance: std.f32.max(0.01f32, finite_f32(distance, 5.0f32)),
+        fov_y_rad: std.f32.clamp(finite_f32(fov_y_rad, 0.7853982f32), 0.05f32, 2.8f32),
+        aspect: std.f32.max(0.05f32, finite_f32(aspect, 1.0f32)),
+        near: near_c,
+        far: far_c,
+    }
+}
+
+/// Camera eye offset relative to the floating-origin `f64` target (exact `f32` precision!).
+pub fn OrbitCamera3D.eye_local(cam: OrbitCamera3D) -> Vec3 {
+    let cp = std.f32.cos(cam.pitch)
+    let sp = std.f32.sin(cam.pitch)
+    let cy = std.f32.cos(cam.yaw)
+    let sy = std.f32.sin(cam.yaw)
+    Vec3 {
+        x: cam.distance * cp * sy,
+        y: cam.distance * sp,
+        z: cam.distance * cp * cy,
+    }
+}
+
+/// World-space eye position computed in `f64` from the floating-origin target.
+pub fn OrbitCamera3D.eye_world_f64(cam: OrbitCamera3D) -> Vec3d {
+    let loc = cam.eye_local()
+    Vec3d {
+        x: cam.target_x + loc.x.to_f64(),
+        y: cam.target_y + loc.y.to_f64(),
+        z: cam.target_z + loc.z.to_f64(),
+    }
+}
+
+/// Floating-origin camera-local view matrix (target sits at `(0, 0, 0)` for zero jitter).
+pub fn OrbitCamera3D.view_local(cam: OrbitCamera3D) -> Mat4 {
+    Mat4.look_at(cam.eye_local(), Vec3.zero(), Vec3.new(0.0f32, 1.0f32, 0.0f32))
+}
+
+/// Standard world-space view matrix (centered around `(target_x, target_y, target_z)`).
+pub fn OrbitCamera3D.view_world(cam: OrbitCamera3D) -> Mat4 {
+    let tgt = Vec3.new(cam.target_x.to_f32(), cam.target_y.to_f32(), cam.target_z.to_f32())
+    let eye = tgt.add(cam.eye_local())
+    Mat4.look_at(eye, tgt, Vec3.new(0.0f32, 1.0f32, 0.0f32))
+}
+
+pub fn OrbitCamera3D.proj(cam: OrbitCamera3D) -> Mat4 {
+    Mat4.perspective(cam.fov_y_rad, cam.aspect, cam.near, cam.far)
+}
+
+pub fn OrbitCamera3D.proj_rev_z(cam: OrbitCamera3D) -> Mat4 {
+    Mat4.perspective_rev_z(cam.fov_y_rad, cam.aspect, cam.near, cam.far)
+}
+
+pub fn OrbitCamera3D.view_proj_local(cam: OrbitCamera3D) -> Mat4 {
+    cam.proj().mul(cam.view_local())
+}
+
+pub fn OrbitCamera3D.view_proj_world(cam: OrbitCamera3D) -> Mat4 {
+    cam.proj().mul(cam.view_world())
+}
+
+/// Construct a world-space picking ray through normalized device coordinates `(ndc_x, ndc_y) in [-1, 1]`.
+pub fn OrbitCamera3D.screen_ray_world(cam: OrbitCamera3D, ndc_x: f32, ndc_y: f32) -> Option<Ray3> {
+    let .Some(inv_vp) = cam.view_proj_world().invert() else { return .None }
+    let p_near = inv_vp.transform_point(Vec3.new(ndc_x, ndc_y, -1.0f32))
+    let p_far = inv_vp.transform_point(Vec3.new(ndc_x, ndc_y, 1.0f32))
+    let d = p_far.sub(p_near)
+    if d.len_sq() < 1.0e-12f32 {
+        return .None
+    }
+    .Some(Ray3 { origin: p_near, dir: d.normalize() })
+}
+
+/// Analytical intersection of `ray` with horizontal plane `y = plane_y` (`t >= 0`).
+pub fn ray_plane_y(ray: Ray3, plane_y: f32) -> Option<Vec3> {
+    if ray.dir.y.abs() < 1.0e-7f32 {
+        return .None
+    }
+    let t = (plane_y - ray.origin.y) / ray.dir.y
+    if t < 0.0f32 || !std.f32.is_finite(t) {
+        return .None
+    }
+    .Some(ray.origin.add(ray.dir.scale(t)))
+}
+
+/// Analytical intersection of `ray` with vertical plane `z = plane_z` (`t >= 0`).
+pub fn ray_plane_z(ray: Ray3, plane_z: f32) -> Option<Vec3> {
+    if ray.dir.z.abs() < 1.0e-7f32 {
+        return .None
+    }
+    let t = (plane_z - ray.origin.z) / ray.dir.z
+    if t < 0.0f32 || !std.f32.is_finite(t) {
+        return .None
+    }
+    .Some(ray.origin.add(ray.dir.scale(t)))
+}
+
+/// Analytical slab-method ray–AABB intersection returning closest non-negative hit distance `t`.
+pub fn ray_aabb(ray: Ray3, min_p: Vec3, max_p: Vec3) -> Option<f32> {
+    let tmin: f32 = 0.0f32
+    let tmax: f32 = 1.0e30f32
+
+    // X slab
+    if ray.dir.x.abs() < 1.0e-8f32 {
+        if ray.origin.x < min_p.x || ray.origin.x > max_p.x { return .None }
+    } else {
+        let inv = 1.0f32 / ray.dir.x
+        let t1 = (min_p.x - ray.origin.x) * inv
+        let t2 = (max_p.x - ray.origin.x) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    // Y slab
+    if ray.dir.y.abs() < 1.0e-8f32 {
+        if ray.origin.y < min_p.y || ray.origin.y > max_p.y { return .None }
+    } else {
+        let inv = 1.0f32 / ray.dir.y
+        let t1 = (min_p.y - ray.origin.y) * inv
+        let t2 = (max_p.y - ray.origin.y) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    // Z slab
+    if ray.dir.z.abs() < 1.0e-8f32 {
+        if ray.origin.z < min_p.z || ray.origin.z > max_p.z { return .None }
+    } else {
+        let inv = 1.0f32 / ray.dir.z
+        let t1 = (min_p.z - ray.origin.z) * inv
+        let t2 = (max_p.z - ray.origin.z) * inv
+        tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+        tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    }
+
+    if tmax >= tmin && tmax >= 0.0f32 {
+        .Some(tmin)
+    } else {
+        .None
+    }
+}

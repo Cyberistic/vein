@@ -1,0 +1,148 @@
+/// Vein — Riemann Hypothesis 175,557-Node Full-Graph Performance Showcase.
+/// Opens zoomed all the way out with all 175,557 real Lean 4 modules & 909,821 import edges live on screen,
+/// dives 40x straight into Main.riemannHypothesis (d203), and traverses theorem cards node-by-node with every input wired.
+/// Stage coordinates: 960 x 540 points (Retina2x -> 1920 x 1080 px @ 30 fps, 8.0 s).
+namespace bloodshot.riemann_perf
+
+priv const DURATION_MS: u64 = 8000
+
+priv const INK_WHITE: ui.Color = ui.Color.srgb(245u8, 247u8, 252u8, 1.0)
+priv const INK_CYAN: ui.Color = ui.Color.srgb(103u8, 232u8, 249u8, 1.0)
+priv const INK_GOLD: ui.Color = ui.Color.srgb(252u8, 211u8, 77u8, 1.0)
+priv const GLASS_TINT: ui.Color = ui.Color.srgb(10u8, 15u8, 26u8, 0.86)
+
+priv fn smooth01(x: f32) -> f32 {
+    let u = ui.clamp01(x)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn window_alpha(t: f32, start: f32, end: f32, fade: f32) -> f32 {
+    if t < start || t >= end { return 0.0 }
+    let a_in = smooth01((t - start) / fade)
+    let a_out = smooth01((end - t) / fade)
+    if a_in < a_out { a_in } else { a_out }
+}
+
+priv struct RiemannRig {
+    pub plate: bloodshot.VideoPlate
+}
+
+priv fn draw_editorial_pill(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    title: str,
+    metric: str,
+    metric_col: ui.Color,
+    alpha: f32,
+) {
+    if alpha <= 0.01 { return }
+    let title_st = bloodshot.TypeStyle.new(17.5, ui.FACE_SEMIBOLD, INK_WHITE).tracking(-0.01)
+    let metric_st = bloodshot.TypeStyle.new(10.5, ui.FACE_MEDIUM, metric_col).tracking(0.06)
+    let tw = title_st.width(title)
+    let mw = metric_st.width(metric)
+    let pad_x = 18.0
+    let gap = 14.0
+    let pill_w = pad_x * 2.0 + tw + gap + mw
+    let pill_h = 38.0
+    let ch = stage.canvas.h
+    let x = 28.0
+    let y = ch - 24.0 - pill_h
+    let rect = ui.Rect.new(x, y, pill_w, pill_h)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        opacity: alpha
+        ty: (1.0 - alpha) * 8.0
+    })
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", rect, bloodshot.PanelSpec {
+        radius: 19.0, fill: ui.Color.srgb(6u8, 9u8, 15u8, 0.80)
+    })
+    stage.surface(rect, bloodshot.gpu.Surface.glass(19.0).tinted(GLASS_TINT).rimmed(1.2), 0.94)
+    stage.type_line(mut v, "${key}_t", title, x + pad_x, y + 9.0, title_st)
+    stage.type_line(mut v, "${key}_m", metric, x + pad_x + tw + gap, y + 13.5, metric_st)
+    stage.layer_end(v)
+}
+
+impl bloodshot.Painter for RiemannRig {
+    fn draw(r: RiemannRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        let vid_s = if t < 7.95 { t } else { 7.95 }
+        let vid_ns = (vid_s * 1000.0).to_u64() * 1000000u64
+
+        v.stack("riemann_perf", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.04, bloom_threshold: 1.22, bloom_intensity: 0.065
+                bloom_radius_px: 18.0, vignette: 0.16
+            })
+            let fade_in = smooth01(t / 0.25)
+            let fade_out = smooth01((8.0 - t) / 0.25)
+            let vid_a = if fade_in < fade_out { fade_in } else { fade_out }
+            stage.video(r.plate, vid_ns, ui.Rect.new(0.0, 0.0, stage.canvas.w, stage.canvas.h), vid_a)
+
+            // Phase 1 pill: full 175,557-node / 909,821-edge live overview + 40x dive-in
+            let a1 = window_alpha(t, 0.15, 3.05, 0.28)
+            draw_editorial_pill(
+                mut v, mut stage, "ov",
+                "175,557 nodes live. Zero lag.",
+                "909,821 LEAN 4 IMPORT EDGES · FULL PROOF GRAPH",
+                INK_CYAN, a1,
+            )
+
+            // Phase 2 pill: zoomed-in Lean 4 theorem cards & rapid node-by-node input traversal
+            let a2 = window_alpha(t, 3.15, 7.85, 0.30)
+            draw_editorial_pill(
+                mut v, mut stage, "cu",
+                "Every node. Every input wired.",
+                "MAIN.RIEMANNHYPOTHESIS · DEPTH 0→203 · VEIN ENGINE",
+                INK_GOLD, a2,
+            )
+        }
+    }
+}
+
+priv fn build_audio() -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let track = audio.sfx.Track.new(bloodshot.ms(DURATION_MS), 48000u32)
+    track.add_harmonic_tick(0.20, 330.0, -0.20, -20.0)
+    track.add_anticipation_riser(1.85, 0.55, -21.0)
+    track.add_harmonic_tick(3.30, 528.0, 0.0, -15.0)
+    track.add_harmonic_tick(4.00, 440.0, 0.18, -20.0)
+    let path = "target/riemann_perf.wav"
+    bloodshot.write_wav_i16(path, track.master_clean(-23.0, -3.0))?
+    path
+}
+
+priv fn build_scene(plate: bloodshot.VideoPlate) -> bloodshot.Scene<RiemannRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Overview175K")
+    seq.seek(bloodshot.ms(1850))
+    let _ = seq.beat("Dive40x")
+    seq.seek(bloodshot.ms(3300))
+    let _ = seq.beat("ApexCards")
+    seq.seek(bloodshot.ms(3950))
+    let _ = seq.beat("NodeTraversal")
+    seq.seek(bloodshot.ms(DURATION_MS))
+
+    let wav_path = build_audio()?
+    bloodshot.Scene<RiemannRig> {
+        title: "Vein — Riemann Hypothesis 175,557 Nodes"
+        duration_ns: bloodshot.ms(DURATION_MS)
+        rig: RiemannRig { plate }
+        geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let s1 = bloodshot.VideoSource.open("/private/tmp/vein-bloodshot-plates/p01_riemann.mp4")?
+            defer s1.close()
+            let scene = build_scene(s1.plate())?
+            bloodshot.run_cli(scene)
+        } catch {
+            e => { std.sys.Stdio.eprintln("Riemann Perf: ${e.detail}"); 1u8 }
+        }
+    }
+}

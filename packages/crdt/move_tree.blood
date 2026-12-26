@@ -1,0 +1,254 @@
+// Kleppmann Cycle-Free Move-Tree CRDT (IEEE TPDS 2022).
+// "A Highly-Available Move Operation for Replicated Trees"
+
+/// Distinguished root node ID; the root never has a parent.
+pub const ROOT: u32 = 0u32
+
+/// Distinguished trash sentinel ID for Kleppmann/Loro delete-as-move semantics.
+/// Moving a node to `TRASH` logically deletes its subtree without losing concurrent descendant moves.
+pub const TRASH: u32 = std.u32.MAX
+
+/// A replicated tree move operation placing `child` under `new_parent` with metadata `meta`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MoveOp {
+    pub ts: Hlc
+    pub child: u32
+    pub new_parent: u32
+    pub meta: u64
+}
+
+/// Construct a MoveOp.
+pub fn MoveOp.new(ts: Hlc, child: u32, new_parent: u32, meta: u64) -> MoveOp {
+    MoveOp { ts, child, new_parent, meta }
+}
+
+/// Construct a delete-as-move operation moving `child` under the `TRASH` sentinel.
+pub fn MoveOp.delete(ts: Hlc, child: u32, meta: u64) -> MoveOp {
+    MoveOp { ts, child, new_parent: TRASH, meta }
+}
+
+/// Strict total order on MoveOps: HLC timestamp first, then deterministic tie-breakers.
+pub fn compare_move_op(a: MoveOp, b: MoveOp) -> Ordering {
+    let ts_ord = compare_hlc(a.ts, b.ts)
+    if ts_ord != .Equal {
+        return ts_ord
+    }
+    let c_ord = std.Ord.cmp(a.child, b.child)
+    if c_ord != .Equal {
+        return c_ord
+    }
+    let p_ord = std.Ord.cmp(a.new_parent, b.new_parent)
+    if p_ord != .Equal {
+        return p_ord
+    }
+    std.Ord.cmp(a.meta, b.meta)
+}
+
+/// Stored parent link and metadata for a node in the materialized tree.
+@derive(Copy, Eq, Show)
+pub struct TreeEntry {
+    pub parent: u32
+    pub meta: u64
+}
+
+/// Timestamp-ordered log entry storing the operation, prior parent state for undo, and safety flag.
+@derive(Copy, Eq, Show)
+pub struct LogMoveOp {
+    pub op: MoveOp
+    pub old_entry: Option<TreeEntry>
+    pub effective: bool
+}
+
+/// Kleppmann cycle-free Move-Tree CRDT state.
+pub struct MoveTree {
+    priv parents: Map<u32, TreeEntry>
+    priv log: Vec<LogMoveOp>
+}
+
+/// Create an empty MoveTree.
+pub fn MoveTree.new() -> MoveTree {
+    MoveTree { parents: Map.new(), log: [] }
+}
+
+/// Number of unique operations recorded in the timestamp-ordered log.
+pub fn MoveTree.log_len(tree: MoveTree) -> u64 {
+    tree.log.len()
+}
+
+/// Number of nodes currently parented in the materialized tree.
+pub fn MoveTree.node_count(tree: MoveTree) -> u64 {
+    tree.parents.len()
+}
+
+/// Current parent of `node`, or `.None` if `node` is unparented (or is `ROOT`).
+pub fn MoveTree.parent_of(tree: MoveTree, node: u32) -> Option<u32> {
+    if tree.parents.get_view(node) is .Some(entry) {
+        .Some(entry.parent)
+    } else {
+        .None
+    }
+}
+
+/// Current metadata attached to `node`'s parent edge, or `.None` if unparented.
+pub fn MoveTree.meta_of(tree: MoveTree, node: u32) -> Option<u64> {
+    if tree.parents.get_view(node) is .Some(entry) {
+        .Some(entry.meta)
+    } else {
+        .None
+    }
+}
+
+priv fn is_ancestor_in(parents: Map<u32, TreeEntry>, ancestor: u32, child: u32) -> bool {
+    let limit = parents.len()
+    let cur = child
+    for _ in 0..=limit {
+        if parents.get_view(cur) is .Some(entry) {
+            if entry.parent == ancestor {
+                return true
+            }
+            cur = entry.parent
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Whether `parent` is a strict ancestor of `child` in `tree`.
+pub fn MoveTree.is_ancestor(tree: MoveTree, parent: u32, child: u32) -> bool {
+    is_ancestor_in(tree.parents, parent, child)
+}
+
+/// Whether `node` is logically deleted (either `TRASH` itself or under the `TRASH` subtree).
+pub fn MoveTree.is_trashed(tree: MoveTree, node: u32) -> bool {
+    node == TRASH || is_ancestor_in(tree.parents, TRASH, node)
+}
+
+/// Whether `node` is currently parented and live (not `ROOT`, not `TRASH`, and not under `TRASH`).
+pub fn MoveTree.is_live(tree: MoveTree, node: u32) -> bool {
+    node != ROOT && node != TRASH && tree.parents.contains(node) && !tree.is_trashed(node)
+}
+
+/// Convenience: delete `child` by moving it under the `TRASH` sentinel.
+pub fn MoveTree.delete_node(mut tree: MoveTree, ts: Hlc, child: u32, meta: u64) -> bool {
+    tree.apply_op(MoveOp.delete(ts, child, meta))
+}
+
+/// Invariant check: returns `true` iff any cycle exists or `ROOT`/`TRASH` has a parent.
+pub fn MoveTree.has_cycle(tree: MoveTree) -> bool {
+    if tree.parents.contains(ROOT) || tree.parents.contains(TRASH) {
+        return true
+    }
+    let limit = tree.parents.len()
+    for node in tree.parents.keys_view() {
+        let cur = node
+        let steps: u64 = 0
+        let reached_top = false
+        while steps <= limit {
+            if tree.parents.get_view(cur) is .Some(entry) {
+                cur = entry.parent
+                if cur == node {
+                    return true
+                }
+                steps += 1
+            } else {
+                reached_top = true
+                break
+            }
+        }
+        if !reached_top {
+            return true
+        }
+    }
+    false
+}
+
+/// Order-independent structural equality between two MoveTrees.
+pub fn MoveTree.eq_structure(a: MoveTree, b: MoveTree) -> bool {
+    if a.parents.len() != b.parents.len() {
+        return false
+    }
+    for k in a.parents.keys_view() {
+        if a.parents.get_cloned(k) != b.parents.get_cloned(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn do_entry(mut parents: Map<u32, TreeEntry>, op: MoveOp) -> LogMoveOp {
+    let old_entry = parents.get_cloned(op.child)
+    let is_unsafe = op.child == ROOT
+        || op.child == TRASH
+        || op.child == op.new_parent
+        || is_ancestor_in(parents, op.child, op.new_parent)
+    if !is_unsafe {
+        parents.insert(op.child, TreeEntry { parent: op.new_parent, meta: op.meta })
+    }
+    LogMoveOp { op, old_entry, effective: !is_unsafe }
+}
+
+priv fn undo_entry(mut parents: Map<u32, TreeEntry>, entry: LogMoveOp) {
+    if !entry.effective {
+        return
+    }
+    match entry.old_entry {
+        .Some(prev) => parents.insert(entry.op.child, prev)
+        .None => {
+            let _ = parents.remove(entry.op.child)
+        }
+    }
+}
+
+/// Discard causally stable log entries strictly older than `cutoff`, preserving materialized state.
+/// Returns the number of compacted log entries.
+pub fn MoveTree.compact_before(mut tree: MoveTree, cutoff: Hlc) -> u64 {
+    let keep: Vec<LogMoveOp> = []
+    let dropped: u64 = 0
+    for i in 0..tree.log.len() {
+        let e = tree.log[i]
+        if compare_hlc(e.op.ts, cutoff) == .Less {
+            dropped += 1
+        } else {
+            keep.push(e)
+        }
+    }
+    tree.log = move keep
+    dropped
+}
+
+/// Apply `op` using Kleppmann's exact undo-from-tail -> apply-with-cycle-check -> redo-tail.
+/// Returns `true` if `op` was newly inserted, or `false` if it was an already-seen duplicate.
+pub fn MoveTree.apply_op(mut tree: MoveTree, op: MoveOp) -> bool {
+    // Binary search for insertion index in the ascending timestamp-ordered log.
+    let lo: u64 = 0
+    let hi = tree.log.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare_move_op(tree.log[mid].op, op) {
+            .Equal => return false
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+
+    // Undo tail entries newer than `op` in reverse chronological order.
+    let undone: Vec<MoveOp> = []
+    while tree.log.len() > lo {
+        if tree.log.try_pop() is .Some(entry) {
+            undo_entry(mut tree.parents, entry)
+            undone.push(entry.op)
+        }
+    }
+
+    // Apply `op` at its exact causal position with cycle check.
+    tree.log.push(do_entry(mut tree.parents, op))
+
+    // Redo undone tail entries in ascending timestamp order.
+    while undone.len() > 0 {
+        if undone.try_pop() is .Some(redo_op) {
+            tree.log.push(do_entry(mut tree.parents, redo_op))
+        }
+    }
+    true
+}

@@ -1,0 +1,296 @@
+namespace vein.dsp
+
+// Freestanding zero-import WebAssembly / C-ABI surface for `vein_dsp` (`vein-dsp.wasm`).
+// Zero `unsafe`, generational `std.hot` handles, caller-owned stereo output slices,
+// and zero heap allocations during `vein_dsp_render_block`.
+
+/// Packed ABI version (`0x0001_0000` = v1.0).
+pub const DSP_ABI_VERSION: u32 = 0x0001_0000u32
+
+/// ABI status: success.
+pub const DSP_OK: i32 = 0i32
+/// ABI status: null, stale, or wrong-type synth handle.
+pub const DSP_E_HANDLE: i32 = -1i32
+/// ABI status: invalid preset, parameter, module, or target ID.
+pub const DSP_E_ARG: i32 = -2i32
+/// ABI status: patch cable matrix full (`MAX_PATCH_CABLES`).
+pub const DSP_E_CAPACITY: i32 = -3i32
+
+priv const CHUNK_FRAMES: u64 = 128u64
+
+priv struct DspBox {
+    priv synth: ModularSynth
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+}
+
+/// Stub entry point for freestanding `cdylib` compilation.
+pub fn main() -> u8 {
+    0u8
+}
+
+priv fn decode_preset(id: i32) -> Option<SynthPreset> {
+    match id {
+        0i32 => .Some(.ArterialAcidBass)
+        1i32 => .Some(.BloodCathedralPad)
+        2i32 => .Some(.CyberPulseArp)
+        _ => .None
+    }
+}
+
+priv fn decode_shape(v: f32) -> OscShape {
+    let idx = clamp_finite(v, 0.0f32, 4.0f32, 1.0f32).to_u32()
+    match idx {
+        0u32 => .Sine
+        1u32 => .Saw
+        2u32 => .Square
+        3u32 => .Triangle
+        _ => .Noise
+    }
+}
+
+priv fn decode_module(id: i32) -> Option<SynthModule> {
+    match id {
+        0i32 => .Some(.Vco1)
+        1i32 => .Some(.Vco2)
+        2i32 => .Some(.Sub)
+        3i32 => .Some(.Lfo)
+        4i32 => .Some(.Vcf)
+        5i32 => .Some(.Adsr)
+        6i32 => .Some(.Delay)
+        7i32 => .Some(.Drive)
+        8i32 => .Some(.Master)
+        _ => .None
+    }
+}
+
+priv fn decode_mod_target(id: i32) -> Option<ModTarget> {
+    match id {
+        0i32 => .Some(.Vco1Pitch)
+        1i32 => .Some(.Vco2Pitch)
+        2i32 => .Some(.VcfCutoff)
+        3i32 => .Some(.VcfResonance)
+        4i32 => .Some(.DriveAmount)
+        5i32 => .Some(.DelayMix)
+        6i32 => .Some(.MasterAmp)
+        _ => .None
+    }
+}
+
+/// Create a boxed `ModularSynth` at `sample_rate` and `preset_id` (`0..=2`).
+pub fn dsp_create_sr(preset_id: i32, sample_rate: f32) -> u64 {
+    let .Some(preset) = decode_preset(preset_id) else { return 0u64 }
+    let buf_l: Vec<f32> = Vec.with_capacity<f32>(CHUNK_FRAMES)
+    let buf_r: Vec<f32> = Vec.with_capacity<f32>(CHUNK_FRAMES)
+    for _ in 0u64..CHUNK_FRAMES {
+        buf_l.push(0.0f32)
+        buf_r.push(0.0f32)
+    }
+    let boxed = DspBox {
+        synth: ModularSynth.from_preset(preset, sample_rate),
+        buf_l,
+        buf_r,
+    }
+    match std.hot.try_box_new(move boxed) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+/// Destroy a boxed synth handle.
+pub fn dsp_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<DspBox>(handle) { DSP_OK } else { DSP_E_HANDLE }
+}
+
+/// Load preset `0..=2` in place on a live handle.
+pub fn dsp_load_preset(handle: u64, preset_id: i32) -> i32 {
+    let .Some(preset) = decode_preset(preset_id) else { return DSP_E_ARG }
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        b.synth.load_preset(preset)
+        DSP_OK
+    } ?? DSP_E_HANDLE
+}
+
+/// Trigger a MIDI note (`0..=127`) with velocity on a live handle.
+pub fn dsp_note_on(handle: u64, midi: i32, velocity: f32) -> i32 {
+    let clamped = if midi < 0i32 { 0u8 } else if midi > 127i32 { 127u8 } else { midi.to_u8() }
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        b.synth.note_on(clamped, velocity)
+        DSP_OK
+    } ?? DSP_E_HANDLE
+}
+
+/// Release the currently active note on a live handle.
+pub fn dsp_note_off(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        b.synth.note_off()
+        DSP_OK
+    } ?? DSP_E_HANDLE
+}
+
+/// Set one knob by `param_id` (`0..=20`) on a live handle.
+pub fn dsp_set_param(handle: u64, param_id: i32, value: f32) -> i32 {
+    if param_id < 0i32 || param_id > 20i32 {
+        return DSP_E_ARG
+    }
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        match param_id {
+            0i32 => b.synth.params.vco1_shape = decode_shape(value)
+            1i32 => b.synth.params.vco2_shape = decode_shape(value)
+            2i32 => b.synth.params.vco2_detune_semi = clamp_finite(value, -24.0f32, 24.0f32, b.synth.params.vco2_detune_semi)
+            3i32 => b.synth.params.vco1_level = clamp_finite(value, 0.0f32, 1.5f32, b.synth.params.vco1_level)
+            4i32 => b.synth.params.vco2_level = clamp_finite(value, 0.0f32, 1.5f32, b.synth.params.vco2_level)
+            5i32 => b.synth.params.sub_level = clamp_finite(value, 0.0f32, 1.5f32, b.synth.params.sub_level)
+            6i32 => b.synth.params.lfo_shape = decode_shape(value)
+            7i32 => b.synth.params.lfo_rate_hz = clamp_finite(value, 0.05f32, 40.0f32, b.synth.params.lfo_rate_hz)
+            8i32 => b.synth.params.vcf_cutoff_hz = clamp_finite(value, 20.0f32, 20000.0f32, b.synth.params.vcf_cutoff_hz)
+            9i32 => b.synth.params.vcf_resonance = clamp_finite(value, 0.0f32, 0.96f32, b.synth.params.vcf_resonance)
+            10i32 => b.synth.params.vcf_env_amt = clamp_finite(value, -8000.0f32, 12000.0f32, b.synth.params.vcf_env_amt)
+            11i32 => b.synth.params.attack_s = clamp_finite(value, 0.001f32, 4.0f32, b.synth.params.attack_s)
+            12i32 => b.synth.params.decay_s = clamp_finite(value, 0.001f32, 4.0f32, b.synth.params.decay_s)
+            13i32 => b.synth.params.sustain = clamp_finite(value, 0.0f32, 1.0f32, b.synth.params.sustain)
+            14i32 => b.synth.params.release_s = clamp_finite(value, 0.001f32, 6.0f32, b.synth.params.release_s)
+            15i32 => b.synth.params.drive_amount = clamp_finite(value, 1.0f32, 24.0f32, b.synth.params.drive_amount)
+            16i32 => b.synth.params.delay_time_l_s = clamp_finite(value, 0.001f32, 0.99f32, b.synth.params.delay_time_l_s)
+            17i32 => b.synth.params.delay_time_r_s = clamp_finite(value, 0.001f32, 0.99f32, b.synth.params.delay_time_r_s)
+            18i32 => b.synth.params.delay_feedback = clamp_finite(value, 0.0f32, 0.95f32, b.synth.params.delay_feedback)
+            19i32 => b.synth.params.delay_mix = clamp_finite(value, 0.0f32, 1.0f32, b.synth.params.delay_mix)
+            _ => b.synth.params.master_gain = clamp_finite(value, 0.0f32, 2.0f32, b.synth.params.master_gain)
+        }
+        DSP_OK
+    } ?? DSP_E_HANDLE
+}
+
+/// Remove all active modulation cables on a live handle.
+pub fn dsp_clear_cables(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        b.synth.clear_cables()
+        DSP_OK
+    } ?? DSP_E_HANDLE
+}
+
+/// Connect modulation cable `src_mod` (`0..=8`) -> `dst_param` (`0..=6`) with depth `amount`.
+pub fn dsp_add_cable(handle: u64, src_mod: i32, dst_param: i32, amount: f32) -> i32 {
+    let .Some(src) = decode_module(src_mod) else { return DSP_E_ARG }
+    let .Some(dst) = decode_mod_target(dst_param) else { return DSP_E_ARG }
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        if b.synth.add_cable(PatchCable { src_mod: src, dst_param: dst, amount }) {
+            DSP_OK
+        } else {
+            DSP_E_CAPACITY
+        }
+    } ?? DSP_E_HANDLE
+}
+
+/// Render stereo samples into `out_l` and `out_r` in 128-frame zero-allocation chunks.
+pub fn dsp_render_block(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> i32 {
+    let frames = if out_l.len() <= out_r.len() { out_l.len() } else { out_r.len() }
+    std.hot.try_with_box_mut<DspBox, i32>(handle) { mut b =>
+        let off: u64 = 0u64
+        while off < frames {
+            let rem = frames - off
+            let chunk = if rem < CHUNK_FRAMES { rem } else { CHUNK_FRAMES }
+            b.synth.render_block_into(mut b.buf_l.items.slice_mut(0u64, chunk), mut b.buf_r.items.slice_mut(0u64, chunk))
+            for i in 0u64..chunk {
+                out_l[off + i] = b.buf_l[i]
+                out_r[off + i] = b.buf_r[i]
+            }
+            off += chunk
+        }
+        frames.to_i32()
+    } ?? DSP_E_HANDLE
+}
+
+/// Return the RMS energy (`0.0..=1.0`) of the most recently rendered stereo block.
+pub fn dsp_get_rms(handle: u64) -> f32 {
+    std.hot.try_with_box<DspBox, f32>(handle) { b => b.synth.last_rms() } ?? 0.0f32
+}
+
+/// Return instantaneous telemetry amplitude for module `mod_id` (`0..=8`).
+pub fn dsp_module_level(handle: u64, mod_id: i32) -> f32 {
+    let .Some(m) = decode_module(mod_id) else { return 0.0f32 }
+    std.hot.try_with_box<DspBox, f32>(handle) { b => b.synth.module_level(m) } ?? 0.0f32
+}
+
+// ============================================================================
+// Freestanding WASM / C-ABI Exports (`vein_dsp_*`)
+// ============================================================================
+
+/// Return the packed `vein_dsp` ABI version (`0x0001_0000`).
+@export("vein_dsp_abi_version")
+pub fn vein_dsp_abi_version() -> u32 {
+    DSP_ABI_VERSION
+}
+
+/// Create a 48 kHz `ModularSynth` initialized to `preset_id` (`0..=2`); returns `0` on invalid preset.
+@export("vein_dsp_create")
+pub fn vein_dsp_create(preset_id: i32) -> u64 {
+    dsp_create_sr(preset_id, DEFAULT_SAMPLE_RATE)
+}
+
+/// Create a `ModularSynth` at custom `sample_rate` (`8000..=192000`) and `preset_id` (`0..=2`).
+@export("vein_dsp_create_sr")
+pub fn vein_dsp_create_sr(preset_id: i32, sample_rate: f32) -> u64 {
+    dsp_create_sr(preset_id, sample_rate)
+}
+
+/// Destroy a synth handle created by `vein_dsp_create` / `vein_dsp_create_sr`.
+@export("vein_dsp_destroy")
+pub fn vein_dsp_destroy(handle: u64) -> i32 {
+    dsp_destroy(handle)
+}
+
+/// Load preset `0=ArterialAcidBass`, `1=BloodCathedralPad`, `2=CyberPulseArp` in place.
+@export("vein_dsp_load_preset")
+pub fn vein_dsp_load_preset(handle: u64, preset_id: i32) -> i32 {
+    dsp_load_preset(handle, preset_id)
+}
+
+/// Trigger a MIDI note (`0..=127`) with velocity (`0.05..=1.0`).
+@export("vein_dsp_note_on")
+pub fn vein_dsp_note_on(handle: u64, midi: i32, velocity: f32) -> i32 {
+    dsp_note_on(handle, midi, velocity)
+}
+
+/// Release the currently active note into the ADSR release stage.
+@export("vein_dsp_note_off")
+pub fn vein_dsp_note_off(handle: u64) -> i32 {
+    dsp_note_off(handle)
+}
+
+/// Update one synthesis knob by `param_id` (`0..=20`, documented in `packages/dsp/README.md`).
+@export("vein_dsp_set_param")
+pub fn vein_dsp_set_param(handle: u64, param_id: i32, value: f32) -> i32 {
+    dsp_set_param(handle, param_id, value)
+}
+
+/// Remove all active modulation patch cables from the synth.
+@export("vein_dsp_clear_cables")
+pub fn vein_dsp_clear_cables(handle: u64) -> i32 {
+    dsp_clear_cables(handle)
+}
+
+/// Connect modulation cable `src_mod` (`0..=8`) -> `dst_param` (`0..=6`) with depth `amount` (`-2..=2`).
+@export("vein_dsp_add_cable")
+pub fn vein_dsp_add_cable(handle: u64, src_mod: i32, dst_param: i32, amount: f32) -> i32 {
+    dsp_add_cable(handle, src_mod, dst_param, amount)
+}
+
+/// Render a stereo audio block into caller-owned `out_l` and `out_r` slices (zero heap allocations).
+/// WASM wire signature: `(handle: bigint, outLPtr: i32, outLLen: i32, outRPtr: i32, outRLen: i32) -> i32`.
+@export("vein_dsp_render_block")
+pub fn vein_dsp_render_block(handle: u64, mut out_l: [f32], mut out_r: [f32]) -> i32 {
+    dsp_render_block(handle, mut out_l, mut out_r)
+}
+
+/// Return the RMS energy (`0.0..=1.0`) of the most recently rendered stereo block (`0.0` on bad handle).
+@export("vein_dsp_get_rms")
+pub fn vein_dsp_get_rms(handle: u64) -> f32 {
+    dsp_get_rms(handle)
+}
+
+/// Return instantaneous telemetry amplitude for module `mod_id` (`0..=8`, `0.0` on invalid handle/module).
+@export("vein_dsp_module_level")
+pub fn vein_dsp_module_level(handle: u64, mod_id: i32) -> f32 {
+    dsp_module_level(handle, mod_id)
+}

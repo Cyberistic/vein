@@ -1,0 +1,487 @@
+// Failure-first and property fuzz tests for vein_render:
+// Zero-copy DrawList, hybrid DomLeasePool scheduler, and A11yNavigator.
+
+priv fn make_lod_item(id: u32, x: f32, y: f32, size: f32, screen_px: f32, alpha: f32, depth: u16, is_proxy: bool) -> LodRenderItem {
+    LodRenderItem {
+        cluster_id: id,
+        local_bounds: Aabb32.new(x, y, x + size, y + size),
+        screen_px,
+        alpha,
+        total_nodes: 1u32,
+        total_edges: 0u32,
+        proxy_color: 0x3366_99FFu32,
+        depth,
+        is_proxy,
+    }
+}
+
+priv fn make_node_inst(key: u32, x: f32, y: f32, w: f32, h: f32) -> NodeInstance {
+    NodeInstance {
+        x,
+        y,
+        w,
+        h,
+        z_elevation: 0.0f32,
+        tilt_x: 0.0f32,
+        tilt_y: 0.0f32,
+        corner_radius: 6.0f32,
+        fill_rgba: 0x2222_22FFu32,
+        border_rgba: 0x8888_88FFu32,
+        flags: 0u32,
+        lod_alpha: 1.0f32,
+        node_key: key,
+    }
+}
+
+// --- DrawList & Label LOD tests ---
+
+test "draw list translates lod cut and suppresses labels below min_label_px" {
+    let items: Vec<LodRenderItem> = [
+        make_lod_item(10u32, 0.0f32, 0.0f32, 120.0f32, 64.0f32, 1.0f32, 2u16, false),
+        make_lod_item(11u32, 200.0f32, 0.0f32, 12.0f32, 10.0f32, 1.0f32, 0u16, true),
+        make_lod_item(12u32, 400.0f32, 0.0f32, 120.0f32, 80.0f32, 0.0f32, 1u16, false),
+    ]
+    let buses: Vec<LodBusItem> = [
+        LodBusItem {
+            src_cluster: 10u32,
+            dst_cluster: 11u32,
+            src_pos: Vec2f.new(60.0f32, 60.0f32),
+            dst_pos: Vec2f.new(206.0f32, 6.0f32),
+            wire_count: 16u32,
+            signal_bits: 0xA5A5u32,
+            width_hint: 4.0f32,
+            alpha: 0.8f32,
+        },
+    ]
+
+    let style = DrawStyle.default()
+    let dl = DrawList.with_capacity(8, 4, 4, 8)
+    dl.emit_from_lod_cut(items.view_of(), buses.view_of(), style)
+
+    assert dl.frame_seq() == 1u64
+    assert dl.nodes_view().len() == 3
+    assert dl.buses_view().len() == 1
+    // Only node 10 passes screen_px >= min_label_px AND alpha > 0.01.
+    assert dl.labels_view().len() == 1
+    assert dl.labels_view()[0].text_id == 10u32
+    assert dl.nodes_view()[0].node_key == 10u32
+    assert dl.nodes_view()[0].flags == 0u32
+    assert dl.nodes_view()[1].flags == NODE_FLAG_PROXY
+    assert dl.nodes_view()[0].z_elevation > dl.nodes_view()[1].z_elevation
+    assert dl.buses_view()[0].wire_count == 16u32
+    assert dl.buses_view()[0].signal_bits == 0xA5A5u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_draw_list_frame(
+    mut dl: DrawList,
+    items: [LodRenderItem],
+    buses: [LodBusItem],
+    style: DrawStyle,
+) -> u64 {
+    dl.emit_from_lod_cut(items, buses, style)
+    dl.total_instances()
+}
+
+test "draw list steady-state emit_from_lod_cut performs zero heap allocations" {
+    let items: Vec<LodRenderItem> = []
+    for i in 0..32 {
+        items.push(make_lod_item(i.to_u32(), (i * 140).to_f32(), 0.0f32, 100.0f32, 50.0f32, 1.0f32, 1u16, false))
+    }
+    let buses: Vec<LodBusItem> = [
+        LodBusItem {
+            src_cluster: 0u32,
+            dst_cluster: 1u32,
+            src_pos: Vec2f.new(50.0f32, 50.0f32),
+            dst_pos: Vec2f.new(190.0f32, 50.0f32),
+            wire_count: 8u32,
+            signal_bits: 0xFFu32,
+            width_hint: 3.0f32,
+            alpha: 1.0f32,
+        },
+    ]
+    let dl = DrawList.with_capacity(64, 16, 16, 64)
+    let style = DrawStyle.default()
+    // Warm up then run multiple frames under @budget(max_heap_allocs: 0).
+    let _ = zero_alloc_draw_list_frame(mut dl, items.view_of(), buses.view_of(), style)
+    let c2 = zero_alloc_draw_list_frame(mut dl, items.view_of(), buses.view_of(), style)
+    assert c2 == 65u64
+    assert dl.frame_seq() == 2u64
+}
+
+// --- Hybrid DOM Lease Scheduler tests ---
+
+test "dom lease pool enforces hard cap 64 even when max_leases is 999 and handles 0" {
+    let cands: Vec<LeaseCandidate> = []
+    for i in 0..100 {
+        cands.push(LeaseCandidate.new(i.to_u32(), (i * 100).to_f32(), 0.0f32, 80.0f32, 60.0f32, 90.0f32, 0u32))
+    }
+
+    let pool_huge = DomLeasePool.new(LeaseConfig { max_leases: 999u32, mount_px: 48.0f32, unmount_px: 36.0f32 })
+    let evs: Vec<LeaseEvent> = Vec.with_capacity(128)
+    pool_huge.update(cands.view_of(), .Some(95u32), .None, mut evs)
+    assert pool_huge.active_count() == MAX_LEASES_HARD_CAP
+    assert pool_huge.is_leased(95u32)
+
+    let pool_zero = DomLeasePool.new(LeaseConfig { max_leases: 0u32, mount_px: 48.0f32, unmount_px: 36.0f32 })
+    pool_zero.update(cands.view_of(), .Some(1u32), .Some(2u32), mut evs)
+    assert pool_zero.active_count() == 0u32
+    assert evs.len() == 0
+}
+
+test "dom lease hysteresis prevents oscillation and focused node always wins" {
+    let cfg = LeaseConfig { max_leases: 2u32, mount_px: 50.0f32, unmount_px: 35.0f32 }
+    let pool = DomLeasePool.new(cfg)
+    let evs: Vec<LeaseEvent> = Vec.with_capacity(16)
+
+    // Frame 1: node 1 at 42px (inside [35, 50) band, not yet mounted) -> stays unmounted.
+    let f1: Vec<LeaseCandidate> = [
+        LeaseCandidate.new(1u32, 0.0f32, 0.0f32, 42.0f32, 42.0f32, 42.0f32, 0u32),
+    ]
+    pool.update(f1.view_of(), .None, .None, mut evs)
+    assert !pool.is_leased(1u32)
+    assert evs.len() == 0
+
+    // Frame 2: node 1 crosses mount_px (52px) -> mounts.
+    let f2: Vec<LeaseCandidate> = [
+        LeaseCandidate.new(1u32, 0.0f32, 0.0f32, 52.0f32, 52.0f32, 52.0f32, 0u32),
+    ]
+    pool.update(f2.view_of(), .None, .None, mut evs)
+    assert pool.is_leased(1u32)
+    assert evs.len() == 1 && evs[0].kind == .Mount
+    let lease_id = evs[0].lease_id
+
+    // Frame 3: identical frame -> zero diff events (no thrashing).
+    pool.update(f2.view_of(), .None, .None, mut evs)
+    assert evs.len() == 0
+
+    // Frame 4: node 1 dips to 40px (inside hysteresis band) -> stays mounted with same lease_id!
+    let f4: Vec<LeaseCandidate> = [
+        LeaseCandidate.new(1u32, 0.0f32, 0.0f32, 40.0f32, 40.0f32, 40.0f32, 0u32),
+    ]
+    pool.update(f4.view_of(), .None, .None, mut evs)
+    assert pool.is_leased(1u32)
+    assert evs.len() == 1 && evs[0].kind == .Update && evs[0].lease_id == lease_id
+
+    // Frame 5: node 1 drops to 30px (< unmount_px) -> unmounts.
+    let f5: Vec<LeaseCandidate> = [
+        LeaseCandidate.new(1u32, 0.0f32, 0.0f32, 30.0f32, 30.0f32, 30.0f32, 0u32),
+    ]
+    pool.update(f5.view_of(), .None, .None, mut evs)
+    assert !pool.is_leased(1u32)
+    assert evs.len() == 1 && evs[0].kind == .Unmount && evs[0].lease_id == lease_id
+
+    // Frame 6: focused node at tiny 8px STILL wins over 3 huge passive candidates when max_leases = 1.
+    let pool1 = DomLeasePool.new(LeaseConfig { max_leases: 1u32, mount_px: 50.0f32, unmount_px: 35.0f32 })
+    let f6: Vec<LeaseCandidate> = [
+        LeaseCandidate.new(10u32, 0.0f32, 0.0f32, 200.0f32, 200.0f32, 200.0f32, 0u32),
+        LeaseCandidate.new(11u32, 300.0f32, 0.0f32, 180.0f32, 180.0f32, 180.0f32, 0u32),
+        LeaseCandidate.new(99u32, 600.0f32, 0.0f32, 8.0f32, 8.0f32, 8.0f32, 0u32),
+    ]
+    pool1.update(f6.view_of(), .Some(99u32), .None, mut evs)
+    assert pool1.active_count() == 1u32
+    assert pool1.is_leased(99u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_lease_update(
+    mut pool: DomLeasePool,
+    cands: [LeaseCandidate],
+    focused: Option<u32>,
+    hovered: Option<u32>,
+    mut evs: Vec<LeaseEvent>,
+) -> u32 {
+    pool.update(cands, focused, hovered, mut evs)
+    pool.active_count()
+}
+
+test "dom lease steady-state update performs zero heap allocations" {
+    let pool = DomLeasePool.new(LeaseConfig.default())
+    let evs: Vec<LeaseEvent> = Vec.with_capacity(128)
+    let cands: Vec<LeaseCandidate> = []
+    for i in 0..48 {
+        cands.push(LeaseCandidate.new(i.to_u32(), (i * 90).to_f32(), 0.0f32, 80.0f32, 60.0f32, 80.0f32, 0u32))
+    }
+    let count = zero_alloc_lease_update(mut pool, cands.view_of(), .Some(5u32), .Some(7u32), mut evs)
+    assert count == DEFAULT_MAX_LEASES
+    let count2 = zero_alloc_lease_update(mut pool, cands.view_of(), .Some(5u32), .Some(8u32), mut evs)
+    assert count2 == DEFAULT_MAX_LEASES
+}
+
+test "dom lease pool invariants under random pan/zoom/hover/focus storms" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let req_cap = match random.uint_span(0, 4) {
+        0 => 0u32
+        1 => 1u32
+        2 => 8u32
+        3 => 32u32
+        _ => 999u32
+    }
+    let hard_cap = if req_cap > MAX_LEASES_HARD_CAP { MAX_LEASES_HARD_CAP } else { req_cap }
+    let pool = DomLeasePool.new(LeaseConfig { max_leases: req_cap, mount_px: 48.0f32, unmount_px: 36.0f32 })
+    let evs: Vec<LeaseEvent> = Vec.with_capacity(128)
+    let shadow: Set<u32> = Set.new()
+
+    let frames = random.uint_span(4, 14)
+    for _ in 0..frames {
+        let n = random.uint_span(0, 80)
+        let cands: Vec<LeaseCandidate> = []
+        for i in 0..n {
+            let key = random.uint_span(0, 95).to_u32()
+            let px = random.uint_span(10, 120).to_f32()
+            let flags = if random.uint_span(0, 8) == 0 { LEASE_FLAG_SELECTED } else { 0u32 }
+            cands.push(LeaseCandidate.new(key, (i * 50).to_f32(), 0.0f32, px, px, px, flags))
+        }
+        let focused: Option<u32> = if n > 0 && random.bool() {
+            .Some(cands[random.uint_span(0, n - 1)].node_key)
+        } else {
+            .None
+        }
+        let hovered: Option<u32> = if n > 0 && random.bool() {
+            .Some(cands[random.uint_span(0, n - 1)].node_key)
+        } else {
+            .None
+        }
+
+        pool.update(cands.view_of(), focused, hovered, mut evs)
+
+        // Hard cap invariant.
+        assert pool.active_count() <= hard_cap
+        assert pool.active_count() <= MAX_LEASES_HARD_CAP
+
+        // Focused node always wins when cap >= 1 and present in candidates.
+        if focused is .Some(fk) {
+            if hard_cap >= 1u32 {
+                assert pool.is_leased(fk)
+            }
+        }
+
+        // Apply emitted diff events to shadow set and verify exact parity with pool state.
+        for ev in evs {
+            match ev.kind {
+                .Mount => assert shadow.insert(ev.node_key)
+                .Unmount => assert shadow.remove(ev.node_key)
+                .Update => assert shadow.contains(ev.node_key)
+            }
+        }
+        assert shadow.len() == pool.active_count().to_u64()
+        for k in shadow.items_view() {
+            assert pool.is_leased(k)
+        }
+    }
+}
+
+// --- A11yNavigator tests ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_a11y_step(mut nav: A11yNavigator, dir: NavDir, nodes: [NodeInstance]) -> Option<u32> {
+    nav.move_focus(dir, nodes)
+}
+
+test "a11y navigator handles empty, single node, and 3x3 spatial grid navigation" {
+    let nav = A11yNavigator.new()
+    let empty: Vec<NodeInstance> = []
+    assert nav.move_focus(.Right, empty.view_of()) is .None
+
+    let single: Vec<NodeInstance> = [make_node_inst(7u32, 10.0f32, 20.0f32, 80.0f32, 40.0f32)]
+    assert nav.move_focus(.Right, single.view_of()) == .Some(7u32)
+    assert nav.move_focus(.Left, single.view_of()) == .Some(7u32)
+    assert nav.move_focus(.Up, single.view_of()) == .Some(7u32)
+    assert nav.move_focus(.Down, single.view_of()) == .Some(7u32)
+
+    // 3x3 grid of nodes: key = row * 3 + col.
+    let grid: Vec<NodeInstance> = []
+    for r in 0..3 {
+        for c in 0..3 {
+            grid.push(make_node_inst((r * 3 + c).to_u32(), (c * 150).to_f32(), (r * 120).to_f32(), 80.0f32, 50.0f32))
+        }
+    }
+    let gnav = A11yNavigator.new()
+    // First move initializes focus at top-left (key 0).
+    assert zero_alloc_a11y_step(mut gnav, .Right, grid.view_of()) == .Some(0u32)
+    assert zero_alloc_a11y_step(mut gnav, .Right, grid.view_of()) == .Some(1u32)
+    assert zero_alloc_a11y_step(mut gnav, .Right, grid.view_of()) == .Some(2u32)
+    // Edge clamp: moving Right past col 2 stays on 2.
+    assert zero_alloc_a11y_step(mut gnav, .Right, grid.view_of()) == .Some(2u32)
+    assert zero_alloc_a11y_step(mut gnav, .Down, grid.view_of()) == .Some(5u32)
+    assert zero_alloc_a11y_step(mut gnav, .Down, grid.view_of()) == .Some(8u32)
+    assert zero_alloc_a11y_step(mut gnav, .Left, grid.view_of()) == .Some(7u32)
+    assert zero_alloc_a11y_step(mut gnav, .Up, grid.view_of()) == .Some(4u32)
+}
+
+test "a11y navigator directional focus is deterministic and advances strictly in direction" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let n = random.uint_span(1, 30)
+    let nodes: Vec<NodeInstance> = []
+    for i in 0..n {
+        let x = random.uint_span(0, 1000).to_f32()
+        let y = random.uint_span(0, 1000).to_f32()
+        nodes.push(make_node_inst(i.to_u32(), x, y, 60.0f32, 40.0f32))
+    }
+
+    let nav1 = A11yNavigator.new()
+    let nav2 = A11yNavigator.new()
+    let _ = nav1.move_focus(.Right, nodes.view_of())
+    let _ = nav2.move_focus(.Right, nodes.view_of())
+    assert nav1.focused() == nav2.focused()
+
+    for _ in 0..16 {
+        let dir = match random.uint_span(0, 3) {
+            0 => NavDir.Left
+            1 => NavDir.Right
+            2 => NavDir.Up
+            _ => NavDir.Down
+        }
+        let prev = nav1.focused()
+        let next1 = nav1.move_focus(dir, nodes.view_of())
+        let next2 = nav2.move_focus(dir, nodes.view_of())
+        assert next1 == next2
+        if prev is .Some(pk) {
+            if next1 is .Some(nk) {
+                if nk != pk {
+                    let p_inst = nodes[pk.to_u64()]
+                    let n_inst = nodes[nk.to_u64()]
+                    let pcx = p_inst.x + 0.5f32 * p_inst.w
+                    let pcy = p_inst.y + 0.5f32 * p_inst.h
+                    let ncx = n_inst.x + 0.5f32 * n_inst.w
+                    let ncy = n_inst.y + 0.5f32 * n_inst.h
+                    match dir {
+                        .Left => assert ncx < pcx
+                        .Right => assert ncx > pcx
+                        .Up => assert ncy < pcy
+                        .Down => assert ncy > pcy
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Universal Multi-Shape SDF & Hit-Testing tests ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sdf_and_flags(
+    shape: NodeShape,
+    inst: NodeInstance,
+    px: f32,
+    py: f32,
+) -> (f32, bool, u32) {
+    let tagged = inst.with_shape(shape)
+    let unpacked = unpack_shape_flag(tagged.flags)
+    let d = sdf_node_shape(unpacked, px, py, 0.5f32 * inst.w, 0.5f32 * inst.h, inst.corner_radius)
+    let hit = tagged.hit_test(inst.x + 0.5f32 * inst.w + px, inst.y + 0.5f32 * inst.h + py)
+    (d, hit, tagged.flags)
+}
+
+priv fn all_node_shapes() -> [NodeShape; 10] {
+    [
+        .Rect, .Circle, .Diamond, .Hexagon, .Pill,
+        .GateAnd, .GateOr, .GateXor, .GateNot, .Chip,
+    ]
+}
+
+test "node shape flag packing roundtrips losslessly without colliding with existing flags" {
+    let base_flags = NODE_FLAG_PROXY | NODE_FLAG_SELECTED | NODE_FLAG_FOCUSED | NODE_FLAG_HOVERED | 0xABCD_00F0u32
+    let shapes = all_node_shapes()
+    for i in 0u64..10u64 {
+        let s = shapes[i]
+        let packed = pack_shape_flag(base_flags, s)
+        assert unpack_shape_flag(packed) == s
+        assert (packed & ~NODE_FLAG_SHAPE_MASK) == (base_flags & ~NODE_FLAG_SHAPE_MASK)
+
+        let inst = make_node_inst(1u32, 0.0f32, 0.0f32, 100.0f32, 60.0f32)
+        let inst_with_flags = NodeInstance { flags: base_flags, ..inst }
+        let shaped = inst_with_flags.with_shape(s)
+        assert shaped.shape() == s
+        assert (shaped.flags & NODE_FLAG_SELECTED) != 0u32
+        assert (shaped.flags & NODE_FLAG_FOCUSED) != 0u32
+    }
+
+    // Reserved codes 10..15 fail safe to .Rect.
+    for raw in 10u32..16u32 {
+        assert NodeShape.from_u32(raw) == .Rect
+    }
+}
+
+test "universal 10-shape SDFs satisfy origin interior, exterior, corner exclusion, and invalid input guards" {
+    let shapes = all_node_shapes()
+    let hw = 60.0f32
+    let hh = 40.0f32
+    let nan = std.f32.NAN
+
+    for i in 0u64..10u64 {
+        let s = shapes[i]
+        // Invalid dimensions or NaN coordinates must never trap and must report miss.
+        assert !hit_node_shape(s, 0.0f32, 0.0f32, 0.0f32, 40.0f32, 0.0f32)
+        assert !hit_node_shape(s, 0.0f32, 0.0f32, -10.0f32, 40.0f32, 0.0f32)
+        assert !hit_node_shape(s, nan, 20.0f32, 120.0f32, 80.0f32, 0.0f32)
+
+        // Origin (0, 0) is strictly inside every valid shape.
+        let d_origin = sdf_node_shape(s, 0.0f32, 0.0f32, hw, hh, 4.0f32)
+        assert std.f32.is_finite(d_origin) && d_origin < 0.0f32
+        assert hit_node_shape(s, hw, hh, 2.0f32 * hw, 2.0f32 * hh, 4.0f32)
+
+        // Far exterior points in all 4 quadrants are strictly outside.
+        assert sdf_node_shape(s, 5.0f32 * hw, 0.0f32, hw, hh, 4.0f32) > 0.0f32
+        assert sdf_node_shape(s, -5.0f32 * hw, 0.0f32, hw, hh, 4.0f32) > 0.0f32
+        assert sdf_node_shape(s, 0.0f32, 5.0f32 * hh, hw, hh, 4.0f32) > 0.0f32
+        assert sdf_node_shape(s, 0.0f32, -5.0f32 * hh, hw, hh, 4.0f32) > 0.0f32
+    }
+
+    // Corner exclusion: (0.95*hw, 0.95*hh) is inside Rect but outside Circle/Diamond/Hexagon/Pill/Gates.
+    let cx = 0.95f32 * hw
+    let cy = 0.95f32 * hh
+    assert sdf_node_shape(.Rect, cx, cy, hw, hh, 0.0f32) < 0.0f32
+    assert sdf_node_shape(.Chip, cx, cy, hw, hh, 0.0f32) < 0.0f32
+    assert sdf_node_shape(.Circle, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.Diamond, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.Hexagon, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.Pill, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.GateAnd, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.GateOr, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.GateXor, cx, cy, hw, hh, 0.0f32) > 0.0f32
+    assert sdf_node_shape(.GateNot, cx, cy, hw, hh, 0.0f32) > 0.0f32
+
+    // Shape-specific features: GateAnd flat left corner is inside; GateNot bubble is inside; Chip pin-1 notch is carved out.
+    assert sdf_node_shape(.GateAnd, -0.9f32 * hw, 0.9f32 * hh, hw, hh, 0.0f32) < 0.0f32
+    assert sdf_node_shape(.GateNot, 0.82f32 * hw, 0.0f32, hw, hh, 0.0f32) < 0.0f32
+    assert sdf_node_shape(.Chip, 0.0f32, -hh, hw, hh, 0.0f32) > 0.0f32
+}
+
+test "sdf_node_shape and hit_test incur zero heap allocations across all shapes" {
+    let inst = make_node_inst(42u32, 100.0f32, 200.0f32, 120.0f32, 80.0f32)
+    let shapes = all_node_shapes()
+    for i in 0u64..10u64 {
+        let r0 = zero_alloc_sdf_and_flags(shapes[i], inst, 0.0f32, 0.0f32)
+        assert r0.0 < 0.0f32 && r0.1
+        let r1 = zero_alloc_sdf_and_flags(shapes[i], inst, 400.0f32, 400.0f32)
+        assert r1.0 > 0.0f32 && !r1.1
+    }
+}
+
+test "universal node shapes flag packing and SDF bounds invariants under fuzzing" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let shape = NodeShape.from_u32(random.uint_span(0, 9).to_u32())
+    let raw_flags = random.draw<u32>()
+    let packed = pack_shape_flag(raw_flags, shape)
+    assert unpack_shape_flag(packed) == shape
+    assert (packed & ~NODE_FLAG_SHAPE_MASK) == (raw_flags & ~NODE_FLAG_SHAPE_MASK)
+
+    let hw = random.uint_span(4, 500).to_f32()
+    let hh = random.uint_span(4, 500).to_f32()
+    let rad = random.uint_span(0, 40).to_f32()
+    assert sdf_node_shape(shape, 0.0f32, 0.0f32, hw, hh, rad) < 0.0f32
+
+    for _ in 0u64..12u64 {
+        let px = random.int_span(-1000, 1000).to_f32()
+        let py = random.int_span(-1000, 1000).to_f32()
+        let d = sdf_node_shape(shape, px, py, hw, hh, rad)
+        assert std.f32.is_finite(d)
+        let hit = hit_node_shape(shape, px + hw, py + hh, 2.0f32 * hw, 2.0f32 * hh, rad)
+        assert hit == (d <= 0.0f32)
+        // Strict containment within bounding box (with small margin for GateXor crescent).
+        if px.abs() > hw * 1.15f32 || py.abs() > hh * 1.15f32 {
+            assert d > 0.0f32
+        }
+    }
+}

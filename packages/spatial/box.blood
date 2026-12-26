@@ -1,0 +1,273 @@
+// Axis-aligned 2D bounding boxes, SoA SIMD filtering, and Morton Z-order spatial codes.
+
+/// Axis-aligned 2D bounding box stored in f32 world or local coordinates.
+/// Derives `std.SoA` so bulk batches and spatial indices pack contiguous column arrays.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct SpatialBox {
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+}
+
+/// Construct a normalized `SpatialBox` ensuring `min_x <= max_x` and `min_y <= max_y`.
+@inline(always)
+pub fn SpatialBox.new(x0: f32, y0: f32, x1: f32, y1: f32) -> SpatialBox {
+    SpatialBox {
+        min_x: std.f32.min(x0, x1),
+        min_y: std.f32.min(y0, y1),
+        max_x: std.f32.max(x0, x1),
+        max_y: std.f32.max(y0, y1),
+    }
+}
+
+/// Construct a degenerate zero-area box at a single point.
+@inline(always)
+pub fn SpatialBox.from_point(x: f32, y: f32) -> SpatialBox {
+    SpatialBox { min_x: x, min_y: y, max_x: x, max_y: y }
+}
+
+/// Inclusive AABB overlap test.
+@inline(always)
+pub fn SpatialBox.overlaps(a: SpatialBox, b: SpatialBox) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// Inclusive point-in-box containment test.
+@inline(always)
+pub fn SpatialBox.contains_point(b: SpatialBox, px: f32, py: f32) -> bool {
+    px >= b.min_x && px <= b.max_x && py >= b.min_y && py <= b.max_y
+}
+
+/// True when `outer` fully encloses `inner`.
+@inline(always)
+pub fn SpatialBox.contains_box(outer: SpatialBox, inner: SpatialBox) -> bool {
+    outer.min_x <= inner.min_x
+        && outer.max_x >= inner.max_x
+        && outer.min_y <= inner.min_y
+        && outer.max_y >= inner.max_y
+}
+
+/// Minimal AABB enclosing both `a` and `b`.
+@inline(always)
+pub fn SpatialBox.union_box(a: SpatialBox, b: SpatialBox) -> SpatialBox {
+    SpatialBox {
+        min_x: std.f32.min(a.min_x, b.min_x),
+        min_y: std.f32.min(a.min_y, b.min_y),
+        max_x: std.f32.max(a.max_x, b.max_x),
+        max_y: std.f32.max(a.max_y, b.max_y),
+    }
+}
+
+/// Outward expansion by `margin` on all four sides.
+@inline(always)
+pub fn SpatialBox.expand(b: SpatialBox, margin: f32) -> SpatialBox {
+    SpatialBox {
+        min_x: b.min_x - margin,
+        min_y: b.min_y - margin,
+        max_x: b.max_x + margin,
+        max_y: b.max_y + margin,
+    }
+}
+
+/// Squared Euclidean distance from point `(px, py)` to the closest point on `b` (0 when inside).
+@inline(always)
+pub fn SpatialBox.dist_sq_to_point(b: SpatialBox, px: f32, py: f32) -> f32 {
+    let dx = if px < b.min_x {
+        b.min_x - px
+    } else if px > b.max_x {
+        px - b.max_x
+    } else {
+        0.0
+    }
+    let dy = if py < b.min_y {
+        b.min_y - py
+    } else if py > b.max_y {
+        py - b.max_y
+    } else {
+        0.0
+    }
+    dx * dx + dy * dy
+}
+
+/// Half-perimeter (surface-area proxy in 2D) used by BVH SAH heuristics.
+@inline(always)
+pub fn SpatialBox.half_perimeter(b: SpatialBox) -> f32 {
+    (b.max_x - b.min_x) + (b.max_y - b.min_y)
+}
+
+@inline(always)
+pub fn SpatialBox.center_x(b: SpatialBox) -> f32 {
+    0.5 * (b.min_x + b.max_x)
+}
+
+@inline(always)
+pub fn SpatialBox.center_y(b: SpatialBox) -> f32 {
+    0.5 * (b.min_y + b.max_y)
+}
+
+@inline(always)
+priv fn part1by1(n: u16) -> u32 {
+    let v: u32 = n.to_u32()
+    v = (v | (v << 8u32)) & 0x00FF_00FFu32
+    v = (v | (v << 4u32)) & 0x0F0F_0F0Fu32
+    v = (v | (v << 2u32)) & 0x3333_3333u32
+    v = (v | (v << 1u32)) & 0x5555_5555u32
+    v
+}
+
+/// Interleave two 16-bit grid coordinates into a 32-bit 2D Morton Z-order code.
+@inline(always)
+pub fn morton2d(x: u16, y: u16) -> u32 {
+    part1by1(x) | (part1by1(y) << 1u32)
+}
+
+@inline(always)
+priv fn quantize_u16(val: f32, lo: f32, span: f32) -> u16 {
+    if span <= 0.0 || !std.f32.is_finite(span) {
+        return 0u16
+    }
+    let t = std.f32.clamp((val - lo) / span, 0.0, 1.0)
+    (t * 65535.0 + 0.5).to_u32_sat().to_u16()
+}
+
+/// Compute a 32-bit Morton Z-order code for `(cx, cy)` normalized against `bounds`.
+@inline(always)
+pub fn morton_code_in_bounds(cx: f32, cy: f32, bounds: SpatialBox) -> u32 {
+    let qx = quantize_u16(cx, bounds.min_x, bounds.max_x - bounds.min_x)
+    let qy = quantize_u16(cy, bounds.min_y, bounds.max_y - bounds.min_y)
+    morton2d(qx, qy)
+}
+
+priv fn sift_down_u64(mut xs: Vec<u64>, start: u64, count: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < count {
+        let child = root * 2u64 + 1u64
+        let best = root
+        if xs[best] < xs[child] { best = child }
+        if child + 1u64 < count && xs[best] < xs[child + 1u64] { best = child + 1u64 }
+        if best == root { return }
+        let tmp = xs[root]
+        xs[root] = xs[best]
+        xs[best] = tmp
+        root = best
+    }
+}
+
+/// Lean monomorphic zero-alloc in-place heapsort for `Vec<u64>` (avoids `std.Vec.sort` WASM bloat).
+priv fn sort_u64_inplace(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_u64(mut xs, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = xs[end]
+        xs[end] = xs[0]
+        xs[0] = tmp
+        sift_down_u64(mut xs, 0u64, end)
+    }
+}
+
+/// Return item indices `0..boxes.len()` sorted along the 2D Morton Z-order curve.
+pub fn morton_order_soa(boxes: SpatialBox.SoA) -> Vec<u32> {
+    let n = boxes.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    if n == 0u64 {
+        return out
+    }
+    let xs0: [f32] = boxes.min_x.view_of()
+    let ys0: [f32] = boxes.min_y.view_of()
+    let xs1: [f32] = boxes.max_x.view_of()
+    let ys1: [f32] = boxes.max_y.view_of()
+    let world = SpatialBox {
+        min_x: xs0[0],
+        min_y: ys0[0],
+        max_x: xs1[0],
+        max_y: ys1[0],
+    }
+    for i in 1u64..n {
+        world = SpatialBox {
+            min_x: std.f32.min(world.min_x, xs0[i]),
+            min_y: std.f32.min(world.min_y, ys0[i]),
+            max_x: std.f32.max(world.max_x, xs1[i]),
+            max_y: std.f32.max(world.max_y, ys1[i]),
+        }
+    }
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let cx = 0.5 * (xs0[i] + xs1[i])
+        let cy = 0.5 * (ys0[i] + ys1[i])
+        let code = morton_code_in_bounds(cx, cy, world)
+        keys.push((code.to_u64() << 32u64) | i)
+    }
+    sort_u64_inplace(mut keys)
+    for i in 0u64..n {
+        out.push((keys[i] & 0xFFFF_FFFFu64).to_u32())
+    }
+    out
+}
+
+// Reference: scalar AABB overlap scan over SoA columns.
+pub fn query_rect_scalar(boxes: SpatialBox.SoA, view_box: SpatialBox, mut out: Vec<u32>) {
+    out.clear()
+    let n = boxes.len()
+    let min_xs: [f32] = boxes.min_x.view_of()
+    let min_ys: [f32] = boxes.min_y.view_of()
+    let max_xs: [f32] = boxes.max_x.view_of()
+    let max_ys: [f32] = boxes.max_y.view_of()
+    for i in 0u64..n {
+        if min_xs[i] <= view_box.max_x
+            && max_xs[i] >= view_box.min_x
+            && min_ys[i] <= view_box.max_y
+            && max_ys[i] >= view_box.min_y
+        {
+            out.push(i.to_u32())
+        }
+    }
+}
+
+// Kernel: 4-wide SIMD AABB overlap scan over SoA columns with scalar tail.
+pub fn query_rect_simd(boxes: SpatialBox.SoA, view_box: SpatialBox, mut out: Vec<u32>) {
+    out.clear()
+    let n = boxes.len()
+    let min_xs: [f32] = boxes.min_x.view_of()
+    let min_ys: [f32] = boxes.min_y.view_of()
+    let max_xs: [f32] = boxes.max_x.view_of()
+    let max_ys: [f32] = boxes.max_y.view_of()
+
+    let v_min_x = std.simd.f32x4.splat(view_box.min_x)
+    let v_min_y = std.simd.f32x4.splat(view_box.min_y)
+    let v_max_x = std.simd.f32x4.splat(view_box.max_x)
+    let v_max_y = std.simd.f32x4.splat(view_box.max_y)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let bx0 = std.simd.f32x4.load_slice(min_xs, i)
+        let by0 = std.simd.f32x4.load_slice(min_ys, i)
+        let bx1 = std.simd.f32x4.load_slice(max_xs, i)
+        let by1 = std.simd.f32x4.load_slice(max_ys, i)
+        let hit = (bx0 <= v_max_x) & (bx1 >= v_min_x) & (by0 <= v_max_y) & (by1 >= v_min_y)
+        let bits: u32 = hit.bitmask()
+        while bits != 0u32 {
+            let lane = std.u32.trailing_zeros(bits)
+            out.push((i + lane.to_u64()).to_u32())
+            bits &= bits - 1u32
+        }
+        i += 4u64
+    }
+    while i < n {
+        if min_xs[i] <= view_box.max_x
+            && max_xs[i] >= view_box.min_x
+            && min_ys[i] <= view_box.max_y
+            && max_ys[i] >= view_box.min_y
+        {
+            out.push(i.to_u32())
+        }
+        i += 1u64
+    }
+}

@@ -1,0 +1,738 @@
+namespace vein.abi
+
+// Thin @export C-ABI / WebAssembly wrappers over pure Vein Blood packages.
+// Zero unsafe, zero host imports, host-owned output arena, std.hot generational handles.
+
+// ============================================================================
+// 1. 1M-Node Hierarchical LOD Cut (vein_lod + vein_render)
+// ============================================================================
+
+priv const LOGICAL_NODES_1M: u32 = 1_048_576u32
+
+priv struct Lod1mState {
+    priv tree: LodTree
+    priv items: Vec<LodRenderItem>
+    priv hydrate: Vec<u32>
+    priv style: DrawStyle
+    priv frame_seq: u64
+}
+
+priv fn build_1m_tree() -> LodTree fails { LodError } {
+    // Pre-size exact 69,905 clusters (1 + 16 + 256 + 4096 + 65536) to eliminate geometric Vec doubling.
+    let tree = LodTree.with_capacity(69_905u64)
+    let root = tree.add_root(
+        Aabb64.new(0.0, 0.0, 1_000_000.0, 1_000_000.0),
+        LOGICAL_NODES_1M,
+        2_097_152u32,
+        .Hydrated,
+        0xDC1F_3AFFu32,
+    )
+
+    // Build the 5-level 16-ary fractal hierarchy directly without staging Vecs for 4,368 intermediate IDs.
+    for gy1 in 0u64..4u64 {
+        for gx1 in 0u64..4u64 {
+            let x1 = gx1.to_f64() * 250_000.0
+            let y1 = gy1.to_f64() * 250_000.0
+            let c1 = tree.add_child(
+                root,
+                Aabb64.new(x1, y1, x1 + 240_000.0, y1 + 240_000.0),
+                65_536u32,
+                131_072u32,
+                .Hydrated,
+                0xB818_2EFFu32,
+            )?
+            for gy2 in 0u64..4u64 {
+                for gx2 in 0u64..4u64 {
+                    let x2 = x1 + gx2.to_f64() * 60_000.0
+                    let y2 = y1 + gy2.to_f64() * 60_000.0
+                    let c2 = tree.add_child(
+                        c1,
+                        Aabb64.new(x2, y2, x2 + 58_000.0, y2 + 58_000.0),
+                        4_096u32,
+                        8_192u32,
+                        .Hydrated,
+                        0x8F11_24FFu32,
+                    )?
+                    for gy3 in 0u64..4u64 {
+                        for gx3 in 0u64..4u64 {
+                            let x3 = x2 + gx3.to_f64() * 14_500.0
+                            let y3 = y2 + gy3.to_f64() * 14_500.0
+                            let c3 = tree.add_child(
+                                c2,
+                                Aabb64.new(x3, y3, x3 + 14_000.0, y3 + 14_000.0),
+                                256u32,
+                                512u32,
+                                .Hydrated,
+                                0x6B0C_1BFFu32,
+                            )?
+                            for gy4 in 0u64..4u64 {
+                                for gx4 in 0u64..4u64 {
+                                    let x4 = x3 + gx4.to_f64() * 3_500.0
+                                    let y4 = y3 + gy4.to_f64() * 3_500.0
+                                    let _leaf = tree.add_child(
+                                        c3,
+                                        Aabb64.new(x4, y4, x4 + 3_200.0, y4 + 3_200.0),
+                                        16u32,
+                                        32u32,
+                                        .Hydrated,
+                                        0x3D06_10FFu32,
+                                    )?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tree.finalize()
+    tree
+}
+
+/// Allocate and finalize a 1,048,576-node (69,905-cluster) hierarchical LOD engine handle.
+@export("vein_lod_1m_create")
+pub fn vein_lod_1m_create() -> u64 {
+    let tree = build_1m_tree() catch { LodError.InvalidParent => return 0u64 }
+    let state = Lod1mState {
+        tree,
+        items: Vec.with_capacity<LodRenderItem>(512u64),
+        hydrate: Vec.with_capacity<u32>(64u64),
+        style: DrawStyle.default(),
+        frame_seq: 0u64,
+    }
+    match std.hot.try_box_new(move state) {
+        .Ok(h) => h
+        .Err(_s) => 0u64
+    }
+}
+
+/// Destroy a 1M-node LOD engine handle.
+@export("vein_lod_1m_destroy")
+pub fn vein_lod_1m_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Lod1mState>(handle) { VEIN_OK } else { VEIN_E_HANDLE }
+}
+
+/// Return the number of hierarchical clusters in the 1M-node LOD tree (0 on bad handle).
+@export("vein_lod_1m_cluster_count")
+pub fn vein_lod_1m_cluster_count(handle: u64) -> u32 {
+    std.hot.try_with_box<Lod1mState, u32>(handle) { s => s.tree.cluster_count() } ?? 0u32
+}
+
+/// Run real O(visited) `vein_lod.compute_lod_cut_monotone` over the 1M-node hierarchy,
+/// writing packed `NodeInstance` records straight into caller-owned `out_nodes` (zero intermediate DrawList copy).
+@export("vein_lod_cut_1m")
+pub fn vein_lod_cut_1m(
+    handle: u64,
+    mut hdr: VeinFrameHdr,
+    expand_px: f32,
+    fade_band_px: f32,
+    max_primitives: u32,
+    mut out_nodes: [NodeInstance],
+) -> i32 {
+    if hdr.abi_version != VEIN_ABI_VERSION {
+        hdr.status = VEIN_E_VERSION
+        return VEIN_E_VERSION
+    }
+    let res = std.hot.try_with_box_mut<Lod1mState, i32>(handle) { mut s =>
+        let cam = Camera64.new(hdr.cx, hdr.cy, hdr.zoom, hdr.vw, hdr.vh)
+        let policy = LodPolicy.new(expand_px, fade_band_px, max_primitives)
+        let _stats = compute_lod_cut_monotone(s.tree, cam, policy, mut s.items, mut s.hydrate)
+
+        let items = s.items.view_of()
+        let needed = items.len()
+        let cap = out_nodes.len()
+        let write_n = if needed < cap { needed } else { cap }
+        let style = s.style
+        let min_label_px = if style.min_label_px > 0.0f32 { style.min_label_px } else { 0.0f32 }
+        let pad = if style.label_padding_px > 0.0f32 { style.label_padding_px } else { 0.0f32 }
+        let label_count: u32 = 0u32
+
+        for i in 0u64..write_n {
+            let item = items[i]
+            let w = item.local_bounds.width()
+            let h = item.local_bounds.height()
+            let half_min = 0.5f32 * std.f32.min(w, h)
+            let rad = std.f32.min(style.corner_radius, half_min)
+            let flags = if item.is_proxy { NODE_FLAG_PROXY } else { 0u32 }
+            out_nodes[i] = NodeInstance {
+                x: item.local_bounds.min_x,
+                y: item.local_bounds.min_y,
+                w,
+                h,
+                z_elevation: item.depth.to_f32() * style.depth_elevation_step,
+                tilt_x: 0.0f32,
+                tilt_y: 0.0f32,
+                corner_radius: if rad > 0.0f32 { rad } else { 0.0f32 },
+                fill_rgba: item.proxy_color,
+                border_rgba: style.border_rgba,
+                flags,
+                lod_alpha: item.alpha,
+                node_key: item.cluster_id,
+            }
+            if item.screen_px >= min_label_px && item.alpha > 0.01f32 && (w - 2.0f32 * pad) > 0.0f32 {
+                label_count += 1u32
+            }
+        }
+
+        s.frame_seq += 1u64
+        hdr.frame_seq = s.frame_seq
+        hdr.node_count = needed.to_u32()
+        hdr.edge_count = 0u32
+        hdr.bus_count = 0u32
+        hdr.label_count = label_count
+        hdr.total_logical_nodes = LOGICAL_NODES_1M
+
+        if needed > cap {
+            hdr.flags = (hdr.flags & (0xFFFF_FFFFu32 ^ FRAME_FLAG_FULL_REDRAW)) | FRAME_FLAG_TRUNCATED
+            hdr.status = VEIN_E_CAPACITY
+            VEIN_E_CAPACITY
+        } else {
+            hdr.flags = (hdr.flags & (0xFFFF_FFFFu32 ^ FRAME_FLAG_TRUNCATED)) | FRAME_FLAG_FULL_REDRAW
+            hdr.status = VEIN_OK
+            VEIN_OK
+        }
+    }
+    match res {
+        .Some(rc) => rc
+        .None => {
+            hdr.status = VEIN_E_HANDLE
+            VEIN_E_HANDLE
+        }
+    }
+}
+
+// ============================================================================
+// 2. Real 2,433-Gate Conway's Game of Life Hardware Circuit (vein_demos)
+// ============================================================================
+
+/// Create a real 2,433-gate 8x8 toroidal Game of Life hardware circuit.
+/// `pattern`: 0=Glider, 1=Blinker, 2=Toad, 3=RPentomino, >=4=empty grid.
+@export("vein_life_create")
+pub fn vein_life_create(pattern: u32) -> u64 {
+    let .Ok(life) = (try LifeCircuit.new()) else { return 0u64 }
+    let loaded = match pattern {
+        0u32 => try life.load_pattern(LifePattern.Glider)
+        1u32 => try life.load_pattern(LifePattern.Blinker)
+        2u32 => try life.load_pattern(LifePattern.Toad)
+        3u32 => try life.load_pattern(LifePattern.RPentomino)
+        _ => try life.load_bits(0u64)
+    }
+    if loaded.is_err() {
+        return 0u64
+    }
+    match std.hot.try_box_new(move life) {
+        .Ok(h) => h
+        .Err(_l) => 0u64
+    }
+}
+
+/// Destroy a `LifeCircuit` handle.
+@export("vein_life_destroy")
+pub fn vein_life_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<LifeCircuit>(handle) { VEIN_OK } else { VEIN_E_HANDLE }
+}
+
+/// Load a 64-bit initial grid pattern into the 64 hardware DFF flip-flops.
+@export("vein_life_load_bits")
+pub fn vein_life_load_bits(handle: u64, bits: u64) -> i32 {
+    let res = std.hot.try_with_box_mut<LifeCircuit, i32>(handle) { mut life =>
+        if (try life.load_bits(bits)).is_ok() { VEIN_OK } else { VEIN_E_EXEC }
+    }
+    res ?? VEIN_E_HANDLE
+}
+
+/// Clock the 2,433-gate Game of Life hardware circuit forward by `steps` generations.
+@export("vein_life_step")
+pub fn vein_life_step(handle: u64, steps: u32) -> i32 {
+    let res = std.hot.try_with_box_mut<LifeCircuit, i32>(handle) { mut life =>
+        for _ in 0u32..steps {
+            let r = try life.step_generation()
+            if r.is_err() {
+                return VEIN_E_EXEC
+            }
+        }
+        VEIN_OK
+    }
+    res ?? VEIN_E_HANDLE
+}
+
+/// Read the live 64-bit LED grid directly from the 64 hardware DFF outputs (0 on bad handle).
+@export("vein_life_grid")
+pub fn vein_life_grid(handle: u64) -> u64 {
+    let res = std.hot.try_with_box<LifeCircuit, u64>(handle) { life =>
+        (try life.read_grid_u64()).unwrap_or(0u64)
+    }
+    res ?? 0u64
+}
+
+/// Return the compiled hardware logic gate count (2,433 for LifeCircuit; 0 on bad handle).
+@export("vein_life_gate_count")
+pub fn vein_life_gate_count(handle: u64) -> u32 {
+    std.hot.try_with_box<LifeCircuit, u32>(handle) { life => life.gate_count() } ?? 0u32
+}
+
+/// Return the elapsed generation count (0 on bad handle).
+@export("vein_life_generation")
+pub fn vein_life_generation(handle: u64) -> u64 {
+    std.hot.try_with_box<LifeCircuit, u64>(handle) { life => life.generation() } ?? 0u64
+}
+
+// ============================================================================
+// 3. Real 5-Layer Digit Classifier CNN (vein_cnn)
+// ============================================================================
+
+priv struct CnnState {
+    priv model: vein.cnn.DigitCnn
+    priv scratch: vein.cnn.CnnScratch
+}
+
+/// Create a trained 5-layer `DigitCnn` with reusable zero-alloc forward scratch buffers.
+@export("vein_cnn_create")
+pub fn vein_cnn_create() -> u64 {
+    let state = CnnState {
+        model: vein.cnn.DigitCnn.new(),
+        scratch: vein.cnn.CnnScratch.new(),
+    }
+    match std.hot.try_box_new(move state) {
+        .Ok(h) => h
+        .Err(_s) => 0u64
+    }
+}
+
+/// Destroy a `DigitCnn` handle.
+@export("vein_cnn_destroy")
+pub fn vein_cnn_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<CnnState>(handle) { VEIN_OK } else { VEIN_E_HANDLE }
+}
+
+/// Write the canonical 8x8 (64-float) bitmap for `digit` (`0..=9`) into `out_pixels`.
+@export("vein_cnn_canonical_digit")
+pub fn vein_cnn_canonical_digit(digit: u32, mut out_pixels: [f32]) -> i32 {
+    if digit >= 10u32 {
+        return VEIN_E_RANGE
+    }
+    if out_pixels.len() < vein.cnn.CNN_INPUT_LEN {
+        return VEIN_E_CAPACITY
+    }
+    let .Ok(img) = (try vein.cnn.canonical_digit(digit.to_u8())) else { return VEIN_E_CNN }
+    for i in 0u64..vein.cnn.CNN_INPUT_LEN {
+        out_pixels[i] = img[i]
+    }
+    VEIN_OK
+}
+
+/// Run real 5-layer CNN forward inference on 64 floats, writing 10 softmax probabilities
+/// into `out_probs` and returning the predicted digit `0..=9` (or negative `VEIN_E_*`).
+@export("vein_cnn_predict")
+pub fn vein_cnn_predict(handle: u64, input_pixels: [f32], mut out_probs: [f32]) -> i32 {
+    if input_pixels.len() != vein.cnn.CNN_INPUT_LEN {
+        return VEIN_E_ARG
+    }
+    if out_probs.len() < vein.cnn.CNN_OUTPUT_LEN {
+        return VEIN_E_CAPACITY
+    }
+    let res = std.hot.try_with_box_mut<CnnState, i32>(handle) { mut s =>
+        let .Ok(pred) = (try s.model.forward_into(input_pixels, mut s.scratch)) else {
+            return VEIN_E_CNN
+        }
+        let probs = s.scratch.probs_view()
+        for i in 0u64..vein.cnn.CNN_OUTPUT_LEN {
+            out_probs[i] = probs[i]
+        }
+        pred.to_i32()
+    }
+    res ?? VEIN_E_HANDLE
+}
+
+// ============================================================================
+// 4. Real Shader Graph WGSL Compiler & CPU Evaluator (vein_demos)
+// ============================================================================
+
+priv fn build_shader_graph(preset: u32, density: f32, ripple_freq: f32) -> ShaderGraph {
+    let _p = preset
+    let bp = arterial_blood_preset()
+    let g = bp.graph
+    if std.f32.is_finite(ripple_freq) && ripple_freq > 0.0f32 {
+        let _ok = g.set_op(2u32, ShaderOp.RippleHeight { uv: 0u32, time: 1u32, freq: ripple_freq })
+    }
+    if std.f32.is_finite(density) && density > 0.0f32 {
+        let _ok = g.set_op(bp.blood_node, ShaderOp.BeerLambertBlood { depth: bp.depth_node, density })
+    }
+    g
+}
+
+/// Compile the Vein Blood ShaderGraph to real WGSL UTF-8 bytes into `out_wgsl`.
+/// Copies `min(full_len, out_wgsl.len())` bytes and returns `full_len` (or negative `VEIN_E_*`).
+@export("vein_shader_compile_wgsl")
+pub fn vein_shader_compile_wgsl(preset: u32, density: f32, ripple_freq: f32, mut out_wgsl: [u8]) -> i32 {
+    let g = build_shader_graph(preset, density, ripple_freq)
+    let .Ok(src) = (try compile_wgsl(g)) else { return VEIN_E_SHADER }
+    let bytes: [u8] = src
+    let n = if bytes.len() < out_wgsl.len() { bytes.len() } else { out_wgsl.len() }
+    for i in 0u64..n {
+        out_wgsl[i] = bytes[i]
+    }
+    bytes.len().to_i32()
+}
+
+/// Evaluate the Vein Blood ShaderGraph at `(u, v, t)` on CPU, writing `(r, g, b)` into `out_rgb`.
+@export("vein_shader_eval_pixel")
+pub fn vein_shader_eval_pixel(
+    density: f32,
+    ripple_freq: f32,
+    u: f32,
+    v: f32,
+    t: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    if out_rgb.len() < 3u64 {
+        return VEIN_E_CAPACITY
+    }
+    let g = build_shader_graph(0u32, density, ripple_freq)
+    let .Ok((r, gv, b)) = (try eval_pixel(g, u, v, t)) else { return VEIN_E_SHADER }
+    out_rgb[0] = r
+    out_rgb[1] = gv
+    out_rgb[2] = b
+    VEIN_OK
+}
+
+// ============================================================================
+// 5. Real Viscous Shallow-Water Blood Fluid Solver (vein_fluid)
+// ============================================================================
+
+/// Create a square power-of-two (`8..=512`) viscous shallow-water `BloodField` handle.
+@export("vein_fluid_create")
+pub fn vein_fluid_create(size: u32) -> u64 {
+    let .Ok(field) = (try BloodField.new(BloodFluidConfig.with_size(size))) else { return 0u64 }
+    match std.hot.try_box_new(move field) {
+        .Ok(h) => h
+        .Err(_f) => 0u64
+    }
+}
+
+/// Destroy a `BloodField` handle.
+@export("vein_fluid_destroy")
+pub fn vein_fluid_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<BloodField>(handle) { VEIN_OK } else { VEIN_E_HANDLE }
+}
+
+/// Inject a smooth radial wave impulse into the blood heightfield.
+@export("vein_fluid_impulse")
+pub fn vein_fluid_impulse(handle: u64, x: f32, y: f32, radius: f32, strength: f32) -> i32 {
+    let res = std.hot.try_with_box_mut<BloodField, i32>(handle) { mut field =>
+        inject_impulse(mut field, x, y, radius, strength)
+        VEIN_OK
+    }
+    res ?? VEIN_E_HANDLE
+}
+
+/// Step the viscous shallow-water blood solver by `dt_s` and write camera-local heightfield floats
+/// straight into `out_heights`, returning the cell count (`w * h`) or negative `VEIN_E_*`.
+@export("vein_fluid_step")
+pub fn vein_fluid_step(handle: u64, dt_s: f32, mut out_heights: [f32]) -> i32 {
+    let res = std.hot.try_with_box_mut<BloodField, i32>(handle) { mut field =>
+        let w = field.config.width
+        let h = field.config.height
+        let n = (w * h).to_u64()
+        if out_heights.len() < n {
+            return VEIN_E_CAPACITY
+        }
+        step(mut field, dt_s)
+        let w_mask = w - 1u32
+        let h_mask = h - 1u32
+        let ox = field.origin_x
+        let oy = field.origin_y
+        let h_curr = field.h_curr.view_of()
+        for ly in 0u32..h {
+            let py = oy.wrapping_add(ly.to_i32()).cast_unsigned() & h_mask
+            let row_out = (ly * w).to_u64()
+            let row_phys = (py * w).to_u64()
+            for lx in 0u32..w {
+                let px = ox.wrapping_add(lx.to_i32()).cast_unsigned() & w_mask
+                out_heights[row_out + lx.to_u64()] = h_curr[row_phys + px.to_u64()]
+            }
+        }
+        n.to_i32()
+    }
+    res ?? VEIN_E_HANDLE
+}
+
+/// Return the discrete Lyapunov mechanical energy of the blood field (`-1.0` on bad handle).
+@export("vein_fluid_energy")
+pub fn vein_fluid_energy(handle: u64) -> f32 {
+    std.hot.try_with_box<BloodField, f32>(handle) { field => field.energy() } ?? -1.0f32
+}
+
+// ============================================================================
+// 6. Real Switch-Level CMOS MOSFET Simulator with Fault Injection (vein_exec)
+// ============================================================================
+
+priv fn decode_logic_bit(code: u32) -> Option<vein.exec.LogicBit> {
+    match code {
+        0u32 => .Some(vein.exec.LogicBit.Zero)
+        1u32 => .Some(vein.exec.LogicBit.One)
+        2u32 => .Some(vein.exec.LogicBit.Z)
+        3u32 => .Some(vein.exec.LogicBit.X)
+        _ => .None
+    }
+}
+
+priv fn encode_logic_bit(bit: vein.exec.LogicBit) -> i32 {
+    match bit {
+        vein.exec.LogicBit.Zero => 0i32
+        vein.exec.LogicBit.One => 1i32
+        vein.exec.LogicBit.Z => 2i32
+        vein.exec.LogicBit.X => 3i32
+    }
+}
+
+/// Evaluate a real physical PMOS/NMOS switch-level CMOS gate with optional fault injection.
+/// `gate_kind`: 0=NOT (2T), 1=NAND2 (4T), 2=NOR2 (4T), 3=XOR2 (12T).
+/// `a`, `b`: 4-state LogicBit codes (`0=Zero, 1=One, 2=Z, 3=X`).
+/// `fault`: `0=NONE, 1=SHORT_OUT_GND, 2=SHORT_OUT_VDD, 3=CUT_PMOS`.
+/// Returns settled 4-state output (`0=Zero, 1=One, 2=Z, 3=X`) or negative `VEIN_E_*`.
+@export("vein_cmos_eval_gate")
+pub fn vein_cmos_eval_gate(gate_kind: u32, a: u32, b: u32, fault: u32) -> i32 {
+    if gate_kind > 3u32 || fault > 3u32 {
+        return VEIN_E_RANGE
+    }
+    let .Some(bit_a) = decode_logic_bit(a) else { return VEIN_E_RANGE }
+    let .Some(bit_b) = decode_logic_bit(b) else { return VEIN_E_RANGE }
+
+    let net = vein.exec.CmosNet.new()
+    let in_a = net.add_input(bit_a)
+    let in_b = net.add_input(bit_b)
+    let y_res = match gate_kind {
+        0u32 => try vein.exec.build_cmos_not(mut net, in_a)
+        1u32 => try vein.exec.build_cmos_nand2(mut net, in_a, in_b)
+        2u32 => try vein.exec.build_cmos_nor2(mut net, in_a, in_b)
+        _ => try vein.exec.build_cmos_xor2(mut net, in_a, in_b)
+    }
+    let .Ok(y) = y_res else { return VEIN_E_CMOS }
+
+    if fault == 1u32 {
+        if (try net.set_fault_short(y, vein.exec.LogicBit.Zero, vein.exec.DriveStrength.Strong)).is_err() {
+            return VEIN_E_CMOS
+        }
+    } else if fault == 2u32 {
+        if (try net.set_fault_short(y, vein.exec.LogicBit.One, vein.exec.DriveStrength.Strong)).is_err() {
+            return VEIN_E_CMOS
+        }
+    } else if fault == 3u32 {
+        // Cut the output stage PMOS pull-up transistor(s) so pull-up path opens to High-Z.
+        if gate_kind == 0u32 {
+            if (try net.cut_mosfet(0u32)).is_err() { return VEIN_E_CMOS }
+        } else if gate_kind == 1u32 || gate_kind == 2u32 {
+            if (try net.cut_mosfet(0u32)).is_err() { return VEIN_E_CMOS }
+            if (try net.cut_mosfet(1u32)).is_err() { return VEIN_E_CMOS }
+        } else {
+            for mi in 4u32..8u32 {
+                if (try net.cut_mosfet(mi)).is_err() { return VEIN_E_CMOS }
+            }
+        }
+    }
+
+    if (try net.settle(32u32)).is_err() {
+        return VEIN_E_CMOS
+    }
+    let .Ok(out_bit) = (try net.net_bit(y)) else { return VEIN_E_CMOS }
+    encode_logic_bit(out_bit)
+}
+
+// ============================================================================
+// 7. Real Layered Graph Layout with Crossing Reduction (vein_layout)
+// ============================================================================
+
+/// Run `vein_layout.layout_layered` over flat node dimensions and directed edges.
+/// Writes top-left `(x, y)` coordinates into `(out_xs, out_ys)` and returns crossing count (`>= 0`)
+/// or negative `VEIN_E_*`.
+@export("vein_layout_layered")
+pub fn vein_layout_layered(
+    widths: [f32],
+    heights: [f32],
+    src: [u32],
+    dst: [u32],
+    node_gap: f32,
+    layer_gap: f32,
+    sweeps: u32,
+    mut out_xs: [f32],
+    mut out_ys: [f32],
+) -> i32 {
+    let n = widths.len()
+    if heights.len() != n || src.len() != dst.len() {
+        return VEIN_E_ARG
+    }
+    if out_xs.len() < n || out_ys.len() < n {
+        return VEIN_E_CAPACITY
+    }
+
+    let input = LayoutInput.new()
+    for i in 0u64..n {
+        let _id = input.add_node(widths[i], heights[i])
+    }
+    for e in 0u64..src.len() {
+        input.add_edge(src[e], dst[e])
+    }
+
+    let cfg = LayeredConfig {
+        node_gap,
+        layer_gap,
+        sweeps,
+        anchor_weight: 0.0f32,
+    }
+    let .Ok(res) = (try layout_layered(input, cfg)) else { return VEIN_E_LAYOUT }
+    for i in 0u64..n {
+        out_xs[i] = res.xs[i]
+        out_ys[i] = res.ys[i]
+    }
+    res.crossings.to_i32()
+}
+
+// ============================================================================
+// 8. Real Strict Zero-Collision Manhattan Router (vein_routing)
+// ============================================================================
+
+priv fn decode_port_side(code: u32) -> Option<PortSide> {
+    match code {
+        0u32 => .Some(PortSide.East)
+        1u32 => .Some(PortSide.West)
+        2u32 => .Some(PortSide.North)
+        3u32 => .Some(PortSide.South)
+        _ => .None
+    }
+}
+
+/// Run `vein_routing.route_manhattan_strict` over caller obstacle boxes `[min_x, min_y, max_x, max_y, ...]`.
+/// Writes polyline vertices into `(out_xs, out_ys)` and returns vertex count (`>= 2`) or typed
+/// negative `VEIN_E_ROUTE_*` status (never silently returns a colliding path).
+@export("vein_route_strict")
+pub fn vein_route_strict(
+    src_x: f32,
+    src_y: f32,
+    src_side: u32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_side: u32,
+    stub_len: f32,
+    obstacle_pad: f32,
+    obstacles_xyxy: [f32],
+    mut out_xs: [f32],
+    mut out_ys: [f32],
+) -> i32 {
+    if (obstacles_xyxy.len() % 4u64) != 0u64 {
+        return VEIN_E_ARG
+    }
+    let .Some(s_side) = decode_port_side(src_side) else { return VEIN_E_ARG }
+    let .Some(d_side) = decode_port_side(dst_side) else { return VEIN_E_ARG }
+
+    let obs_count = obstacles_xyxy.len() / 4u64
+    let obs: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(obs_count)
+    for i in 0u64..obs_count {
+        let base = i * 4u64
+        obs.push(SpatialBox.new(
+            obstacles_xyxy[base],
+            obstacles_xyxy[base + 1u64],
+            obstacles_xyxy[base + 2u64],
+            obstacles_xyxy[base + 3u64],
+        ))
+    }
+
+    let bvh = BvhIndex.build_slice(obs.view_of())
+    let base_cfg = RouteConfig.default()
+    let cfg = RouteConfig { stub_len, obstacle_pad, ..base_cfg }
+    let buf = PolylineBuffer.with_capacity(64u64)
+
+    let route = match (try route_manhattan_strict(
+        RouteAnchor.new(src_x, src_y, s_side),
+        RouteAnchor.new(dst_x, dst_y, d_side),
+        cfg,
+        obs.view_of(),
+        bvh,
+        mut buf,
+    )) {
+        .Ok(r) => r
+        .Err(RouteError.InvalidAnchor) => return VEIN_E_ARG
+        .Err(RouteError.BlockedStart) => return VEIN_E_ROUTE_BLOCKED_START
+        .Err(RouteError.BlockedGoal) => return VEIN_E_ROUTE_BLOCKED_GOAL
+        .Err(RouteError.ExpansionBudgetExceeded) => return VEIN_E_ROUTE_BUDGET
+        .Err(RouteError.NoCollisionFreePath) => return VEIN_E_ROUTE_NO_PATH
+    }
+
+    let rxs = buf.route_xs(route)
+    let rys = buf.route_ys(route)
+    let plen = rxs.len()
+    if out_xs.len() < plen || out_ys.len() < plen {
+        return VEIN_E_CAPACITY
+    }
+    for i in 0u64..plen {
+        out_xs[i] = rxs[i]
+        out_ys[i] = rys[i]
+    }
+    plen.to_i32()
+}
+
+// ============================================================================
+// 9. Real Markov Stationary Distribution & Monte Carlo Sampler (vein_state)
+// ============================================================================
+
+/// Validate an `n_states x n_states` row-stochastic Markov transition matrix, compute its exact
+/// stationary distribution into `out_stationary`, and run `steps` Monte Carlo transitions into
+/// `out_visits`. Returns `n_states` (`>= 1`) or negative `VEIN_E_*`.
+@export("vein_markov_step")
+pub fn vein_markov_step(
+    n_states: u32,
+    matrix: [f64],
+    start_state: u32,
+    steps: u32,
+    seed: u64,
+    mut out_stationary: [f64],
+    mut out_visits: [u32],
+) -> i32 {
+    if n_states == 0u32 {
+        return VEIN_E_ARG
+    }
+    let n = n_states.to_u64()
+    if out_stationary.len() < n || out_visits.len() < n {
+        return VEIN_E_CAPACITY
+    }
+
+    let .Ok(chain) = (try vein.state.MarkovChain.from_matrix(n_states, matrix)) else {
+        return VEIN_E_STATE_ERR
+    }
+    let .Ok(pi) = (try vein.state.solve_stationary(chain, 10_000u32, 1e-9)) else {
+        return VEIN_E_STATE_ERR
+    }
+
+    let counts: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n { counts.push(0u64) }
+    if (try vein.state.sample_steps_into(chain, start_state, steps.to_u64(), seed, mut counts)).is_err() {
+        return VEIN_E_STATE_ERR
+    }
+
+    for i in 0u64..n {
+        out_stationary[i] = pi[i]
+        out_visits[i] = counts[i].to_u32()
+    }
+    n_states.to_i32()
+}
+
+// ============================================================================
+// 10. Real `.vn` Graph DSL Parser, Validator & Canonicalizer (vein_schema)
+// ============================================================================
+
+/// Parse, validate, canonicalize, and print a `.vn` Graph DSL document into `out_vn`.
+/// Copies `min(full_len, out_vn.len())` bytes and returns `full_len` (`>= 0`),
+/// or `VEIN_E_MALFORMED` (invalid UTF-8) / `VEIN_E_DSL` (syntax or duplicate-id error).
+@export("vein_dsl_canonicalize")
+pub fn vein_dsl_canonicalize(input_vn: [u8], mut out_vn: [u8]) -> i32 {
+    let .Ok(src) = (try std.text.from_utf8_slice(input_vn)) else { return VEIN_E_MALFORMED }
+    let .Ok(graph) = (try vein.schema.parse_vn(src)) else { return VEIN_E_DSL }
+    let canon = vein.schema.print_vn(vein.schema.canonicalize_vn(graph))
+    let bytes: [u8] = canon
+    let n = if bytes.len() < out_vn.len() { bytes.len() } else { out_vn.len() }
+    for i in 0u64..n {
+        out_vn[i] = bytes[i]
+    }
+    bytes.len().to_i32()
+}

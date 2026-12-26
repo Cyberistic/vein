@@ -1,0 +1,139 @@
+/// Vein — n8n-Style Drag-and-Drop Agentic Workflow Builder.
+/// Native Anomaly Bloodshot 1080p30 showcase: drag node from palette -> drop onto dotted canvas
+/// -> drag-to-wire output port to input port -> drag live node while braided cables flex -> Error/Success branch flip.
+namespace bloodshot.n8n_dragdrop
+
+priv const DURATION_MS: u64 = 9200
+
+priv const INK_WHITE: ui.Color = ui.Color.srgb(245u8, 247u8, 252u8, 1.0)
+priv const INK_CYAN: ui.Color = ui.Color.srgb(103u8, 232u8, 249u8, 1.0)
+priv const INK_EMERALD: ui.Color = ui.Color.srgb(82u8, 199u8, 136u8, 1.0)
+priv const INK_RUBY: ui.Color = ui.Color.srgb(248u8, 113u8, 113u8, 1.0)
+priv const GLASS_TINT: ui.Color = ui.Color.srgb(10u8, 14u8, 24u8, 0.88)
+
+priv fn smooth01(x: f32) -> f32 {
+    let u = ui.clamp01(x)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn window_alpha(t: f32, start: f32, end: f32, fade: f32) -> f32 {
+    if t < start || t >= end { return 0.0 }
+    let a_in = smooth01((t - start) / fade)
+    let a_out = smooth01((end - t) / fade)
+    if a_in < a_out { a_in } else { a_out }
+}
+
+priv struct N8nRig {
+    pub plate: bloodshot.VideoPlate
+}
+
+priv fn draw_pill(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    title: str,
+    metric: str,
+    metric_col: ui.Color,
+    alpha: f32,
+) {
+    if alpha <= 0.01 { return }
+    let title_st = bloodshot.TypeStyle.new(17.5, ui.FACE_SEMIBOLD, INK_WHITE).tracking(-0.01)
+    let metric_st = bloodshot.TypeStyle.new(10.5, ui.FACE_MEDIUM, metric_col).tracking(0.06)
+    let tw = title_st.width(title)
+    let mw = metric_st.width(metric)
+    let pad_x = 18.0
+    let gap = 14.0
+    let pill_w = pad_x * 2.0 + tw + gap + mw
+    let pill_h = 38.0
+    let x = 28.0
+    let y = stage.canvas.h - 24.0 - pill_h
+    let rect = ui.Rect.new(x, y, pill_w, pill_h)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: alpha, ty: (1.0 - alpha) * 8.0 })
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", rect, bloodshot.PanelSpec {
+        radius: 19.0, fill: ui.Color.srgb(6u8, 9u8, 15u8, 0.82)
+    })
+    stage.surface(rect, bloodshot.gpu.Surface.glass(19.0).tinted(GLASS_TINT).rimmed(1.2), 0.94)
+    stage.type_line(mut v, "${key}_t", title, x + pad_x, y + 9.0, title_st)
+    stage.type_line(mut v, "${key}_m", metric, x + pad_x + tw + gap, y + 13.5, metric_st)
+    stage.layer_end(v)
+}
+
+impl bloodshot.Painter for N8nRig {
+    fn draw(r: N8nRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        let vid_s = if t < 9.10 { t } else { 9.10 }
+        let vid_ns = (vid_s * 1000.0).to_u64() * 1000000u64
+
+        v.stack("n8n_dragdrop", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.03, bloom_threshold: 1.24, bloom_intensity: 0.06
+                bloom_radius_px: 18.0, vignette: 0.14
+            })
+            let fi = smooth01(t / 0.25)
+            let fo = smooth01((9.2 - t) / 0.25)
+            let va = if fi < fo { fi } else { fo }
+            stage.video(r.plate, vid_ns, ui.Rect.new(0.0, 0.0, stage.canvas.w, stage.canvas.h), va)
+
+            draw_pill(mut v, mut stage, "n1",
+                "Drag nodes from palette & drop.",
+                "SATELLITE SOCKETS · SUB-FLOW CONTAINER · VEIN",
+                INK_EMERALD, window_alpha(t, 0.15, 3.45, 0.28))
+
+            draw_pill(mut v, mut stage, "n2",
+                "Wire port-to-port. Drag live.",
+                "BRAIDED BEZIER CABLES · LIVE EXECUTION PULSES",
+                INK_CYAN, window_alpha(t, 3.55, 6.80, 0.28))
+
+            draw_pill(mut v, mut stage, "n3",
+                "Live Error & Success branching.",
+                "REAL-TIME RETRY FALLBACK · ZERO STALE STATE",
+                INK_RUBY, window_alpha(t, 6.90, 9.05, 0.28))
+        }
+    }
+}
+
+priv fn build_audio() -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let track = audio.sfx.Track.new(bloodshot.ms(DURATION_MS), 48000u32)
+    track.add_harmonic_tick(1.35, 392.0, -0.25, -21.0)
+    track.add_harmonic_tick(3.25, 523.0, 0.2, -16.0)
+    track.add_harmonic_tick(5.10, 659.0, 0.25, -15.0)
+    track.add_harmonic_tick(6.85, 293.0, 0.0, -17.0)
+    track.add_harmonic_tick(8.15, 587.0, 0.1, -15.0)
+    let path = "target/n8n_dragdrop.wav"
+    bloodshot.write_wav_i16(path, track.master_clean(-23.0, -3.0))?
+    path
+}
+
+priv fn build_scene(plate: bloodshot.VideoPlate) -> bloodshot.Scene<N8nRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("PaletteDrop")
+    seq.seek(bloodshot.ms(3400))
+    let _ = seq.beat("PortWire")
+    seq.seek(bloodshot.ms(6850))
+    let _ = seq.beat("BranchFlip")
+    seq.seek(bloodshot.ms(DURATION_MS))
+    let wav_path = build_audio()?
+    bloodshot.Scene<N8nRig> {
+        title: "Vein — n8n Drag-and-Drop Workflow"
+        duration_ns: bloodshot.ms(DURATION_MS)
+        rig: N8nRig { plate }
+        geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let s1 = bloodshot.VideoSource.open("/private/tmp/vein-bloodshot-plates/p_n8n_dnd.mp4")?
+            defer s1.close()
+            let scene = build_scene(s1.plate())?
+            bloodshot.run_cli(scene)
+        } catch {
+            e => { std.sys.Stdio.eprintln("N8n DragDrop: ${e.detail}"); 1u8 }
+        }
+    }
+}

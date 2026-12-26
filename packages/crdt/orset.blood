@@ -1,0 +1,211 @@
+// Add-Wins Observed-Remove Set (OR-Set) CRDT keyed by `u64` element IDs and unique causal `Dot` tags.
+// Supports both packed `EntityId`s and `(net_id, port_id)` link pairs via `pack_pair` / `unpack_pair`.
+// Concurrent add vs remove ALWAYS converges to present (add-wins) regardless of arrival order,
+// out-of-order remove-before-add, or duplicate delivery.
+
+/// Pack two `u32` identifiers (e.g. `net_id` and `port_id`) losslessly into a `u64` OR-Set key.
+pub fn pack_pair(hi: u32, lo: u32) -> u64 {
+    (hi.to_u64() << 32u64) | lo.to_u64()
+}
+
+/// Unpack a `u64` OR-Set key back into `(hi, lo)`.
+pub fn unpack_pair(packed: u64) -> (u32, u32) {
+    ((packed >> 32u64).to_u32(), (packed & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Add-Wins Observed-Remove Set (`OrLinkSet`) keyed by `u64` with causal `Dot` tags.
+pub struct OrLinkSet {
+    priv live: Map<u64, Vec<Dot>>
+    priv removed: Set<Dot>
+}
+
+/// Create an empty `OrLinkSet`.
+pub fn OrLinkSet.new() -> OrLinkSet {
+    OrLinkSet {
+        live: Map.new<u64, Vec<Dot>>()
+        removed: Set.new<Dot>()
+    }
+}
+
+/// Number of currently live elements in the set.
+pub fn OrLinkSet.len(s: OrLinkSet) -> u64 {
+    s.live.len()
+}
+
+/// Number of tombstoned dots recorded in the set.
+pub fn OrLinkSet.tombstone_count(s: OrLinkSet) -> u64 {
+    s.removed.len()
+}
+
+/// True iff `elem` has at least one live (non-removed) causal dot.
+pub fn OrLinkSet.contains(s: OrLinkSet, elem: u64) -> bool {
+    if s.live.get_view(elem) is .Some(dots) {
+        !dots.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Return a sorted list of currently observed live dots for `elem`.
+/// Callers broadcast these dots in a disconnect/remove op to achieve add-wins semantics.
+pub fn OrLinkSet.observed_dots(s: OrLinkSet, elem: u64) -> Vec<Dot> {
+    if s.live.get_view(elem) is .Some(dots) {
+        let out: Vec<Dot> = Vec.with_capacity<Dot>(dots.len())
+        for i in 0..dots.len() {
+            out.push(dots[i])
+        }
+        out.sort()
+        out
+    } else {
+        []
+    }
+}
+
+/// Add `elem` tagged with a unique causal `dot`.
+/// Returns `true` if `dot` was newly added to `live`; ignored if `dot` was already tombstoned.
+pub fn OrLinkSet.add(mut s: OrLinkSet, elem: u64, dot: Dot) -> bool {
+    if s.removed.contains(dot) {
+        return false
+    }
+    let dots = s.live.remove(elem) ?? []
+    if dots.contains(dot) {
+        s.live.insert(elem, move dots)
+        return false
+    }
+    dots.push(dot)
+    dots.sort()
+    s.live.insert(elem, move dots)
+    true
+}
+
+/// Remove a specific observed `dot` for `elem`.
+/// Records `dot` in `removed` even if the corresponding `add` has not yet arrived (commutativity).
+pub fn OrLinkSet.remove_dot(mut s: OrLinkSet, elem: u64, dot: Dot) -> bool {
+    let newly_tomb = s.removed.insert(dot)
+    if s.live.remove(elem) is .Some(dots) {
+        let keep: Vec<Dot> = []
+        let removed_live = false
+        for i in 0..dots.len() {
+            if dots[i] == dot {
+                removed_live = true
+            } else {
+                keep.push(dots[i])
+            }
+        }
+        if !keep.is_empty() {
+            s.live.insert(elem, move keep)
+        }
+        newly_tomb || removed_live
+    } else {
+        newly_tomb
+    }
+}
+
+/// Remove all `observed` dots for `elem` (concurrent adds with fresh dots survive!).
+pub fn OrLinkSet.remove_dots(mut s: OrLinkSet, elem: u64, observed: [Dot]) -> bool {
+    let changed = false
+    for i in 0..observed.len() {
+        if s.remove_dot(elem, observed[i]) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Deep copy of an `OrLinkSet`.
+pub fn OrLinkSet.clone_set(s: OrLinkSet) -> OrLinkSet {
+    let out = OrLinkSet.new()
+    let rv = s.removed.items_view()
+    for i in 0..rv.len() {
+        let _ = out.removed.insert(rv[i])
+    }
+    let kv = s.live.keys_view()
+    for i in 0..kv.len() {
+        let k = kv[i]
+        if s.live.get_view(k) is .Some(dots) {
+            for j in 0..dots.len() {
+                let _ = out.add(k, dots[j])
+            }
+        }
+    }
+    out
+}
+
+/// Pure join-semilattice merge of two `OrLinkSet`s: associative, commutative, idempotent, add-wins.
+pub fn OrLinkSet.merge(a: OrLinkSet, b: OrLinkSet) -> OrLinkSet {
+    let out = OrLinkSet.new()
+    let ra = a.removed.items_view()
+    for i in 0..ra.len() {
+        let _ = out.removed.insert(ra[i])
+    }
+    let rb = b.removed.items_view()
+    for i in 0..rb.len() {
+        let _ = out.removed.insert(rb[i])
+    }
+    let ka = a.live.keys_view()
+    for i in 0..ka.len() {
+        let k = ka[i]
+        if a.live.get_view(k) is .Some(dots) {
+            for j in 0..dots.len() {
+                let _ = out.add(k, dots[j])
+            }
+        }
+    }
+    let kb = b.live.keys_view()
+    for i in 0..kb.len() {
+        let k = kb[i]
+        if b.live.get_view(k) is .Some(dots) {
+            for j in 0..dots.len() {
+                let _ = out.add(k, dots[j])
+            }
+        }
+    }
+    out
+}
+
+/// Order-independent structural equality between two `OrLinkSet`s (live dots and tombstones).
+pub fn OrLinkSet.eq_state(a: OrLinkSet, b: OrLinkSet) -> bool {
+    if a.live.len() != b.live.len() || a.removed.len() != b.removed.len() {
+        return false
+    }
+    let rv = a.removed.items_view()
+    for i in 0..rv.len() {
+        if !b.removed.contains(rv[i]) {
+            return false
+        }
+    }
+    let kv = a.live.keys_view()
+    for i in 0..kv.len() {
+        if a.observed_dots(kv[i]) != b.observed_dots(kv[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return all currently live elements in sorted order.
+pub fn OrLinkSet.sorted_elements(s: OrLinkSet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let kv = s.live.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i])
+    }
+    out.sort()
+    out
+}
+
+/// Return all tombstoned dots in sorted order (for deterministic digesting and VGP2 checkpoints).
+pub fn OrLinkSet.sorted_tombstones(s: OrLinkSet) -> Vec<Dot> {
+    let out: Vec<Dot> = []
+    let rv = s.removed.items_view()
+    for i in 0..rv.len() {
+        out.push(rv[i])
+    }
+    out.sort()
+    out
+}
+
+/// Record a raw removed dot directly (used during snapshot restore).
+pub fn OrLinkSet.insert_tombstone(mut s: OrLinkSet, dot: Dot) {
+    let _ = s.removed.insert(dot)
+}

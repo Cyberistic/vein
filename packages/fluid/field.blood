@@ -1,0 +1,466 @@
+// Toroidal camera-following viscous shallow-water blood heightfield solver.
+// Zero-unsafe, O(1) zero-smear pan, 9-point Mehrstellen Laplacian, non-Newtonian
+// shear-thinning viscosity, absorbing border sponge, and provable CFL energy decay.
+
+/// Minimum supported grid dimension along either axis (power of two).
+pub const MIN_GRID_SIZE: u32 = 8u32
+/// Maximum supported grid dimension along either axis (power of two).
+pub const MAX_GRID_SIZE: u32 = 512u32
+/// Hard physical clamp on wave height displacement in world units.
+pub const MAX_HEIGHT: f32 = 16.0f32
+
+// Stability cap: max eigenvalue of -L9 is 16/3, so (16/3)*0.30 + 0.05 = 1.65 < 2.0 < 4.0.
+priv const CFL_MAX_ALPHA: f32 = 0.30f32
+priv const RESTORE_K: f32 = 4.0f32
+priv const MAX_RHO: f32 = 0.05f32
+priv const SPONGE_STRENGTH: f32 = 18.0f32
+priv const WETNESS_DECAY_RATE: f32 = 1.35f32
+priv const MAX_SUBSTEPS: u32 = 8u32
+priv const INV_SIX: f32 = 1.0f32 / 6.0f32
+
+/// Typed validation errors for fluid grid construction.
+@derive(Copy, Eq, Show)
+pub enum FluidError {
+    InvalidGridSize
+    InvalidConfig
+}
+
+/// Configuration for the camera-local toroidal blood heightfield.
+@derive(Copy, Eq, Show)
+pub struct BloodFluidConfig {
+    pub width: u32
+    pub height: u32
+    pub wave_speed: f32
+    pub viscosity_damping: f32
+    pub shear_thinning: f32
+    pub sponge_width: u32
+    pub cfl_max_dt: f32
+    pub world_extent: f32
+}
+
+/// Default 64x64 viscous blood fluid configuration.
+pub fn BloodFluidConfig.default() -> BloodFluidConfig {
+    BloodFluidConfig {
+        width: 64u32,
+        height: 64u32,
+        wave_speed: 120.0f32,
+        viscosity_damping: 2.4f32,
+        shear_thinning: 0.45f32,
+        sponge_width: 6u32,
+        cfl_max_dt: 1.0f32 / 60.0f32,
+        world_extent: 512.0f32,
+    }
+}
+
+/// Square power-of-two blood fluid configuration (e.g. 64, 128, 256, 512) with scaled sponge.
+pub fn BloodFluidConfig.with_size(size: u32) -> BloodFluidConfig {
+    let base = BloodFluidConfig.default()
+    let sw = if size < 16u32 { 1u32 } else if size / 10u32 > 16u32 { 16u32 } else { size / 10u32 }
+    BloodFluidConfig { width: size, height: size, sponge_width: sw, ..base }
+}
+
+priv fn is_valid_dim(n: u32) -> bool {
+    n >= MIN_GRID_SIZE && n <= MAX_GRID_SIZE && (n & (n - 1u32)) == 0u32
+}
+
+/// Validate grid dimensions and physical solver parameters.
+pub fn BloodFluidConfig.validate(cfg: BloodFluidConfig) fails { FluidError } {
+    if !is_valid_dim(cfg.width) || !is_valid_dim(cfg.height) {
+        fail .InvalidGridSize
+    }
+    let min_dim = if cfg.width < cfg.height { cfg.width } else { cfg.height }
+    let ok = cfg.wave_speed.is_finite() && cfg.wave_speed > 0.0f32
+        && cfg.viscosity_damping.is_finite() && cfg.viscosity_damping >= 0.0f32
+        && cfg.shear_thinning.is_finite() && cfg.shear_thinning >= 0.0f32 && cfg.shear_thinning < 1.0f32
+        && cfg.cfl_max_dt.is_finite() && cfg.cfl_max_dt > 0.0f32
+        && cfg.world_extent.is_finite() && cfg.world_extent > 0.0f32
+        && cfg.sponge_width * 2u32 < min_dim
+    if !ok {
+        fail .InvalidConfig
+    }
+}
+
+/// Double-buffered toroidal camera-following viscous blood heightfield.
+pub struct BloodField {
+    pub config: BloodFluidConfig
+    pub h_curr: Vec<f32>
+    pub h_prev: Vec<f32>
+    pub nx: Vec<f32>
+    pub ny: Vec<f32>
+    pub wetness: Vec<f32>
+    pub origin_x: i32
+    pub origin_y: i32
+    priv last_dt: f32
+    priv last_alpha: f32
+    priv last_rho: f32
+}
+
+priv fn compute_alpha(cfg: BloodFluidConfig, dt: f32) -> f32 {
+    let cell_dx = cfg.world_extent / cfg.width.to_f32()
+    let c_cells = cfg.wave_speed / cell_dx
+    let raw = (c_cells * dt) * (c_cells * dt)
+    std.f32.min(raw, CFL_MAX_ALPHA)
+}
+
+priv fn compute_rho(dt: f32) -> f32 {
+    std.f32.min(RESTORE_K * dt * dt, MAX_RHO)
+}
+
+priv fn zero_vec(len: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len { v.push(0.0f32) }
+    v
+}
+
+/// Allocate a calm, zero-initialized toroidal blood heightfield.
+pub fn BloodField.new(config: BloodFluidConfig) -> BloodField fails { FluidError } {
+    config.validate()?
+    let n = (config.width * config.height).to_u64()
+    let dt0 = config.cfl_max_dt
+    BloodField {
+        config,
+        h_curr: zero_vec(n),
+        h_prev: zero_vec(n),
+        nx: zero_vec(n),
+        ny: zero_vec(n),
+        wetness: zero_vec(n),
+        origin_x: 0i32,
+        origin_y: 0i32,
+        last_dt: dt0,
+        last_alpha: compute_alpha(config, dt0),
+        last_rho: compute_rho(dt0),
+    }
+}
+
+priv fn phys_index(field: BloodField, lx: i32, ly: i32) -> u64 {
+    let px = field.origin_x.wrapping_add(lx).cast_unsigned() & (field.config.width - 1u32)
+    let py = field.origin_y.wrapping_add(ly).cast_unsigned() & (field.config.height - 1u32)
+    (py * field.config.width + px).to_u64()
+}
+
+priv fn clear_cell(mut field: BloodField, idx: u64) {
+    field.h_curr[idx] = 0.0f32
+    field.h_prev[idx] = 0.0f32
+    field.nx[idx] = 0.0f32
+    field.ny[idx] = 0.0f32
+    field.wetness[idx] = 0.0f32
+}
+
+priv fn refresh_cell_grad(mut field: BloodField, lx: i32, ly: i32, inv_2dx: f32, inv_2dy: f32) {
+    let idx = phys_index(field, lx, ly)
+    let hl = field.h_curr[phys_index(field, lx.wrapping_sub(1i32), ly)]
+    let hr = field.h_curr[phys_index(field, lx.wrapping_add(1i32), ly)]
+    let hu = field.h_curr[phys_index(field, lx, ly.wrapping_sub(1i32))]
+    let hd = field.h_curr[phys_index(field, lx, ly.wrapping_add(1i32))]
+    field.nx[idx] = (hr - hl) * inv_2dx
+    field.ny[idx] = (hd - hu) * inv_2dy
+}
+
+priv fn refresh_normals(mut field: BloodField) {
+    let w = field.config.width
+    let h = field.config.height
+    let inv_2dx = 0.5f32 * w.to_f32() / field.config.world_extent
+    let inv_2dy = 0.5f32 * h.to_f32() / field.config.world_extent
+    for ly in 0u32..h {
+        let lyi = ly.to_i32()
+        for lx in 0u32..w {
+            refresh_cell_grad(mut field, lx.to_i32(), lyi, inv_2dx, inv_2dy)
+        }
+    }
+}
+
+priv fn sponge_damping_rate(lx: u32, ly: u32, w: u32, h: u32, sw: u32) -> f32 {
+    if sw == 0u32 { return 0.0f32 }
+    let dx = if lx < w - 1u32 - lx { lx } else { w - 1u32 - lx }
+    let dy = if ly < h - 1u32 - ly { ly } else { h - 1u32 - ly }
+    let d = if dx < dy { dx } else { dy }
+    if d >= sw { return 0.0f32 }
+    let t = (sw - d).to_f32() / sw.to_f32()
+    SPONGE_STRENGTH * t * t
+}
+
+/// Inject a smooth radial splash or wave impulse at camera-local cell coordinates `(local_x, local_y)`.
+pub fn inject_impulse(mut field: BloodField, local_x: f32, local_y: f32, radius: f32, strength: f32) {
+    if !local_x.is_finite() || !local_y.is_finite() || !radius.is_finite() || !strength.is_finite() {
+        return
+    }
+    if radius <= 0.0f32 || strength == 0.0f32 { return }
+    let w = field.config.width
+    let h = field.config.height
+    let max_r = std.f32.max(w.to_f32(), h.to_f32()) * 0.5f32
+    let r = std.f32.min(radius, max_r)
+    let r2 = r * r
+    let s = std.f32.clamp(strength, -MAX_HEIGHT, MAX_HEIGHT)
+
+    let x0 = std.f32.max(0.0f32, std.f32.floor(local_x - r)).to_i32_sat()
+    let x1 = std.f32.min((w - 1u32).to_f32(), std.f32.ceil(local_x + r)).to_i32_sat()
+    let y0 = std.f32.max(0.0f32, std.f32.floor(local_y - r)).to_i32_sat()
+    let y1 = std.f32.min((h - 1u32).to_f32(), std.f32.ceil(local_y + r)).to_i32_sat()
+    if x0 > x1 || y0 > y1 { return }
+
+    for ly in y0..=y1 {
+        let dy = ly.to_f32() - local_y
+        for lx in x0..=x1 {
+            let dx = lx.to_f32() - local_x
+            let d2 = dx * dx + dy * dy
+            if d2 < r2 {
+                let u = 1.0f32 - d2 / r2
+                let delta = s * u * u
+                let idx = phys_index(field, lx, ly)
+                field.h_curr[idx] = std.f32.clamp(field.h_curr[idx] + delta, -MAX_HEIGHT, MAX_HEIGHT)
+                field.h_prev[idx] = std.f32.clamp(field.h_prev[idx] + delta, -MAX_HEIGHT, MAX_HEIGHT)
+                let wet = field.wetness[idx] + std.f32.abs(delta) * 0.35f32
+                field.wetness[idx] = std.f32.clamp(wet, 0.0f32, 1.0f32)
+            }
+        }
+    }
+
+    // Keep cached gradient normals strictly synchronized on the affected neighborhood.
+    let inv_2dx = 0.5f32 * w.to_f32() / field.config.world_extent
+    let inv_2dy = 0.5f32 * h.to_f32() / field.config.world_extent
+    let gx0 = if x0 > 0i32 { x0 - 1i32 } else { 0i32 }
+    let gx1 = if x1 + 1i32 < w.to_i32() { x1 + 1i32 } else { w.to_i32() - 1i32 }
+    let gy0 = if y0 > 0i32 { y0 - 1i32 } else { 0i32 }
+    let gy1 = if y1 + 1i32 < h.to_i32() { y1 + 1i32 } else { h.to_i32() - 1i32 }
+    for ly in gy0..=gy1 {
+        for lx in gx0..=gx1 {
+            refresh_cell_grad(mut field, lx, ly, inv_2dx, inv_2dy)
+        }
+    }
+}
+
+/// Inject a bow-crest / stern-trough dipole wake for dragged nodes or traveling wire pulses.
+pub fn inject_dipole(
+    mut field: BloodField,
+    local_x: f32,
+    local_y: f32,
+    vx: f32,
+    vy: f32,
+    radius: f32,
+    strength: f32,
+) {
+    if !vx.is_finite() || !vy.is_finite() { return }
+    let speed = std.f32.hypot(vx, vy)
+    if speed <= 1e-5f32 {
+        inject_impulse(mut field, local_x, local_y, radius, strength)
+        return
+    }
+    let ux = vx / speed
+    let uy = vy / speed
+    let off = radius * 0.5f32
+    inject_impulse(mut field, local_x + ux * off, local_y + uy * off, radius, strength)
+    inject_impulse(mut field, local_x - ux * off, local_y - uy * off, radius, -0.8f32 * strength)
+}
+
+/// Shift the toroidal camera origin by integer cells with zero interior smear,
+/// clearing only the newly exposed border strips to resting depth `0.0`.
+pub fn pan_origin(mut field: BloodField, dx_cells: i32, dy_cells: i32) {
+    if dx_cells == 0i32 && dy_cells == 0i32 { return }
+    field.origin_x = field.origin_x.wrapping_add(dx_cells)
+    field.origin_y = field.origin_y.wrapping_add(dy_cells)
+
+    let w = field.config.width
+    let h = field.config.height
+    let adx = dx_cells.unsigned_abs()
+    let ady = dy_cells.unsigned_abs()
+    if adx >= w || ady >= h {
+        let n = (w * h).to_u64()
+        for i in 0..n { clear_cell(mut field, i) }
+        return
+    }
+
+    if dx_cells > 0i32 {
+        let start_x = w - adx
+        for ly in 0u32..h {
+            let lyi = ly.to_i32()
+            for lx in start_x..w { clear_cell(mut field, phys_index(field, lx.to_i32(), lyi)) }
+        }
+    } else if dx_cells < 0i32 {
+        for ly in 0u32..h {
+            let lyi = ly.to_i32()
+            for lx in 0u32..adx { clear_cell(mut field, phys_index(field, lx.to_i32(), lyi)) }
+        }
+    }
+
+    if dy_cells > 0i32 {
+        let start_y = h - ady
+        for ly in start_y..h {
+            let lyi = ly.to_i32()
+            for lx in 0u32..w { clear_cell(mut field, phys_index(field, lx.to_i32(), lyi)) }
+        }
+    } else if dy_cells < 0i32 {
+        for ly in 0u32..ady {
+            let lyi = ly.to_i32()
+            for lx in 0u32..w { clear_cell(mut field, phys_index(field, lx.to_i32(), lyi)) }
+        }
+    }
+}
+
+priv fn step_once(mut field: BloodField, dt_sub: f32) {
+    let w = field.config.width
+    let h = field.config.height
+    let sw = field.config.sponge_width
+    let alpha = compute_alpha(field.config, dt_sub)
+    let rho = compute_rho(dt_sub)
+    // Never amplify velocity when dt increases across variable-rate calls.
+    let dt_ratio = if field.last_dt > 0.0f32 {
+        std.f32.min(dt_sub / field.last_dt, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let wet_decay = std.f32.exp(-WETNESS_DECAY_RATE * dt_sub)
+
+    for ly in 0u32..h {
+        let lyi = ly.to_i32()
+        let ly_u = lyi.wrapping_sub(1i32)
+        let ly_d = lyi.wrapping_add(1i32)
+        for lx in 0u32..w {
+            let lxi = lx.to_i32()
+            let lx_l = lxi.wrapping_sub(1i32)
+            let lx_r = lxi.wrapping_add(1i32)
+
+            let idx = phys_index(field, lxi, lyi)
+            let hc = field.h_curr[idx]
+            let hp = field.h_prev[idx]
+            let hl = field.h_curr[phys_index(field, lx_l, lyi)]
+            let hr = field.h_curr[phys_index(field, lx_r, lyi)]
+            let hu = field.h_curr[phys_index(field, lxi, ly_u)]
+            let hd = field.h_curr[phys_index(field, lxi, ly_d)]
+            let hul = field.h_curr[phys_index(field, lx_l, ly_u)]
+            let hur = field.h_curr[phys_index(field, lx_r, ly_u)]
+            let hdl = field.h_curr[phys_index(field, lx_l, ly_d)]
+            let hdr = field.h_curr[phys_index(field, lx_r, ly_d)]
+
+            let lap = (4.0f32 * (hl + hr + hu + hd) + (hul + hur + hdl + hdr) - 20.0f32 * hc) * INV_SIX
+            let v_prev = (hc - hp) * dt_ratio
+
+            // Non-Newtonian shear-thinning blood viscosity + quadratic border sponge.
+            let grad_mag = std.f32.abs(hr - hl) + std.f32.abs(hd - hu)
+            let shear = std.f32.abs(v_prev) * 4.0f32 + grad_mag * 0.5f32
+            let thin_t = std.f32.smoothstep(0.02f32, 0.80f32, shear)
+            let visc_rate = field.config.viscosity_damping * (1.0f32 - field.config.shear_thinning * thin_t)
+            let sponge_rate = sponge_damping_rate(lx, ly, w, h, sw)
+            let gamma = 0.5f32 * (visc_rate + sponge_rate) * dt_sub
+
+            // Crank-Nicolson velocity damping guarantees E^{n+1} <= E^n on every step.
+            let accel = alpha * lap - rho * hc
+            let v_next = ((1.0f32 - gamma) * v_prev + accel) / (1.0f32 + gamma)
+            field.h_prev[idx] = std.f32.clamp(hc + v_next, -MAX_HEIGHT, MAX_HEIGHT)
+
+            let wet_in = std.f32.abs(v_next) * 1.5f32 + grad_mag * 0.25f32
+            field.wetness[idx] = std.f32.clamp(field.wetness[idx] * wet_decay + wet_in, 0.0f32, 1.0f32)
+        }
+    }
+
+    std.mem.swap(mut field.h_curr, mut field.h_prev)
+    field.last_dt = dt_sub
+    field.last_alpha = alpha
+    field.last_rho = rho
+}
+
+/// Advance the shallow-water blood heightfield by `dt_s` seconds with CFL substepping
+/// and zero heap allocations.
+pub fn step(mut field: BloodField, dt_s: f32) {
+    if !dt_s.is_finite() || dt_s <= 0.0f32 { return }
+    let max_dt = field.config.cfl_max_dt
+    let max_total = max_dt * MAX_SUBSTEPS.to_f32()
+    let clamped = std.f32.min(dt_s, max_total)
+    let n_sub = std.f32.clamp(std.f32.ceil(clamped / max_dt), 1.0f32, MAX_SUBSTEPS.to_f32()).to_u32()
+    let dt_sub = clamped / n_sub.to_f32()
+    for _ in 0u32..n_sub {
+        step_once(mut field, dt_sub)
+    }
+    refresh_normals(mut field)
+}
+
+priv fn sample_bilinear(field: BloodField, buf: [f32], u: f32, v: f32) -> f32 {
+    if !u.is_finite() || !v.is_finite() { return 0.0f32 }
+    let uw = u.rem_euclid(1.0f32)
+    let vw = v.rem_euclid(1.0f32)
+    let fx = uw * field.config.width.to_f32()
+    let fy = vw * field.config.height.to_f32()
+    let fx0 = std.f32.floor(fx)
+    let fy0 = std.f32.floor(fy)
+    let tx = fx - fx0
+    let ty = fy - fy0
+    let x0 = fx0.to_i32_sat()
+    let y0 = fy0.to_i32_sat()
+    let x1 = x0.wrapping_add(1i32)
+    let y1 = y0.wrapping_add(1i32)
+
+    let v00 = buf[phys_index(field, x0, y0)]
+    let v10 = buf[phys_index(field, x1, y0)]
+    let v01 = buf[phys_index(field, x0, y1)]
+    let v11 = buf[phys_index(field, x1, y1)]
+    let top = std.f32.lerp(v00, v10, tx)
+    let bot = std.f32.lerp(v01, v11, tx)
+    std.f32.lerp(top, bot, ty)
+}
+
+/// Bilinearly sample surface height at toroidal UV `(u, v)`.
+pub fn sample_height(field: BloodField, u: f32, v: f32) -> f32 {
+    sample_bilinear(field, field.h_curr.view_of(), u, v)
+}
+
+/// Bilinearly sample surface height gradient `(dh/dx, dh/dy)` at toroidal UV `(u, v)`.
+pub fn sample_grad(field: BloodField, u: f32, v: f32) -> (f32, f32) {
+    (
+        sample_bilinear(field, field.nx.view_of(), u, v),
+        sample_bilinear(field, field.ny.view_of(), u, v),
+    )
+}
+
+/// Bilinearly sample surface agitation/wetness in `[0, 1]` at toroidal UV `(u, v)`.
+pub fn sample_wetness(field: BloodField, u: f32, v: f32) -> f32 {
+    sample_bilinear(field, field.wetness.view_of(), u, v)
+}
+
+/// Exact discrete Lyapunov mechanical energy (kinetic + 9-point wave potential).
+/// Guaranteed non-negative and monotonically non-increasing under `step()`.
+pub fn BloodField.energy(field: BloodField) -> f32 {
+    let w = field.config.width
+    let h = field.config.height
+    let alpha = field.last_alpha.to_f64()
+    let rho = field.last_rho.to_f64()
+    let w_card = 4.0 / 6.0
+    let w_diag = 1.0 / 6.0
+    let total: f64 = 0.0
+
+    for ly in 0u32..h {
+        let lyi = ly.to_i32()
+        let ly_u = lyi.wrapping_sub(1i32)
+        let ly_d = lyi.wrapping_add(1i32)
+        for lx in 0u32..w {
+            let lxi = lx.to_i32()
+            let lx_r = lxi.wrapping_add(1i32)
+
+            let i0 = phys_index(field, lxi, lyi)
+            let vc = (field.h_curr[i0] - field.h_prev[i0]).to_f64()
+            let hb = 0.5 * (field.h_curr[i0] + field.h_prev[i0]).to_f64()
+            total += vc * vc * (1.0 - 0.25 * rho) + rho * hb * hb
+
+            let ir = phys_index(field, lx_r, lyi)
+            let dvr = (field.h_curr[ir] - field.h_prev[ir]).to_f64() - vc
+            let dhr = 0.5 * (field.h_curr[ir] + field.h_prev[ir]).to_f64() - hb
+            total += alpha * w_card * (dhr * dhr - 0.25 * dvr * dvr)
+
+            let id = phys_index(field, lxi, ly_d)
+            let dvd = (field.h_curr[id] - field.h_prev[id]).to_f64() - vc
+            let dhd = 0.5 * (field.h_curr[id] + field.h_prev[id]).to_f64() - hb
+            total += alpha * w_card * (dhd * dhd - 0.25 * dvd * dvd)
+
+            let idr = phys_index(field, lx_r, ly_d)
+            let dvdr = (field.h_curr[idr] - field.h_prev[idr]).to_f64() - vc
+            let dhdr = 0.5 * (field.h_curr[idr] + field.h_prev[idr]).to_f64() - hb
+            total += alpha * w_diag * (dhdr * dhdr - 0.25 * dvdr * dvdr)
+
+            let iur = phys_index(field, lx_r, ly_u)
+            let dvur = (field.h_curr[iur] - field.h_prev[iur]).to_f64() - vc
+            let dhur = 0.5 * (field.h_curr[iur] + field.h_prev[iur]).to_f64() - hb
+            total += alpha * w_diag * (dhur * dhur - 0.25 * dvur * dvur)
+        }
+    }
+
+    let e = (0.5 * total).to_f32()
+    if e > 0.0f32 { e } else { 0.0f32 }
+}

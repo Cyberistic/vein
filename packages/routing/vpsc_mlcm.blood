@@ -1,0 +1,969 @@
+// SOTA Zero-Crossover Bus Ordering (MLCM), Bounded 1D Active-Set VPSC Nudging,
+// Concentric `RoundTaxi` Corner Filleting, and O((H+V) log(H+V) + K) Sweep-Line Crossing Classifier.
+
+/// Metadata for one interior parallel orthogonal segment in a shared bus corridor.
+@derive(Copy, Eq, Show)
+pub struct BusSegmentMeta {
+    pub pt_a: u32
+    pub pt_b: u32
+    pub coord: f32
+    pub lo: f32
+    pub hi: f32
+    pub dir_lo: i8
+    pub dir_hi: i8
+    pub net_id: u32
+    pub route_idx: u32
+    pub seg_idx: u32
+}
+
+/// One 1D variable inside a bounded active-set VPSC corridor problem.
+@derive(Copy, Eq, Show)
+pub struct VpscVar {
+    pub desired: f32
+    pub lo_bound: f32
+    pub hi_bound: f32
+    pub weight: f32
+}
+
+/// Configuration for concentric `RoundTaxi` corner filleting (`r_k = inner_radius + k * bus_gap`).
+@derive(Copy, Eq, Show)
+pub struct ConcentricFilletConfig {
+    pub inner_radius: f32
+    pub min_radius: f32
+    pub bus_gap: f32
+}
+
+/// Visual classification emitted by `detect_crossings_sweep`.
+@derive(Copy, Eq, Hash, Show)
+pub enum CrossingKind {
+    GapBreak
+    ArcBridge
+    JunctionDot
+}
+
+/// Crossing overpass, gap-break span, or same-net T-junction solder dot.
+@derive(Copy, Eq, Show)
+pub struct WireCrossing {
+    pub x: f32
+    pub y: f32
+    pub t_start: f32
+    pub t_end: f32
+    pub radius: f32
+    pub kind: CrossingKind
+    pub h_route: u32
+    pub v_route: u32
+    pub net_id: u32
+    pub horizontal_over: bool
+    pub merged_count: u16
+}
+
+// ============================================================================
+// 1. MLCM Fork-Lexicographic Bus Ordering
+// ============================================================================
+
+priv fn sign_dir(delta: f32) -> i8 {
+    if delta < -1.0e-4f32 { -1i8 } else if delta > 1.0e-4f32 { 1i8 } else { 0i8 }
+}
+
+priv fn mlcm_turn_class(dir_lo: i8, dir_hi: i8) -> u8 {
+    if dir_lo < 0i8 && dir_hi < 0i8 { 0u8 }       // U-up (nested rainbow on top)
+    else if dir_lo < 0i8 && dir_hi == 0i8 { 1u8 } // Left-up, right-straight
+    else if dir_lo == 0i8 && dir_hi < 0i8 { 2u8 } // Left-straight, right-up
+    else if dir_lo < 0i8 && dir_hi > 0i8 { 3u8 }  // Z-down (left-up, right-down)
+    else if dir_lo == 0i8 && dir_hi == 0i8 { 4u8 } // Straight through
+    else if dir_lo > 0i8 && dir_hi < 0i8 { 5u8 }  // Z-up (left-down, right-up)
+    else if dir_lo > 0i8 && dir_hi == 0i8 { 6u8 } // Left-down, right-straight
+    else if dir_lo == 0i8 && dir_hi > 0i8 { 7u8 } // Left-straight, right-down
+    else { 8u8 }                                   // U-down (nested arch on bottom)
+}
+
+/// Strict weak ordering comparator for MLCM fork-lexicographic bus ordering.
+/// Eliminates avoidable scissor crossings at bus exits and clusters opposite-turn blocks.
+pub fn mlcm_seg_less(a: BusSegmentMeta, b: BusSegmentMeta) -> bool {
+    let ca = mlcm_turn_class(a.dir_lo, a.dir_hi)
+    let cb = mlcm_turn_class(b.dir_lo, b.dir_hi)
+    if ca != cb {
+        return ca < cb
+    }
+    let key_diff: i8 = match ca {
+        0u8 => {
+            // U-up: narrower inner span sits above wider outer span.
+            let sa = a.hi - a.lo
+            let sb = b.hi - b.lo
+            if sa != sb { if sa < sb { -1i8 } else { 1i8 } }
+            else if a.lo != b.lo { if a.lo > b.lo { -1i8 } else { 1i8 } }
+            else if a.hi != b.hi { if a.hi < b.hi { -1i8 } else { 1i8 } }
+            else { 0i8 }
+        }
+        1u8 => if a.lo != b.lo { if a.lo > b.lo { -1i8 } else { 1i8 } } else { 0i8 }
+        2u8 => if a.hi != b.hi { if a.hi < b.hi { -1i8 } else { 1i8 } } else { 0i8 }
+        3u8 => {
+            // Z-down: larger lo / larger hi sits above -> 0 scissor crossings!
+            if a.lo != b.lo { if a.lo > b.lo { -1i8 } else { 1i8 } }
+            else if a.hi != b.hi { if a.hi > b.hi { -1i8 } else { 1i8 } }
+            else { 0i8 }
+        }
+        4u8 => {
+            if a.lo != b.lo { if a.lo < b.lo { -1i8 } else { 1i8 } }
+            else if a.hi != b.hi { if a.hi < b.hi { -1i8 } else { 1i8 } }
+            else { 0i8 }
+        }
+        5u8 => {
+            // Z-up: smaller lo / smaller hi sits above -> 0 scissor crossings!
+            if a.lo != b.lo { if a.lo < b.lo { -1i8 } else { 1i8 } }
+            else if a.hi != b.hi { if a.hi < b.hi { -1i8 } else { 1i8 } }
+            else { 0i8 }
+        }
+        6u8 => if a.lo != b.lo { if a.lo < b.lo { -1i8 } else { 1i8 } } else { 0i8 }
+        7u8 => if a.hi != b.hi { if a.hi > b.hi { -1i8 } else { 1i8 } } else { 0i8 }
+        _ => {
+            // U-down: wider outer span arches above narrower inner span.
+            let sa = a.hi - a.lo
+            let sb = b.hi - b.lo
+            if sa != sb { if sa > sb { -1i8 } else { 1i8 } }
+            else if a.lo != b.lo { if a.lo < b.lo { -1i8 } else { 1i8 } }
+            else if a.hi != b.hi { if a.hi > b.hi { -1i8 } else { 1i8 } }
+            else { 0i8 }
+        }
+    }
+    if key_diff != 0i8 {
+        return key_diff < 0i8
+    }
+    if a.route_idx != b.route_idx {
+        return a.route_idx < b.route_idx
+    }
+    a.seg_idx < b.seg_idx
+}
+
+/// Sort parallel segments inside a shared corridor in-place using the MLCM fork-lexicographic order.
+pub fn order_bus_mlcm(mut segs: Vec<BusSegmentMeta>) {
+    segs.sort_by { a, b =>
+        if mlcm_seg_less(a, b) { .Less }
+        else if mlcm_seg_less(b, a) { .Greater }
+        else { .Equal }
+    }
+}
+
+// ============================================================================
+// 2. Bounded 1D Active-Set VPSC Corridor Nudging
+// ============================================================================
+
+@derive(Copy)
+priv struct VpscBlock {
+    priv start: u64
+    priv end: u64
+    priv sum_w: f32
+    priv sum_wd: f32
+    priv blk_lo: f32
+    priv blk_hi: f32
+    priv x_start: f32
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo { return 0.5f32 * (lo + hi) }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Bounded 1D active-set VPSC solver (Dwyer-Marriott-Stuckey 2006) with uniform tight-corridor
+/// compression `g_eff = min(gap, width / (m + 1))`.
+/// Guarantees 0 wire-on-wire overlaps, 0 ordering inversions, and exact `[lo_bound, hi_bound]` containment.
+/// Returns the effective minimum separation `g_eff` actually enforced.
+pub fn nudge_corridor_vpsc(vars: [VpscVar], desired_gap: f32, mut out_pos: Vec<f32>) -> f32 {
+    out_pos.clear()
+    let n = vars.len()
+    if n == 0u64 {
+        return 0.0f32
+    }
+    let gap = if desired_gap > 0.0f32 && std.f32.is_finite(desired_gap) { desired_gap } else { 0.0f32 }
+    if n == 1u64 {
+        let v0 = vars[0]
+        out_pos.push(clamp_f32(v0.desired, v0.lo_bound, v0.hi_bound))
+        return gap
+    }
+
+    // Compute feasible uniform gap `g_eff` honoring tight corridor compression `width / (m + 1)`.
+    let g_eff = gap
+    let full_span = vars[n - 1u64].hi_bound - vars[0].lo_bound
+    if full_span <= 0.0f32 {
+        g_eff = 0.0f32
+    } else {
+        let uniform_tight = full_span / (n + 1u64).to_f64().to_f32()
+        if uniform_tight < g_eff {
+            g_eff = uniform_tight
+        }
+    }
+    // Enforce pairwise feasibility across arbitrary heterogeneous [lo_i, hi_j] bounds.
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let span = vars[j].hi_bound - vars[i].lo_bound
+            let avail = if span > 0.0f32 { span / (j - i).to_f64().to_f32() } else { 0.0f32 }
+            if avail < g_eff {
+                g_eff = avail
+            }
+        }
+    }
+
+    // O(n) active-set block merging stack (Pool Adjacent Violators with box clamps).
+    let blocks: Vec<VpscBlock> = Vec.with_capacity<VpscBlock>(n)
+    for i in 0u64..n {
+        let v = vars[i]
+        let w = if v.weight > 1.0e-6f32 && std.f32.is_finite(v.weight) { v.weight } else { 1.0f32 }
+        let lo = std.f32.min(v.lo_bound, v.hi_bound)
+        let hi = std.f32.max(v.lo_bound, v.hi_bound)
+        let d = if std.f32.is_finite(v.desired) { v.desired } else { 0.5f32 * (lo + hi) }
+        blocks.push(VpscBlock {
+            start: i,
+            end: i,
+            sum_w: w,
+            sum_wd: w * d,
+            blk_lo: lo,
+            blk_hi: hi,
+            x_start: clamp_f32(d, lo, hi),
+        })
+
+        while blocks.len() >= 2u64 {
+            let bn = blocks.len()
+            let prev = blocks[bn - 2u64]
+            let cur = blocks[bn - 1u64]
+            let prev_end_pos = prev.x_start + (prev.end - prev.start).to_f64().to_f32() * g_eff
+            if prev_end_pos + g_eff <= cur.x_start + 1.0e-5f32 {
+                break
+            }
+            let _c = blocks.try_pop()
+            let _p = blocks.try_pop()
+            let delta = (cur.start - prev.start).to_f64().to_f32() * g_eff
+            let sum_w = prev.sum_w + cur.sum_w
+            let sum_wd = prev.sum_wd + (cur.sum_wd - cur.sum_w * delta)
+            let blk_lo = std.f32.max(prev.blk_lo, cur.blk_lo - delta)
+            let blk_hi = std.f32.min(prev.blk_hi, cur.blk_hi - delta)
+            let x_opt = sum_wd / sum_w
+            blocks.push(VpscBlock {
+                start: prev.start,
+                end: cur.end,
+                sum_w,
+                sum_wd,
+                blk_lo,
+                blk_hi,
+                x_start: clamp_f32(x_opt, blk_lo, blk_hi),
+            })
+        }
+    }
+
+    for bi in 0u64..blocks.len() {
+        let b = blocks[bi]
+        for k in b.start..=b.end {
+            out_pos.push(b.x_start + (k - b.start).to_f64().to_f32() * g_eff)
+        }
+    }
+    g_eff
+}
+
+priv fn collect_bus_meta(
+    buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    mut h_segs: Vec<BusSegmentMeta>,
+    mut v_segs: Vec<BusSegmentMeta>,
+) {
+    let xs = buf.xs_view()
+    let ys = buf.ys_view()
+    for ri in 0u64..routes.len() {
+        let r = routes[ri]
+        let rlen = r.len.to_u64()
+        let rstart = r.start.to_u64()
+        if rlen < 4u64 || rstart + rlen > xs.len() {
+            continue
+        }
+        for si in 1u64..(rlen - 2u64) {
+            let a = rstart + si
+            let b = a + 1u64
+            let x0 = xs[a]
+            let y0 = ys[a]
+            let x1 = xs[b]
+            let y1 = ys[b]
+            if y0 == y1 && x0 != x1 && xs[a - 1u64] == x0 && xs[b + 1u64] == x1 {
+                let d_a = sign_dir(ys[a - 1u64] - y0)
+                let d_b = sign_dir(ys[b + 1u64] - y1)
+                let (lo, hi, dir_lo, dir_hi) = if x0 < x1 {
+                    (x0, x1, d_a, d_b)
+                } else {
+                    (x1, x0, d_b, d_a)
+                }
+                h_segs.push(BusSegmentMeta {
+                    pt_a: a.to_u32(),
+                    pt_b: b.to_u32(),
+                    coord: y0,
+                    lo,
+                    hi,
+                    dir_lo,
+                    dir_hi,
+                    net_id: ri.to_u32(),
+                    route_idx: ri.to_u32(),
+                    seg_idx: si.to_u32(),
+                })
+            } else if x0 == x1 && y0 != y1 && ys[a - 1u64] == y0 && ys[b + 1u64] == y1 {
+                let d_a = sign_dir(xs[a - 1u64] - x0)
+                let d_b = sign_dir(xs[b + 1u64] - x1)
+                let (lo, hi, dir_lo, dir_hi) = if y0 < y1 {
+                    (y0, y1, d_a, d_b)
+                } else {
+                    (y1, y0, d_b, d_a)
+                }
+                v_segs.push(BusSegmentMeta {
+                    pt_a: a.to_u32(),
+                    pt_b: b.to_u32(),
+                    coord: x0,
+                    lo,
+                    hi,
+                    dir_lo,
+                    dir_hi,
+                    net_id: ri.to_u32(),
+                    route_idx: ri.to_u32(),
+                    seg_idx: si.to_u32(),
+                })
+            }
+        }
+    }
+}
+
+priv fn compute_seg_corridor_bounds(
+    buf: PolylineBuffer,
+    route: PolylineRoute,
+    seg: BusSegmentMeta,
+    horizontal: bool,
+    reach: f32,
+    pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut scratch: Vec<u32>,
+) -> (f32, f32) {
+    let lo_b = seg.coord - reach
+    let hi_b = seg.coord + reach
+    if obstacles.len() == 0u64 {
+        return (lo_b, hi_b)
+    }
+    let xs = buf.xs_view()
+    let ys = buf.ys_view()
+    let rstart = route.start.to_u64()
+    let rend = rstart + route.len.to_u64() - 1u64
+    let e0x = xs[rstart]
+    let e0y = ys[rstart]
+    let e1x = xs[rend]
+    let e1y = ys[rend]
+
+    let qbox = if horizontal {
+        SpatialBox.new(seg.lo, lo_b, seg.hi, hi_b).expand(pad + 1.0f32)
+    } else {
+        SpatialBox.new(lo_b, seg.lo, hi_b, seg.hi).expand(pad + 1.0f32)
+    }
+    bvh.query_rect(qbox, mut scratch)
+    let eps = 1.0e-3f32
+    for i in 0u64..scratch.len() {
+        let idx = scratch[i].to_u64()
+        if idx >= obstacles.len() { continue }
+        let o = obstacles[idx]
+        if o.contains_point(e0x, e0y) || o.contains_point(e1x, e1y) {
+            continue
+        }
+        let op = o.expand(pad)
+        if horizontal {
+            if op.max_x <= seg.lo - eps || op.min_x >= seg.hi + eps { continue }
+            if op.max_y <= seg.coord + eps && op.max_y > lo_b { lo_b = op.max_y }
+            if op.min_y >= seg.coord - eps && op.min_y < hi_b { hi_b = op.min_y }
+        } else {
+            if op.max_y <= seg.lo - eps || op.min_y >= seg.hi + eps { continue }
+            if op.max_x <= seg.coord + eps && op.max_x > lo_b { lo_b = op.max_x }
+            if op.min_x >= seg.coord - eps && op.min_x < hi_b { hi_b = op.min_x }
+        }
+    }
+    if lo_b > hi_b {
+        return (seg.coord, seg.coord)
+    }
+    (lo_b, hi_b)
+}
+
+priv fn nudge_axis_mlcm_vpsc(
+    mut buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    mut segs: Vec<BusSegmentMeta>,
+    horizontal: bool,
+    bus_gap: f32,
+    pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+) -> u32 {
+    let n = segs.len()
+    if n < 2u64 || bus_gap <= 0.0f32 {
+        return 0u32
+    }
+    // Group segments by coordinate proximity (within bus_gap * 0.99 or exact overlap).
+    segs.sort_by { a, b =>
+        if a.coord < b.coord { .Less }
+        else if a.coord > b.coord { .Greater }
+        else if mlcm_seg_less(a, b) { .Less }
+        else if mlcm_seg_less(b, a) { .Greater }
+        else { .Equal }
+    }
+
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let vars: Vec<VpscVar> = Vec.with_capacity<VpscVar>(n)
+    let pos: Vec<f32> = Vec.with_capacity<f32>(n)
+    let clique: Vec<BusSegmentMeta> = Vec.with_capacity<BusSegmentMeta>(n)
+    let moved: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < n {
+        clique.clear()
+        clique.push(segs[i])
+        let max_coord = segs[i].coord
+        let j = i + 1u64
+        while j < n && segs[j].coord - max_coord < bus_gap - 1.0e-3f32 {
+            let overlaps = for c in 0u64..clique.len() {
+                if segs[j].lo <= clique[c].hi && clique[c].lo <= segs[j].hi {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !overlaps { break }
+            clique.push(segs[j])
+            if segs[j].coord > max_coord { max_coord = segs[j].coord }
+            j += 1u64
+        }
+
+        let m = clique.len()
+        if m >= 2u64 {
+            // Apply MLCM ordering within colliding runs (segments sharing same coord within 1e-2).
+            let r0: u64 = 0u64
+            while r0 < m {
+                let r1 = r0 + 1u64
+                while r1 < m && std.f32.abs(clique[r1].coord - clique[r0].coord) < 1.0e-2f32 {
+                    r1 += 1u64
+                }
+                if r1 - r0 >= 2u64 {
+                    let sub: Vec<BusSegmentMeta> = Vec.with_capacity<BusSegmentMeta>(r1 - r0)
+                    for k in r0..r1 { sub.push(clique[k]) }
+                    order_bus_mlcm(mut sub)
+                    for k in 0u64..sub.len() { clique[r0 + k] = sub[k] }
+                }
+                r0 = r1
+            }
+
+            let reach = bus_gap * (m + 2u64).to_f64().to_f32()
+            vars.clear()
+            for k in 0u64..m {
+                let s = clique[k]
+                let route = routes[s.route_idx.to_u64()]
+                let (lo_b, hi_b) = compute_seg_corridor_bounds(
+                    buf, route, s, horizontal, reach, pad, obstacles, bvh, mut scratch,
+                )
+                vars.push(VpscVar { desired: s.coord, lo_bound: lo_b, hi_bound: hi_b, weight: 1.0f32 })
+            }
+            let _geff = nudge_corridor_vpsc(vars.view_of(), bus_gap, mut pos)
+
+            for k in 0u64..m {
+                let s = clique[k]
+                let target = pos[k]
+                if std.f32.abs(target - s.coord) > 1.0e-4f32 {
+                    let ia = s.pt_a.to_u64()
+                    let ib = s.pt_b.to_u64()
+                    if horizontal {
+                        let xa = buf.xs_view()[ia]
+                        let xb = buf.xs_view()[ib]
+                        buf.set_pt(ia, xa, target)
+                        buf.set_pt(ib, xb, target)
+                    } else {
+                        let ya = buf.ys_view()[ia]
+                        let yb = buf.ys_view()[ib]
+                        buf.set_pt(ia, target, ya)
+                        buf.set_pt(ib, target, yb)
+                    }
+                    moved += 1u32
+                }
+            }
+        }
+        i = j
+    }
+    moved
+}
+
+/// Order overlapping parallel bus corridors via MLCM fork-lexicographic sorting and separate them
+/// using bounded 1D active-set VPSC (0 obstacle collisions, 0 wire overlaps, 0 inversions).
+pub fn order_and_nudge_buses(
+    mut buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    bus_gap: f32,
+    obstacle_pad: f32,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+) -> u32 {
+    if bus_gap <= 0.0f32 || std.f32.is_nan(bus_gap) {
+        return 0u32
+    }
+    let pad = if obstacle_pad > 0.0f32 && std.f32.is_finite(obstacle_pad) { obstacle_pad } else { 0.0f32 }
+    let h_segs: Vec<BusSegmentMeta> = []
+    let v_segs: Vec<BusSegmentMeta> = []
+    collect_bus_meta(buf, routes, mut h_segs, mut v_segs)
+    let mh = nudge_axis_mlcm_vpsc(mut buf, routes, mut h_segs, true, bus_gap, pad, obstacles, bvh)
+    let mv = nudge_axis_mlcm_vpsc(mut buf, routes, mut v_segs, false, bus_gap, pad, obstacles, bvh)
+    mh + mv
+}
+
+// ============================================================================
+// 3. Concentric `RoundTaxi` Corner Filleting
+// ============================================================================
+
+/// Compute exact concentric corner radius `r_k = inner_radius + k * bus_gap`.
+@inline(always)
+pub fn concentric_corner_radius(inner_radius: f32, track_idx: u16, bus_gap: f32) -> f32 {
+    let r0 = if inner_radius > 0.0f32 { inner_radius } else { 0.0f32 }
+    let gap = if bus_gap > 0.0f32 { bus_gap } else { 0.0f32 }
+    r0 + track_idx.to_f64().to_f32() * gap
+}
+
+priv fn push_straight_bezier(mut out: Vec<BezierRoute>, a: Vec2f, b: Vec2f) {
+    let p1 = Vec2f.new(a.x + (b.x - a.x) * 0.33333334f32, a.y + (b.y - a.y) * 0.33333334f32)
+    let p2 = Vec2f.new(a.x + (b.x - a.x) * 0.6666667f32, a.y + (b.y - a.y) * 0.6666667f32)
+    out.push(BezierRoute { p0: a, p1, p2, p3: b })
+}
+
+/// Lower orthogonal polylines with track indices `track_indices` into concentric `RoundTaxi`
+/// cubic Beziers (`r_k = r_0 + k * d`) with group-safe pullback clamping.
+/// Returns the total number of rounded corner fillets emitted.
+pub fn fillet_concentric_bus(
+    buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    track_indices: [u16],
+    cfg: ConcentricFilletConfig,
+    mut out_curves: Vec<BezierRoute>,
+) -> u32 {
+    out_curves.clear()
+    let kappa90 = 0.55228475f32
+    let gap = if cfg.bus_gap > 0.0f32 { cfg.bus_gap } else { 0.0f32 }
+    let r_min = if cfg.min_radius > 0.0f32 { cfg.min_radius } else { 0.0f32 }
+
+    // Group-safe inner radius check across all tracks so concentric spacing is preserved whenever feasible.
+    let r0_group = if cfg.inner_radius > 0.0f32 { cfg.inner_radius } else { 0.0f32 }
+    let r0_max = r0_group
+    for ri in 0u64..routes.len() {
+        let xs = buf.route_xs(routes[ri])
+        let ys = buf.route_ys(routes[ri])
+        let n = xs.len()
+        if n < 3u64 { continue }
+        let k = if ri < track_indices.len() { track_indices[ri] } else { 0u16 }
+        let kf = k.to_f64().to_f32()
+        for i in 1u64..(n - 1u64) {
+            let l0 = std.f32.abs(xs[i] - xs[i - 1u64]) + std.f32.abs(ys[i] - ys[i - 1u64])
+            let l1 = std.f32.abs(xs[i + 1u64] - xs[i]) + std.f32.abs(ys[i + 1u64] - ys[i])
+            let avail = 0.5f32 * std.f32.min(l0, l1)
+            let cand_r0 = avail - kf * gap
+            if cand_r0 < r0_max {
+                r0_max = cand_r0
+            }
+        }
+    }
+    let use_group_r0 = r0_max >= r_min
+    let eff_r0 = if use_group_r0 { r0_max } else { r0_group }
+
+    let fillet_count: u32 = 0u32
+    for ri in 0u64..routes.len() {
+        let xs = buf.route_xs(routes[ri])
+        let ys = buf.route_ys(routes[ri])
+        let n = xs.len()
+        if n < 2u64 { continue }
+        if n == 2u64 {
+            push_straight_bezier(mut out_curves, Vec2f.new(xs[0], ys[0]), Vec2f.new(xs[1], ys[1]))
+            continue
+        }
+        let k = if ri < track_indices.len() { track_indices[ri] } else { 0u16 }
+        let r_desired = concentric_corner_radius(eff_r0, k, gap)
+        let cur = Vec2f.new(xs[0], ys[0])
+
+        for i in 1u64..(n - 1u64) {
+            let vx = xs[i]
+            let vy = ys[i]
+            let dx0 = vx - xs[i - 1u64]
+            let dy0 = vy - ys[i - 1u64]
+            let dx1 = xs[i + 1u64] - vx
+            let dy1 = ys[i + 1u64] - vy
+            let l0 = std.f32.sqrt(dx0 * dx0 + dy0 * dy0)
+            let l1 = std.f32.sqrt(dx1 * dx1 + dy1 * dy1)
+            if l0 <= 1.0e-4f32 || l1 <= 1.0e-4f32 {
+                continue
+            }
+            let u0x = dx0 / l0
+            let u0y = dy0 / l0
+            let u1x = dx1 / l1
+            let u1y = dy1 / l1
+
+            let max_pull = 0.5f32 * std.f32.min(l0, l1)
+            let r_use = std.f32.min(r_desired, max_pull)
+            let dot = u0x * u1x + u0y * u1y
+            if r_use <= 1.0e-4f32 || std.f32.abs(dot) > 0.999f32 {
+                let vpt = Vec2f.new(vx, vy)
+                if std.f32.abs(vpt.x - cur.x) + std.f32.abs(vpt.y - cur.y) > 1.0e-4f32 {
+                    push_straight_bezier(mut out_curves, cur, vpt)
+                }
+                cur = vpt
+                continue
+            }
+
+            let t_in = Vec2f.new(vx - u0x * r_use, vy - u0y * r_use)
+            let t_out = Vec2f.new(vx + u1x * r_use, vy + u1y * r_use)
+            if std.f32.abs(t_in.x - cur.x) + std.f32.abs(t_in.y - cur.y) > 1.0e-4f32 {
+                push_straight_bezier(mut out_curves, cur, t_in)
+            }
+            let h = kappa90 * r_use
+            out_curves.push(BezierRoute {
+                p0: t_in,
+                p1: Vec2f.new(t_in.x + u0x * h, t_in.y + u0y * h),
+                p2: Vec2f.new(t_out.x - u1x * h, t_out.y - u1y * h),
+                p3: t_out,
+            })
+            fillet_count += 1u32
+            cur = t_out
+        }
+        let end_pt = Vec2f.new(xs[n - 1u64], ys[n - 1u64])
+        if std.f32.abs(end_pt.x - cur.x) + std.f32.abs(end_pt.y - cur.y) > 1.0e-4f32 {
+            push_straight_bezier(mut out_curves, cur, end_pt)
+        }
+    }
+    fillet_count
+}
+
+// ============================================================================
+// 4. O((H+V) log(H+V) + K) Bentley-Ottmann Sweep-Line Crossing Classifier
+// ============================================================================
+
+@derive(Copy)
+priv struct SweepH {
+    priv y: f32
+    priv x_lo: f32
+    priv x_hi: f32
+    priv y_rank: u32
+    priv route_idx: u32
+    priv net_id: u32
+}
+
+@derive(Copy)
+priv struct SweepV {
+    priv x: f32
+    priv y_lo: f32
+    priv y_hi: f32
+    priv route_idx: u32
+    priv net_id: u32
+}
+
+@derive(Copy)
+priv struct SweepEvent {
+    priv x: f32
+    priv kind: u8    // 0 = HStart, 1 = VQuery, 2 = HEnd
+    priv idx: u32
+}
+
+priv fn lower_bound_f32(xs: [f32], target: f32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if xs[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn upper_bound_f32(xs: [f32], target: f32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if xs[mid] <= target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn segtree_add(mut tree: Vec<u32>, m: u64, rank: u64, delta: i32) {
+    let p = m + rank
+    while p >= 1u64 {
+        if delta > 0i32 {
+            tree[p] += 1u32
+        } else if tree[p] > 0u32 {
+            tree[p] -= 1u32
+        }
+        p >>= 1u64
+    }
+}
+
+/// Report all non-empty leaves in `[ql, qr]` (inclusive) in O(log U + k_v) time using an explicit stack.
+priv fn segtree_query_nonempty(
+    tree: [u32],
+    m: u64,
+    ql: u64,
+    qr: u64,
+    mut stack_node: Vec<u64>,
+    mut stack_l: Vec<u64>,
+    mut stack_r: Vec<u64>,
+    mut out_ranks: Vec<u64>,
+) {
+    out_ranks.clear()
+    if ql > qr || tree[1] == 0u32 {
+        return
+    }
+    stack_node.clear()
+    stack_l.clear()
+    stack_r.clear()
+    stack_node.push(1u64)
+    stack_l.push(0u64)
+    stack_r.push(m - 1u64)
+
+    while stack_node.len() > 0u64 {
+        let node = stack_node.try_pop() ?? 1u64
+        let nl = stack_l.try_pop() ?? 0u64
+        let nr = stack_r.try_pop() ?? 0u64
+        if tree[node] == 0u32 || nr < ql || nl > qr {
+            continue
+        }
+        if nl == nr {
+            out_ranks.push(nl)
+            continue
+        }
+        let mid = nl + ((nr - nl) >> 1u64)
+        let rchild = (node << 1u64) + 1u64
+        let lchild = node << 1u64
+        if mid + 1u64 <= qr && tree[rchild] > 0u32 {
+            stack_node.push(rchild)
+            stack_l.push(mid + 1u64)
+            stack_r.push(nr)
+        }
+        if ql <= mid && tree[lchild] > 0u32 {
+            stack_node.push(lchild)
+            stack_l.push(nl)
+            stack_r.push(mid)
+        }
+    }
+}
+
+/// O((H + V) log(H + V) + K) Bentley-Ottmann orthogonal sweep-line crossing & junction classifier.
+/// - Distinct-net interior crossings emit `style` (`GapBreak` or `ArcBridge`) with H-over-V polarity
+///   and automatic multi-wire overpass merging when consecutive crossings lie within `2.4 * radius`.
+/// - Same-net T-junctions emit `JunctionDot`; ambiguous same-net 4-way `+` splices are prohibited.
+pub fn detect_crossings_sweep(
+    buf: PolylineBuffer,
+    routes: [PolylineRoute],
+    net_ids: [u32],
+    style: CrossingKind,
+    jump_radius: f32,
+    mut out_crossings: Vec<WireCrossing>,
+) {
+    out_crossings.clear()
+    let xs = buf.xs_view()
+    let ys = buf.ys_view()
+    let h_segs: Vec<SweepH> = []
+    let v_segs: Vec<SweepV> = []
+    let raw_ys: Vec<f32> = []
+
+    for ri in 0u64..routes.len() {
+        let r = routes[ri]
+        let rlen = r.len.to_u64()
+        let rstart = r.start.to_u64()
+        if rlen < 2u64 || rstart + rlen > xs.len() {
+            continue
+        }
+        let nid = if ri < net_ids.len() { net_ids[ri] } else { ri.to_u32() }
+        for si in 0u64..(rlen - 1u64) {
+            let a = rstart + si
+            let b = a + 1u64
+            let x0 = xs[a]
+            let y0 = ys[a]
+            let x1 = xs[b]
+            let y1 = ys[b]
+            if y0 == y1 && x0 != x1 {
+                h_segs.push(SweepH {
+                    y: y0,
+                    x_lo: std.f32.min(x0, x1),
+                    x_hi: std.f32.max(x0, x1),
+                    y_rank: 0u32,
+                    route_idx: ri.to_u32(),
+                    net_id: nid,
+                })
+                raw_ys.push(y0)
+            } else if x0 == x1 && y0 != y1 {
+                v_segs.push(SweepV {
+                    x: x0,
+                    y_lo: std.f32.min(y0, y1),
+                    y_hi: std.f32.max(y0, y1),
+                    route_idx: ri.to_u32(),
+                    net_id: nid,
+                })
+            }
+        }
+    }
+
+    if h_segs.len() == 0u64 || v_segs.len() == 0u64 {
+        return
+    }
+
+    // Compress unique horizontal Y coordinates into dense ranks `0..u_len`.
+    raw_ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let uy: Vec<f32> = Vec.with_capacity<f32>(raw_ys.len())
+    for i in 0u64..raw_ys.len() {
+        if uy.len() == 0u64 || raw_ys[i] != uy[uy.len() - 1u64] {
+            uy.push(raw_ys[i])
+        }
+    }
+    let u_len = uy.len()
+    for h in mut h_segs {
+        h.y_rank = lower_bound_f32(uy.view_of(), h.y).to_u32()
+    }
+
+    // Build sweep events sorted by `(x, kind, idx)` (`HStart=0 -> VQuery=1 -> HEnd=2`).
+    let events: Vec<SweepEvent> = Vec.with_capacity<SweepEvent>(h_segs.len() * 2u64 + v_segs.len())
+    for i in 0u64..h_segs.len() {
+        events.push(SweepEvent { x: h_segs[i].x_lo, kind: 0u8, idx: i.to_u32() })
+        events.push(SweepEvent { x: h_segs[i].x_hi, kind: 2u8, idx: i.to_u32() })
+    }
+    for i in 0u64..v_segs.len() {
+        events.push(SweepEvent { x: v_segs[i].x, kind: 1u8, idx: i.to_u32() })
+    }
+    events.sort_by { a, b =>
+        if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else if a.kind < b.kind { .Less }
+        else if a.kind > b.kind { .Greater }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+
+    // Count segment tree + per-rank doubly-linked active horizontal index list.
+    let m: u64 = 1u64
+    while m < u_len { m <<= 1u64 }
+    let tree: Vec<u32> = Vec.with_capacity<u32>(m * 2u64)
+    for _ in 0u64..(m * 2u64) { tree.push(0u32) }
+    let none_id = std.u32.MAX
+    let head: Vec<u32> = Vec.with_capacity<u32>(u_len)
+    for _ in 0u64..u_len { head.push(none_id) }
+    let prev_act: Vec<u32> = Vec.with_capacity<u32>(h_segs.len())
+    let next_act: Vec<u32> = Vec.with_capacity<u32>(h_segs.len())
+    for _ in 0u64..h_segs.len() {
+        prev_act.push(none_id)
+        next_act.push(none_id)
+    }
+
+    let rad = if jump_radius > 0.0f32 && std.f32.is_finite(jump_radius) { jump_radius } else { 0.0f32 }
+    let cross_style = match style {
+        CrossingKind.JunctionDot => CrossingKind.GapBreak
+        other => other
+    }
+    let raw_cross: Vec<WireCrossing> = []
+    let stack_node: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let stack_l: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let stack_r: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let hit_ranks: Vec<u64> = Vec.with_capacity<u64>(32u64)
+
+    for ei in 0u64..events.len() {
+        let ev = events[ei]
+        if ev.kind == 0u8 {
+            let hi = ev.idx.to_u64()
+            let r = h_segs[hi].y_rank.to_u64()
+            let old_h = head[r]
+            prev_act[hi] = none_id
+            next_act[hi] = old_h
+            if old_h != none_id {
+                prev_act[old_h.to_u64()] = ev.idx
+            }
+            head[r] = ev.idx
+            segtree_add(mut tree, m, r, 1i32)
+        } else if ev.kind == 2u8 {
+            let hi = ev.idx.to_u64()
+            let r = h_segs[hi].y_rank.to_u64()
+            let p = prev_act[hi]
+            let nx = next_act[hi]
+            if p != none_id { next_act[p.to_u64()] = nx } else { head[r] = nx }
+            if nx != none_id { prev_act[nx.to_u64()] = p }
+            prev_act[hi] = none_id
+            next_act[hi] = none_id
+            segtree_add(mut tree, m, r, -1i32)
+        } else {
+            let v = v_segs[ev.idx.to_u64()]
+            let ql = lower_bound_f32(uy.view_of(), v.y_lo)
+            let qr_excl = upper_bound_f32(uy.view_of(), v.y_hi)
+            if ql >= qr_excl { continue }
+            segtree_query_nonempty(
+                tree.view_of(), m, ql, qr_excl - 1u64,
+                mut stack_node, mut stack_l, mut stack_r, mut hit_ranks,
+            )
+            for ri in 0u64..hit_ranks.len() {
+                let cur = head[hit_ranks[ri]]
+                while cur != none_id {
+                    let h = h_segs[cur.to_u64()]
+                    let h_int = v.x > h.x_lo && v.x < h.x_hi
+                    let v_int = h.y > v.y_lo && h.y < v.y_hi
+                    if h.net_id == v.net_id {
+                        // Same-net T-junction emits JunctionDot; prohibit ambiguous 4-way '+' splices!
+                        let is_t = (h_int && !v_int) || (!h_int && v_int)
+                        if is_t && h.route_idx != v.route_idx {
+                            out_crossings.push(WireCrossing {
+                                x: v.x,
+                                y: h.y,
+                                t_start: v.x,
+                                t_end: v.x,
+                                radius: rad,
+                                kind: CrossingKind.JunctionDot,
+                                h_route: h.route_idx,
+                                v_route: v.route_idx,
+                                net_id: h.net_id,
+                                horizontal_over: true,
+                                merged_count: 1u16,
+                            })
+                        }
+                    } else if h_int && v_int {
+                        // Distinct-net strict interior crossing with zero-switch H-over-V polarity.
+                        raw_cross.push(WireCrossing {
+                            x: v.x,
+                            y: h.y,
+                            t_start: v.x - rad,
+                            t_end: v.x + rad,
+                            radius: rad,
+                            kind: cross_style,
+                            h_route: h.route_idx,
+                            v_route: v.route_idx,
+                            net_id: h.net_id,
+                            horizontal_over: true,
+                            merged_count: 1u16,
+                        })
+                    }
+                    cur = next_act[cur.to_u64()]
+                }
+            }
+        }
+    }
+
+    // Merge consecutive distinct-net crossings along the same horizontal wire within `2.4 * r`.
+    if raw_cross.len() == 0u64 {
+        return
+    }
+    raw_cross.sort_by { a, b =>
+        if a.h_route != b.h_route { if a.h_route < b.h_route { .Less } else { .Greater } }
+        else if a.y != b.y { if a.y < b.y { .Less } else { .Greater } }
+        else if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else { .Equal }
+    }
+    let merge_thresh = 2.4f32 * rad
+    let acc = raw_cross[0]
+    let last_x = acc.x
+    for i in 1u64..raw_cross.len() {
+        let cur = raw_cross[i]
+        let same_span = cur.h_route == acc.h_route && cur.y == acc.y
+        if same_span && merge_thresh > 0.0f32 && (cur.x - last_x) <= merge_thresh + 1.0e-4f32 {
+            acc.t_end = std.f32.max(acc.t_end, cur.t_end)
+            acc.x = 0.5f32 * (acc.t_start + acc.t_end)
+            acc.merged_count += 1u16
+            last_x = cur.x
+        } else {
+            out_crossings.push(acc)
+            acc = cur
+            last_x = cur.x
+        }
+    }
+    out_crossings.push(acc)
+}

@@ -1,0 +1,26 @@
+# Blood compiler store & build outputs
+.blood/
+target/
+*.wasm
+*.dylib
+*.so
+*.a
+
+# Third-party reference repos (data only)
+references/
+
+# JS / Web UI adapters & tooling
+node_modules/
+dist/
+lib/
+*.tsbuildinfo
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# OS & editor
+.DS_Store
+.env
+.env.local
+.tmp/

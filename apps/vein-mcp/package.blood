@@ -1,0 +1,14 @@
+Package {
+    name: "vein_mcp_cli"
+    entry: "vein_mcp_cli.main"
+    deps: [
+        Dep { name: "vein_core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "vein_spatial", source: .Path { path: "../../packages/spatial" } }
+        Dep { name: "vein_schema", source: .Path { path: "../../packages/schema" } }
+        Dep { name: "vein_graph", source: .Path { path: "../../packages/graph" } }
+        Dep { name: "vein_layout", source: .Path { path: "../../packages/layout" } }
+        Dep { name: "vein_routing", source: .Path { path: "../../packages/routing" } }
+        Dep { name: "vein_pcb", source: .Path { path: "../../packages/pcb" } }
+        Dep { name: "vein_mcp", source: .Path { path: "../../packages/mcp" } }
+    ]
+}

@@ -1,0 +1,250 @@
+namespace vein.sync
+
+// Compact 32-byte binary `vein.presence` codec and ephemeral peer table.
+// Zero JSON, zero heap allocations on encode_into / decode, monotone seq rejection, TTL eviction.
+//
+// Exact 32-byte wire layout (all little-endian):
+//   [0..2]   magic "VP"
+//   [2]      version (1)
+//   [3]      flags (bit 0: active, bit 1: has_selection, bits 2..7: cell_level 0..63)
+//   [4..8]   replica_id: u32
+//   [8..12]  seq: u32 (monotone per-session frame counter)
+//   [12..16] x: f32 (IEEE-754 bits)
+//   [16..20] y: f32 (IEEE-754 bits)
+//   [20..22] vx_q: i16 (velocity X quantized x16)
+//   [22..24] vy_q: i16 (velocity Y quantized x16)
+//   [24..28] selected_node: u32 (0 = none)
+//   [28..30] cell_x: i16
+//   [30..32] cell_y: i16
+
+/// Fixed encoded byte length of a binary `vein.presence` frame.
+pub const PRESENCE_FRAME_LEN: u64 = 32
+/// Current `vein.presence` binary protocol version.
+pub const PRESENCE_VERSION: u8 = 1u8
+
+/// Compact ephemeral cursor, selection, and viewport-cell presence frame.
+@derive(Copy, Eq, Show)
+pub struct PresenceFrame {
+    pub replica_id: u32
+    pub seq: u32
+    pub x_bits: u32
+    pub y_bits: u32
+    pub vx_q: i16
+    pub vy_q: i16
+    pub selected_node: u32
+    pub cell_level: u8
+    pub cell_x: i16
+    pub cell_y: i16
+    pub active: bool
+}
+
+/// Construct a `PresenceFrame` from world coordinates and velocity.
+pub fn PresenceFrame.new(
+    replica_id: u32,
+    seq: u32,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    selected_node: u32,
+    cell: CellKey,
+    active: bool,
+) -> PresenceFrame {
+    let qx = std.num.clamp((vx * 16.0f32).to_i32(), -32767i32, 32767i32).to_i16()
+    let qy = std.num.clamp((vy * 16.0f32).to_i32(), -32767i32, 32767i32).to_i16()
+    let cx = std.num.clamp(cell.x, -32767i32, 32767i32).to_i16()
+    let cy = std.num.clamp(cell.y, -32767i32, 32767i32).to_i16()
+    let lv = if cell.level > 63u8 { 63u8 } else { cell.level }
+    PresenceFrame {
+        replica_id
+        seq
+        x_bits: x.to_bits()
+        y_bits: y.to_bits()
+        vx_q: qx
+        vy_q: qy
+        selected_node
+        cell_level: lv
+        cell_x: cx
+        cell_y: cy
+        active
+    }
+}
+
+/// Cursor X coordinate decoded from `x_bits`.
+pub fn PresenceFrame.x(f: PresenceFrame) -> f32 {
+    std.f32.from_bits(f.x_bits)
+}
+
+/// Cursor Y coordinate decoded from `y_bits`.
+pub fn PresenceFrame.y(f: PresenceFrame) -> f32 {
+    std.f32.from_bits(f.y_bits)
+}
+
+priv fn store_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 0xFFu16).to_u8()
+    out[off + 1] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn store_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_presence_bytes(frame: PresenceFrame, mut out: [u8]) {
+    let lv = if frame.cell_level > 63u8 { 63u8 } else { frame.cell_level }
+    let flags: u8 = (lv << 2u8)
+        | (if frame.active { 1u8 } else { 0u8 })
+        | (if frame.selected_node != 0u32 { 2u8 } else { 0u8 })
+    out[0] = 'V'
+    out[1] = 'P'
+    out[2] = PRESENCE_VERSION
+    out[3] = flags
+    store_u32_le(mut out, 4, frame.replica_id)
+    store_u32_le(mut out, 8, frame.seq)
+    store_u32_le(mut out, 12, frame.x_bits)
+    store_u32_le(mut out, 16, frame.y_bits)
+    store_u16_le(mut out, 20, frame.vx_q.to_u16())
+    store_u16_le(mut out, 22, frame.vy_q.to_u16())
+    store_u32_le(mut out, 24, frame.selected_node)
+    store_u16_le(mut out, 28, frame.cell_x.to_u16())
+    store_u16_le(mut out, 30, frame.cell_y.to_u16())
+}
+
+/// Encode `frame` into a caller-supplied `>= 32`-byte buffer with zero heap allocations.
+pub fn encode_presence_into(frame: PresenceFrame, mut out: [u8]) -> u64 fails { SyncError } {
+    if out.len() < PRESENCE_FRAME_LEN {
+        fail .Truncated
+    }
+    write_presence_bytes(frame, mut out)
+    PRESENCE_FRAME_LEN
+}
+
+/// Encode `frame` into a freshly allocated 32-byte `Vec<u8>`.
+pub fn encode_presence(frame: PresenceFrame) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(PRESENCE_FRAME_LEN)
+    for _ in 0..PRESENCE_FRAME_LEN {
+        out.push(0u8)
+    }
+    write_presence_bytes(frame, mut out.items.slice_mut(0, PRESENCE_FRAME_LEN))
+    out
+}
+
+/// Fail-closed zero-allocation decoder for a 32-byte binary `vein.presence` frame.
+pub fn decode_presence(raw: [u8]) -> PresenceFrame fails { SyncError } {
+    if raw.len() != PRESENCE_FRAME_LEN {
+        fail .Truncated
+    }
+    if raw[0] != 'V' || raw[1] != 'P' {
+        fail .BadMagic
+    }
+    let ver = raw[2]
+    if ver != PRESENCE_VERSION {
+        fail .UnsupportedVersion(ver.to_u16())
+    }
+    let flags = raw[3]
+    let active = (flags & 1u8) != 0u8
+    let has_sel = (flags & 2u8) != 0u8
+    let cell_level = flags >> 2u8
+    let replica_id = std.bytes.load_u32_le(raw, 4)
+    let seq = std.bytes.load_u32_le(raw, 8)
+    let x_bits = std.bytes.load_u32_le(raw, 12)
+    let y_bits = std.bytes.load_u32_le(raw, 16)
+    let vx_q = std.bytes.load_u16_le(raw, 20).to_i16()
+    let vy_q = std.bytes.load_u16_le(raw, 22).to_i16()
+    let selected_node = std.bytes.load_u32_le(raw, 24)
+    if !has_sel && selected_node != 0u32 {
+        fail .InvalidTag(flags)
+    }
+    let cell_x = std.bytes.load_u16_le(raw, 28).to_i16()
+    let cell_y = std.bytes.load_u16_le(raw, 30).to_i16()
+    PresenceFrame {
+        replica_id
+        seq
+        x_bits
+        y_bits
+        vx_q
+        vy_q
+        selected_node
+        cell_level
+        cell_x
+        cell_y
+        active
+    }
+}
+
+@derive(Copy)
+priv struct PeerEntry {
+    priv frame: PresenceFrame
+    priv last_seen_ms: u64
+}
+
+/// Ephemeral per-cell presence tracker with monotone `seq` filtering and TTL eviction.
+pub struct PresenceTable {
+    priv peers: Map<u32, PeerEntry>
+}
+
+/// Create an empty `PresenceTable`.
+pub fn PresenceTable.new() -> PresenceTable {
+    PresenceTable { peers: Map.new<u32, PeerEntry>() }
+}
+
+/// Number of currently live peers in the presence table.
+pub fn PresenceTable.len(tbl: PresenceTable) -> u64 {
+    tbl.peers.len()
+}
+
+/// Apply an incoming `PresenceFrame` if its `seq` is strictly newer than the last seen frame
+/// for `frame.replica_id`. Returns `true` if accepted, `false` if stale/duplicate.
+pub fn PresenceTable.apply(mut tbl: PresenceTable, frame: PresenceFrame, now_ms: u64) -> bool {
+    if tbl.peers.lookup(frame.replica_id) is .Some(prev) {
+        if frame.seq <= prev.frame.seq {
+            return false
+        }
+    }
+    tbl.peers.insert(frame.replica_id, PeerEntry { frame, last_seen_ms: now_ms })
+    true
+}
+
+/// Look up the latest `PresenceFrame` for `replica_id`.
+pub fn PresenceTable.get(tbl: PresenceTable, replica_id: u32) -> Option<PresenceFrame> {
+    if tbl.peers.lookup(replica_id) is .Some(entry) {
+        .Some(entry.frame)
+    } else {
+        .None
+    }
+}
+
+/// Evict all peers whose `last_seen_ms + ttl_ms < now_ms`. Returns evicted peer count.
+pub fn PresenceTable.evict_stale(mut tbl: PresenceTable, now_ms: u64, ttl_ms: u64) -> u64 {
+    let stale: Vec<u32> = []
+    let keys = tbl.peers.keys_view()
+    for i in 0..keys.len() {
+        let rid = keys[i]
+        if tbl.peers.lookup(rid) is .Some(e) {
+            if now_ms > e.last_seen_ms && (now_ms - e.last_seen_ms) > ttl_ms {
+                stale.push(rid)
+            }
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = tbl.peers.remove(stale[i])
+    }
+    stale.len()
+}
+
+/// Return all currently active peers whose viewport cell matches `(level, cx, cy)`.
+pub fn PresenceTable.peers_in_cell(tbl: PresenceTable, cell: CellKey) -> Vec<PresenceFrame> {
+    let out: Vec<PresenceFrame> = []
+    let keys = tbl.peers.keys_view()
+    for i in 0..keys.len() {
+        if tbl.peers.lookup(keys[i]) is .Some(e) {
+            let f = e.frame
+            if f.cell_level == cell.level && f.cell_x.to_i32() == cell.x && f.cell_y.to_i32() == cell.y {
+                out.push(f)
+            }
+        }
+    }
+    out
+}

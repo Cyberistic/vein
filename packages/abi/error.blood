@@ -1,0 +1,67 @@
+namespace vein.abi
+
+// Stable negative i32 status codes for the Vein C-ABI / WebAssembly boundary.
+
+pub const VEIN_OK: i32 = 0i32
+pub const VEIN_E_HANDLE: i32 = -1i32
+pub const VEIN_E_ARG: i32 = -2i32
+pub const VEIN_E_CAPACITY: i32 = -3i32
+pub const VEIN_E_NOTFOUND: i32 = -4i32
+pub const VEIN_E_VERSION: i32 = -5i32
+pub const VEIN_E_STATE: i32 = -6i32
+pub const VEIN_E_RANGE: i32 = -7i32
+pub const VEIN_E_MALFORMED: i32 = -8i32
+pub const VEIN_E_NOMEM: i32 = -9i32
+pub const VEIN_E_EXEC: i32 = -100i32
+pub const VEIN_E_SHADER: i32 = -101i32
+pub const VEIN_E_CNN: i32 = -102i32
+pub const VEIN_E_FLUID: i32 = -103i32
+pub const VEIN_E_LOD: i32 = -104i32
+pub const VEIN_E_LAYOUT: i32 = -105i32
+pub const VEIN_E_ROUTE_BLOCKED_START: i32 = -106i32
+pub const VEIN_E_ROUTE_BLOCKED_GOAL: i32 = -107i32
+pub const VEIN_E_ROUTE_BUDGET: i32 = -108i32
+pub const VEIN_E_ROUTE_NO_PATH: i32 = -109i32
+pub const VEIN_E_STATE_ERR: i32 = -110i32
+pub const VEIN_E_DSL: i32 = -111i32
+pub const VEIN_E_CMOS: i32 = -112i32
+
+priv fn status_label(status: i32) -> str {
+    match status {
+        0i32 => "ok"
+        -1i32 => "invalid_handle"
+        -2i32 => "invalid_arg"
+        -3i32 => "capacity"
+        -4i32 => "not_found"
+        -5i32 => "abi_version_mismatch"
+        -6i32 => "invalid_state"
+        -7i32 => "out_of_range"
+        -8i32 => "malformed"
+        -9i32 => "out_of_memory"
+        -100i32 => "exec_error"
+        -101i32 => "shader_error"
+        -102i32 => "cnn_error"
+        -103i32 => "fluid_error"
+        -104i32 => "lod_error"
+        -105i32 => "layout_error"
+        -106i32 => "route_blocked_start"
+        -107i32 => "route_blocked_goal"
+        -108i32 => "route_budget_exceeded"
+        -109i32 => "route_no_collision_free_path"
+        -110i32 => "state_error"
+        -111i32 => "dsl_error"
+        -112i32 => "cmos_error"
+        _ => "unknown_error"
+    }
+}
+
+/// Copy a static UTF-8 label for `status` into `out` and return the full byte length.
+@export("vein_status_text")
+pub fn vein_status_text(status: i32, mut out: [u8]) -> u32 {
+    let bytes: [u8] = status_label(status)
+    let n = if bytes.len() < out.len() { bytes.len() } else { out.len() }
+    for i in 0u64..n {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_u32()
+}

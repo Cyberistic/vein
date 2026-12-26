@@ -1,0 +1,726 @@
+// McMurchie-Ebeling `PathFinder` Negotiated Congestion Multi-Net Orthogonal Router.
+// Uses pre-stamped obstacle bitsets + 4-heading `(cell * 4 + dir)` bend-aware A* with
+// hierarchical costs (`c_cross >> c_shared >> c_bend >> c_len`) and geometric `pres_fac` ramping.
+
+/// Single net request for batch negotiated congestion routing.
+@derive(Copy, Eq, Show)
+pub struct NetRouteReq {
+    pub src: RouteAnchor
+    pub dst: RouteAnchor
+    pub net_id: u32
+}
+
+/// Negotiated congestion and hierarchical cost configuration for `route_pathfinder_batch`.
+@derive(Copy, Eq, Show)
+pub struct PathFinderConfig {
+    pub stub_len: f32
+    pub obstacle_pad: f32
+    pub track_pitch: f32
+    pub c_len: f32
+    pub c_bend: f32
+    pub c_shared: f32
+    pub c_cross: f32
+    pub init_pres_fac: f32
+    pub pres_fac_mult: f32
+    pub hist_fac: f32
+    pub max_iters: u32
+    pub max_expansions: u32
+}
+
+/// Standard PathFinder configuration enforcing `c_cross >> c_shared >> c_bend >> c_len` & 1.6x ramp.
+pub fn PathFinderConfig.default() -> PathFinderConfig {
+    PathFinderConfig {
+        stub_len: 16.0f32,
+        obstacle_pad: 4.0f32,
+        track_pitch: 8.0f32,
+        c_len: 1.0f32,
+        c_bend: 48.0f32,
+        c_shared: 256.0f32,
+        c_cross: 512.0f32,
+        init_pres_fac: 0.5f32,
+        pres_fac_mult: 1.6f32,
+        hist_fac: 0.75f32,
+        max_iters: 24u32,
+        max_expansions: 24_576u32,
+    }
+}
+
+/// Convergence and quality summary returned by `route_pathfinder_batch`.
+@derive(Copy, Eq, Show)
+pub struct PathFinderStats {
+    pub iterations: u32
+    pub total_bends: u32
+    pub total_crossings: u32
+    pub final_overflow: u32
+    pub total_length: f32
+}
+
+// 4 directed headings: 0=East, 1=West, 2=South, 3=North.
+priv const DIR_E: u64 = 0u64
+priv const DIR_W: u64 = 1u64
+priv const DIR_S: u64 = 2u64
+priv const DIR_N: u64 = 3u64
+
+@inline(always)
+priv fn side_to_dir(s: PortSide) -> u64 {
+    match s {
+        PortSide.East => DIR_E
+        PortSide.West => DIR_W
+        PortSide.South => DIR_S
+        PortSide.North => DIR_N
+    }
+}
+
+@inline(always)
+priv fn opposite_dir(d: u64) -> u64 {
+    match d {
+        0u64 => 1u64
+        1u64 => 0u64
+        2u64 => 3u64
+        _ => 2u64
+    }
+}
+
+@inline(always)
+priv fn bitset_get(bits: [u64], idx: u64) -> bool {
+    let word = idx >> 6u64
+    let bit = idx & 63u64
+    ((bits[word] >> bit) & 1u64) != 0u64
+}
+
+@inline(always)
+priv fn bitset_set(mut bits: Vec<u64>, idx: u64) {
+    let word = idx >> 6u64
+    let bit = idx & 63u64
+    bits[word] |= 1u64 << bit
+}
+
+/// Exact admissible minimum-bend lower bound from `(x, y, dir)` to `(gx, gy, goal_dir)`.
+@inline(always)
+priv fn min_bends_heuristic(
+    x: f32,
+    y: f32,
+    dir: u64,
+    gx: f32,
+    gy: f32,
+    goal_dir: u64,
+) -> f32 {
+    let dx = gx - x
+    let dy = gy - y
+    let aligned_x = std.f32.abs(dx) < 1.0e-4f32
+    let aligned_y = std.f32.abs(dy) < 1.0e-4f32
+    if aligned_x && aligned_y {
+        return 0.0f32
+    }
+    let forward = match dir {
+        0u64 => dx > 0.0f32
+        1u64 => dx < 0.0f32
+        2u64 => dy > 0.0f32
+        _ => dy < 0.0f32
+    }
+    let on_ray = match dir {
+        0u64 => aligned_y && dx >= 0.0f32
+        1u64 => aligned_y && dx <= 0.0f32
+        2u64 => aligned_x && dy >= 0.0f32
+        _ => aligned_x && dy <= 0.0f32
+    }
+    if on_ray && dir == goal_dir {
+        return 0.0f32
+    }
+    let horiz = dir <= 1u64
+    let g_horiz = goal_dir <= 1u64
+    if horiz != g_horiz {
+        return if forward { 1.0f32 } else { 2.0f32 }
+    }
+    if dir == goal_dir {
+        return if forward { 2.0f32 } else { 2.0f32 }
+    }
+    2.0f32
+}
+
+priv fn dedup_sorted_coords(mut raw: Vec<f32>, min_eps: f32) -> Vec<f32> {
+    raw.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<f32> = Vec.with_capacity<f32>(raw.len())
+    for i in 0u64..raw.len() {
+        let v = raw[i]
+        if !std.f32.is_finite(v) { continue }
+        if out.len() == 0u64 || v - out[out.len() - 1u64] >= min_eps {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Add intermediate channel tracks between consecutive coordinates so dense switchboxes have
+/// parallel lanes, capped cleanly to avoid quadratic blowup.
+priv fn enrich_tracks(base: [f32], pitch: f32, max_tracks: u64) -> Vec<f32> {
+    let n = base.len()
+    if n < 2u64 {
+        let single: Vec<f32> = []
+        for i in 0u64..n { single.push(base[i]) }
+        return single
+    }
+    let span = base[n - 1u64] - base[0]
+    let min_pitch = if max_tracks > n {
+        span / (max_tracks - n).to_f64().to_f32()
+    } else {
+        span + 1.0f32
+    }
+    let eff_pitch = std.f32.max(pitch, std.f32.max(min_pitch, 1.0f32))
+    let out: Vec<f32> = Vec.with_capacity<f32>(max_tracks)
+    for i in 0u64..n {
+        out.push(base[i])
+        if i + 1u64 < n && out.len() < max_tracks {
+            let gap = base[i + 1u64] - base[i]
+            if gap > eff_pitch * 1.5f32 {
+                let steps = (gap / eff_pitch).to_i64().to_u64()
+                let cap_steps = if steps > 6u64 { 6u64 } else { steps }
+                let step_sz = gap / (cap_steps + 1u64).to_f64().to_f32()
+                for s in 1u64..=cap_steps {
+                    if out.len() >= max_tracks { break }
+                    out.push(base[i] + step_sz * s.to_f64().to_f32())
+                }
+            }
+        }
+    }
+    dedup_sorted_coords(mut out, 0.25f32)
+}
+
+priv struct ResolvedNet {
+    priv src: RouteAnchor
+    priv dst: RouteAnchor
+    priv net_id: u32
+    priv sx: f32
+    priv sy: f32
+    priv tx: f32
+    priv ty: f32
+    priv sx_i: u64
+    priv sy_i: u64
+    priv tx_i: u64
+    priv ty_i: u64
+}
+
+priv fn pf_apply_net_occ(
+    path: [u32],
+    nx: u64,
+    ny: u64,
+    delta: i32,
+    mut occ_h: Vec<u16>,
+    mut occ_v: Vec<u16>,
+    mut occ_nh: Vec<u16>,
+    mut occ_nv: Vec<u16>,
+    mut occ_corner: Vec<u16>,
+) {
+    let plen = path.len()
+    if plen < 2u64 { return }
+    let prev_horiz = false
+    for i in 0u64..(plen - 1u64) {
+        let u = path[i].to_u64()
+        let v = path[i + 1u64].to_u64()
+        let ux = u % nx
+        let uy = u / nx
+        let vx = v % nx
+        let vy = v / nx
+        let is_h = uy == vy
+        if is_h {
+            let lx = if ux < vx { ux } else { vx }
+            let eidx = uy * (nx - 1u64) + lx
+            if delta > 0i32 { occ_h[eidx] += 1u16 } else if occ_h[eidx] > 0u16 { occ_h[eidx] -= 1u16 }
+        } else {
+            let ly = if uy < vy { uy } else { vy }
+            let eidx = ly * nx + ux
+            if delta > 0i32 { occ_v[eidx] += 1u16 } else if occ_v[eidx] > 0u16 { occ_v[eidx] -= 1u16 }
+        }
+        // Track interior node pass-through axis and corner occupancy.
+        if i > 0u64 {
+            if is_h == prev_horiz {
+                if is_h {
+                    if delta > 0i32 { occ_nh[u] += 1u16 } else if occ_nh[u] > 0u16 { occ_nh[u] -= 1u16 }
+                } else {
+                    if delta > 0i32 { occ_nv[u] += 1u16 } else if occ_nv[u] > 0u16 { occ_nv[u] -= 1u16 }
+                }
+            } else {
+                if delta > 0i32 { occ_corner[u] += 1u16 } else if occ_corner[u] > 0u16 { occ_corner[u] -= 1u16 }
+            }
+        }
+        prev_horiz = is_h
+    }
+    let _ny_use = ny
+}
+
+priv fn pf_search_one(
+    net: ResolvedNet,
+    gx: [f32],
+    gy: [f32],
+    blocked_h: [u64],
+    blocked_v: [u64],
+    occ_h: [u16],
+    occ_v: [u16],
+    occ_nh: [u16],
+    occ_nv: [u16],
+    occ_corner: [u16],
+    hist_h: [f32],
+    hist_v: [f32],
+    hist_corner: [f32],
+    pres_fac: f32,
+    cfg: PathFinderConfig,
+    mut g_cost: Vec<f32>,
+    mut came_from: Vec<u32>,
+    mut visit_gen: Vec<u32>,
+    gen: u32,
+    mut open_s: Vec<u32>,
+    mut open_f: Vec<f32>,
+    mut out_path: Vec<u32>,
+) -> u8 {
+    // 0 = found, 1 = no path, 2 = expansion budget exceeded.
+    out_path.clear()
+    open_s.clear()
+    open_f.clear()
+
+    let nx = gx.len()
+    let ny = gy.len()
+    let start_cell = net.sy_i * nx + net.sx_i
+    let goal_cell = net.ty_i * nx + net.tx_i
+    if start_cell == goal_cell {
+        out_path.push(start_cell.to_u32())
+        return 0u8
+    }
+
+    let start_dir = side_to_dir(net.src.side)
+    let goal_in_dir = opposite_dir(side_to_dir(net.dst.side))
+    let no_parent = std.u32.MAX
+    let init_st = (start_cell * 4u64 + start_dir).to_u32()
+    g_cost[init_st.to_u64()] = 0.0f32
+    came_from[init_st.to_u64()] = no_parent
+    visit_gen[init_st.to_u64()] = gen
+    let h0 = (std.f32.abs(net.tx - net.sx) + std.f32.abs(net.ty - net.sy)) * cfg.c_len
+        + min_bends_heuristic(net.sx, net.sy, start_dir, net.tx, net.ty, goal_in_dir) * cfg.c_bend
+    push_heap(mut open_s, mut open_f, init_st, h0)
+
+    let goal_st = no_parent
+    let expansions: u32 = 0u32
+
+    while open_s.len() > 0u64 {
+        if expansions >= cfg.max_expansions {
+            return 2u8
+        }
+        let st = pop_heap(mut open_s, mut open_f)
+        let st_u = st.to_u64()
+        let cur_g = g_cost[st_u]
+        let cell = st_u >> 2u64
+        let dir = st_u & 3u64
+        if cell == goal_cell {
+            goal_st = st
+            break
+        }
+        expansions += 1u32
+
+        let cx = cell % nx
+        let cy = cell / nx
+        let rev = opposite_dir(dir)
+
+        for ndir in 0u64..4u64 {
+            if ndir == rev { continue }
+            let ncx = cx
+            let ncy = cy
+            if ndir == DIR_E {
+                if cx + 1u64 >= nx { continue }
+                ncx = cx + 1u64
+            } else if ndir == DIR_W {
+                if cx == 0u64 { continue }
+                ncx = cx - 1u64
+            } else if ndir == DIR_S {
+                if cy + 1u64 >= ny { continue }
+                ncy = cy + 1u64
+            } else {
+                if cy == 0u64 { continue }
+                ncy = cy - 1u64
+            }
+
+            let is_h = ndir <= 1u64
+            let edge_idx = if is_h {
+                let lx = if cx < ncx { cx } else { ncx }
+                cy * (nx - 1u64) + lx
+            } else {
+                let ly = if cy < ncy { cy } else { ncy }
+                ly * nx + cx
+            }
+
+            // O(1) pre-stamped obstacle bitset check!
+            let blocked = if is_h { bitset_get(blocked_h, edge_idx) } else { bitset_get(blocked_v, edge_idx) }
+            if blocked { continue }
+
+            let step_len = if is_h {
+                std.f32.abs(gx[ncx] - gx[cx])
+            } else {
+                std.f32.abs(gy[ncy] - gy[cy])
+            }
+            let e_occ = if is_h { occ_h[edge_idx].to_f64().to_f32() } else { occ_v[edge_idx].to_f64().to_f32() }
+            let e_hist = if is_h { hist_h[edge_idx] } else { hist_v[edge_idx] }
+            let e_base = step_len * cfg.c_len + if e_occ > 0.0f32 { cfg.c_shared } else { 0.0f32 }
+            let edge_cost = (e_base + e_hist) * (1.0f32 + e_occ * pres_fac)
+
+            let turn_cost = if ndir != dir {
+                let c_occ = occ_corner[cell].to_f64().to_f32()
+                let c_hist = hist_corner[cell]
+                let extra = if c_occ > 0.0f32 { (cfg.c_shared + c_hist) * (1.0f32 + c_occ * pres_fac) } else { 0.0f32 }
+                cfg.c_bend + extra
+            } else {
+                0.0f32
+            }
+
+            let ncell = ncy * nx + ncx
+            // Penalize perpendicular crossing at destination cell if occupied by perpendicular wire.
+            let perp_occ = if is_h { occ_nv[ncell] } else { occ_nh[ncell] }
+            let cross_cost = if ncell != goal_cell && perp_occ > 0u16 {
+                cfg.c_cross * perp_occ.to_f64().to_f32()
+            } else {
+                0.0f32
+            }
+
+            let ng = cur_g + edge_cost + turn_cost + cross_cost
+            let nst = (ncell * 4u64 + ndir).to_u32()
+            let nst_u = nst.to_u64()
+            let visited = visit_gen[nst_u] == gen
+            if !visited || ng < g_cost[nst_u] {
+                visit_gen[nst_u] = gen
+                g_cost[nst_u] = ng
+                came_from[nst_u] = st
+                let h = (std.f32.abs(net.tx - gx[ncx]) + std.f32.abs(net.ty - gy[ncy])) * cfg.c_len
+                    + min_bends_heuristic(gx[ncx], gy[ncy], ndir, net.tx, net.ty, goal_in_dir) * cfg.c_bend
+                push_heap(mut open_s, mut open_f, nst, ng + h)
+            }
+        }
+    }
+
+    if goal_st == no_parent {
+        return 1u8
+    }
+
+    let rev_cells: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let cur = goal_st
+    while cur != no_parent {
+        rev_cells.push((cur.to_u64() >> 2u64).to_u32())
+        cur = came_from[cur.to_u64()]
+    }
+    let k = rev_cells.len()
+    while k > 0u64 {
+        k -= 1u64
+        out_path.push(rev_cells[k])
+    }
+    0u8
+}
+
+/// Route N multi-net orthogonal wires simultaneously using McMurchie-Ebeling `PathFinder`
+/// negotiated congestion over pre-stamped obstacle bitsets and 4-heading bend-aware A*.
+/// Fails with typed `RouteError` if anchors are blocked or congestion cannot reach 0.
+pub fn route_pathfinder_batch(
+    reqs: [NetRouteReq],
+    cfg: PathFinderConfig,
+    obstacles: [SpatialBox],
+    bvh: BvhIndex,
+    mut buf: PolylineBuffer,
+    mut out_routes: Vec<PolylineRoute>,
+) -> PathFinderStats fails { RouteError } {
+    out_routes.clear()
+    let m = reqs.len()
+    if m == 0u64 {
+        return PathFinderStats {
+            iterations: 0u32,
+            total_bends: 0u32,
+            total_crossings: 0u32,
+            final_overflow: 0u32,
+            total_length: 0.0f32,
+        }
+    }
+
+    let pad = if cfg.obstacle_pad > 0.0f32 && std.f32.is_finite(cfg.obstacle_pad) {
+        cfg.obstacle_pad
+    } else {
+        0.0f32
+    }
+    let stub_req = if cfg.stub_len > 0.0f32 && std.f32.is_finite(cfg.stub_len) {
+        cfg.stub_len
+    } else {
+        0.0f32
+    }
+
+    // 1. Validate all anchors & resolve obstacle-free exit stubs.
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let nets: Vec<ResolvedNet> = Vec.with_capacity<ResolvedNet>(m)
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = -std.f32.INFINITY
+    let max_y = -std.f32.INFINITY
+
+    for i in 0u64..m {
+        let r = reqs[i]
+        if !std.f32.is_finite(r.src.x) || !std.f32.is_finite(r.src.y)
+            || !std.f32.is_finite(r.dst.x) || !std.f32.is_finite(r.dst.y)
+        {
+            fail .InvalidAnchor
+        }
+        let .Some(s_stub) = resolve_anchor_stub(r.src, r.dst, stub_req, pad, obstacles, bvh, mut scratch) else {
+            fail .BlockedStart
+        }
+        let .Some(d_stub) = resolve_anchor_stub(r.dst, r.src, stub_req, pad, obstacles, bvh, mut scratch) else {
+            fail .BlockedGoal
+        }
+        let sx = r.src.x + r.src.side.dx() * s_stub
+        let sy = r.src.y + r.src.side.dy() * s_stub
+        let tx = r.dst.x + r.dst.side.dx() * d_stub
+        let ty = r.dst.y + r.dst.side.dy() * d_stub
+        nets.push(ResolvedNet {
+            src: r.src, dst: r.dst, net_id: r.net_id,
+            sx, sy, tx, ty, sx_i: 0u64, sy_i: 0u64, tx_i: 0u64, ty_i: 0u64,
+        })
+        min_x = std.f32.min(min_x, std.f32.min(sx, tx))
+        min_y = std.f32.min(min_y, std.f32.min(sy, ty))
+        max_x = std.f32.max(max_x, std.f32.max(sx, tx))
+        max_y = std.f32.max(max_y, std.f32.max(sy, ty))
+    }
+
+    // 2. Build shared compressed Hanan + channel-pitch grid over the expanded corridor.
+    let margin = std.f32.max(stub_req * 2.0f32, pad * 4.0f32 + cfg.track_pitch * 4.0f32)
+    let corridor = SpatialBox.new(min_x - margin, min_y - margin, max_x + margin, max_y + margin)
+    let cand: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    bvh.query_rect(corridor, mut cand)
+
+    let raw_x: Vec<f32> = Vec.with_capacity<f32>(cand.len() * 2u64 + m * 2u64 + 4u64)
+    let raw_y: Vec<f32> = Vec.with_capacity<f32>(cand.len() * 2u64 + m * 2u64 + 4u64)
+    raw_x.push(min_x - margin * 0.5f32)
+    raw_x.push(max_x + margin * 0.5f32)
+    raw_y.push(min_y - margin * 0.5f32)
+    raw_y.push(max_y + margin * 0.5f32)
+    for i in 0u64..m {
+        raw_x.push(nets[i].sx)
+        raw_x.push(nets[i].tx)
+        raw_y.push(nets[i].sy)
+        raw_y.push(nets[i].ty)
+    }
+    let eps_off = pad + 1.0f32
+    for i in 0u64..cand.len() {
+        let idx = cand[i].to_u64()
+        if idx >= obstacles.len() { continue }
+        let o = obstacles[idx]
+        raw_x.push(o.min_x - eps_off)
+        raw_x.push(o.max_x + eps_off)
+        raw_y.push(o.min_y - eps_off)
+        raw_y.push(o.max_y + eps_off)
+    }
+    let base_x = dedup_sorted_coords(mut raw_x, 0.25f32)
+    let base_y = dedup_sorted_coords(mut raw_y, 0.25f32)
+    let pitch = if cfg.track_pitch > 1.0f32 { cfg.track_pitch } else { 8.0f32 }
+    let gx = enrich_tracks(base_x.view_of(), pitch, 72u64)
+    let gy = enrich_tracks(base_y.view_of(), pitch, 72u64)
+    let nx = gx.len()
+    let ny = gy.len()
+    if nx < 2u64 || ny < 2u64 {
+        fail .NoCollisionFreePath
+    }
+    for i in 0u64..m {
+        nets[i].sx_i = find_coord_exact(gx.view_of(), nets[i].sx)
+        nets[i].sy_i = find_coord_exact(gy.view_of(), nets[i].sy)
+        nets[i].tx_i = find_coord_exact(gx.view_of(), nets[i].tx)
+        nets[i].ty_i = find_coord_exact(gy.view_of(), nets[i].ty)
+    }
+
+    // 3. Pre-stamp ALL candidate obstacles into O(1) horizontal & vertical edge bitsets!
+    let nh_edges = ny * (nx - 1u64)
+    let nv_edges = (ny - 1u64) * nx
+    let h_words = (nh_edges + 63u64) >> 6u64
+    let v_words = (nv_edges + 63u64) >> 6u64
+    let blocked_h: Vec<u64> = Vec.with_capacity<u64>(h_words)
+    let blocked_v: Vec<u64> = Vec.with_capacity<u64>(v_words)
+    for _ in 0u64..h_words { blocked_h.push(0u64) }
+    for _ in 0u64..v_words { blocked_v.push(0u64) }
+
+    for ci in 0u64..cand.len() {
+        let idx = cand[ci].to_u64()
+        if idx >= obstacles.len() { continue }
+        let o = obstacles[idx]
+        let op = o.expand(pad)
+        // Stamp horizontal segments overlapping obstacle `o`.
+        for y in 0u64..ny {
+            let py = gy[y]
+            if py < op.min_y || py > op.max_y { continue }
+            for x in 0u64..(nx - 1u64) {
+                if segment_hits_obs(gx[x], py, gx[x + 1u64], py, o, pad, false) {
+                    bitset_set(mut blocked_h, y * (nx - 1u64) + x)
+                }
+            }
+        }
+        // Stamp vertical segments overlapping obstacle `o`.
+        for x in 0u64..nx {
+            let px = gx[x]
+            if px < op.min_x || px > op.max_x { continue }
+            for y in 0u64..(ny - 1u64) {
+                if segment_hits_obs(px, gy[y], px, gy[y + 1u64], o, pad, false) {
+                    bitset_set(mut blocked_v, y * nx + x)
+                }
+            }
+        }
+    }
+
+    // 4. Allocate congestion & A* scratch tables (reused across all iterations & nets!).
+    let n_cells = nx * ny
+    let n_states = n_cells * 4u64
+    let occ_h: Vec<u16> = Vec.with_capacity<u16>(nh_edges)
+    let occ_v: Vec<u16> = Vec.with_capacity<u16>(nv_edges)
+    let hist_h: Vec<f32> = Vec.with_capacity<f32>(nh_edges)
+    let hist_v: Vec<f32> = Vec.with_capacity<f32>(nv_edges)
+    for _ in 0u64..nh_edges { occ_h.push(0u16); hist_h.push(0.0f32) }
+    for _ in 0u64..nv_edges { occ_v.push(0u16); hist_v.push(0.0f32) }
+
+    let occ_nh: Vec<u16> = Vec.with_capacity<u16>(n_cells)
+    let occ_nv: Vec<u16> = Vec.with_capacity<u16>(n_cells)
+    let occ_corner: Vec<u16> = Vec.with_capacity<u16>(n_cells)
+    let hist_corner: Vec<f32> = Vec.with_capacity<f32>(n_cells)
+    for _ in 0u64..n_cells {
+        occ_nh.push(0u16)
+        occ_nv.push(0u16)
+        occ_corner.push(0u16)
+        hist_corner.push(0.0f32)
+    }
+
+    let g_cost: Vec<f32> = Vec.with_capacity<f32>(n_states)
+    let came_from: Vec<u32> = Vec.with_capacity<u32>(n_states)
+    let visit_gen: Vec<u32> = Vec.with_capacity<u32>(n_states)
+    for _ in 0u64..n_states {
+        g_cost.push(0.0f32)
+        came_from.push(std.u32.MAX)
+        visit_gen.push(0u32)
+    }
+    let open_s: Vec<u32> = Vec.with_capacity<u32>(512u64)
+    let open_f: Vec<f32> = Vec.with_capacity<f32>(512u64)
+
+    // Store each net's current cell path in a flat path list.
+    let net_paths: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(m)
+    for _ in 0u64..m { net_paths.push([]) }
+
+    let max_iters = if cfg.max_iters > 0u32 { cfg.max_iters } else { 1u32 }
+    let pres_fac = if cfg.init_pres_fac > 0.0f32 { cfg.init_pres_fac } else { 0.5f32 }
+    let pres_mult = if cfg.pres_fac_mult > 1.0f32 { cfg.pres_fac_mult } else { 1.6f32 }
+    let gen: u32 = 0u32
+    let iters_done: u32 = 0u32
+    let final_overflow: u32 = 0u32
+    let scratch_path: Vec<u32> = Vec.with_capacity<u32>(64u64)
+
+    // 5. McMurchie-Ebeling Negotiated Congestion Rip-Up & Reroute Loop.
+    for iter in 0u32..max_iters {
+        iters_done = iter + 1u32
+        for ni in 0u64..m {
+            // Rip up old occupancy before rerouting this net.
+            if net_paths[ni].len() >= 2u64 {
+                pf_apply_net_occ(
+                    net_paths[ni].view_of(), nx, ny, -1i32,
+                    mut occ_h, mut occ_v, mut occ_nh, mut occ_nv, mut occ_corner,
+                )
+            }
+            gen += 1u32
+            let rc = pf_search_one(
+                nets[ni], gx.view_of(), gy.view_of(),
+                blocked_h.view_of(), blocked_v.view_of(),
+                occ_h.view_of(), occ_v.view_of(),
+                occ_nh.view_of(), occ_nv.view_of(), occ_corner.view_of(),
+                hist_h.view_of(), hist_v.view_of(), hist_corner.view_of(),
+                pres_fac, cfg,
+                mut g_cost, mut came_from, mut visit_gen, gen,
+                mut open_s, mut open_f, mut scratch_path,
+            )
+            if rc == 2u8 {
+                fail .ExpansionBudgetExceeded
+            }
+            if rc != 0u8 {
+                fail .NoCollisionFreePath
+            }
+            net_paths[ni].clear()
+            for k in 0u64..scratch_path.len() {
+                net_paths[ni].push(scratch_path[k])
+            }
+            pf_apply_net_occ(
+                net_paths[ni].view_of(), nx, ny, 1i32,
+                mut occ_h, mut occ_v, mut occ_nh, mut occ_nv, mut occ_corner,
+            )
+        }
+
+        // Count edge & corner overflow and update historical congestion penalties.
+        let ovf: u32 = 0u32
+        for e in 0u64..nh_edges {
+            if occ_h[e] > 1u16 {
+                let d = (occ_h[e] - 1u16).to_u32()
+                ovf += d
+                hist_h[e] += cfg.hist_fac * d.to_f64().to_f32() * cfg.c_shared
+            }
+        }
+        for e in 0u64..nv_edges {
+            if occ_v[e] > 1u16 {
+                let d = (occ_v[e] - 1u16).to_u32()
+                ovf += d
+                hist_v[e] += cfg.hist_fac * d.to_f64().to_f32() * cfg.c_shared
+            }
+        }
+        for c in 0u64..n_cells {
+            if occ_corner[c] > 1u16 {
+                let d = (occ_corner[c] - 1u16).to_u32()
+                ovf += d
+                hist_corner[c] += cfg.hist_fac * d.to_f64().to_f32() * cfg.c_shared
+            }
+        }
+        final_overflow = ovf
+        if ovf == 0u32 {
+            break
+        }
+        pres_fac *= pres_mult
+    }
+
+    if final_overflow > 0u32 {
+        fail .NoCollisionFreePath
+    }
+
+    // 6. Commit simplified orthogonal polylines into `buf` & compute stats.
+    let total_bends: u32 = 0u32
+    let total_length: f32 = 0.0f32
+    let px: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    let py: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    for ni in 0u64..m {
+        px.clear()
+        py.clear()
+        let net = nets[ni]
+        px.push(net.src.x)
+        py.push(net.src.y)
+        let path = net_paths[ni].view_of()
+        for k in 0u64..path.len() {
+            let cell = path[k].to_u64()
+            px.push(gx[cell % nx])
+            py.push(gy[cell / nx])
+        }
+        px.push(net.dst.x)
+        py.push(net.dst.y)
+        let route = commit_simplified(px.view_of(), py.view_of(), px.len(), mut buf)
+        out_routes.push(route)
+        let rxs = buf.route_xs(route)
+        let rys = buf.route_ys(route)
+        if rxs.len() >= 3u64 {
+            total_bends += (rxs.len() - 2u64).to_u32()
+        }
+        for k in 0u64..(rxs.len() - 1u64) {
+            total_length += std.f32.abs(rxs[k + 1u64] - rxs[k]) + std.f32.abs(rys[k + 1u64] - rys[k])
+        }
+    }
+
+    let total_crossings: u32 = 0u32
+    for c in 0u64..n_cells {
+        if occ_nh[c] > 0u16 && occ_nv[c] > 0u16 {
+            total_crossings += occ_nh[c].to_u32() * occ_nv[c].to_u32()
+        }
+    }
+
+    PathFinderStats {
+        iterations: iters_done,
+        total_bends,
+        total_crossings,
+        final_overflow,
+        total_length,
+    }
+}

@@ -1,0 +1,308 @@
+namespace vein.session
+
+/// Minimum allowed camera zoom factor (pixels per world unit).
+pub const MIN_ZOOM: f64 = 1e-6
+/// Maximum allowed camera zoom factor (pixels per world unit).
+pub const MAX_ZOOM: f64 = 1e9
+/// Maximum camera pitch tilt in radians (~71.6 deg, safely away from horizon singularity).
+pub const MAX_PITCH_RAD: f32 = 1.25f32
+/// Default perspective focal distance in pixels for 3D tilted plane projection.
+pub const DEFAULT_FOV_DIST_PX: f64 = 1200.0
+priv const DEFAULT_SPRING_OMEGA: f64 = 14.0
+priv const DEFAULT_INERTIA_DAMPING: f64 = 10.0
+
+priv fn clamp_finite_f64(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(v) { return fallback }
+    std.f64.clamp(v, lo, hi)
+}
+
+priv fn safe_zoom(z: f64) -> f64 {
+    clamp_finite_f64(z, MIN_ZOOM, MAX_ZOOM, 1.0)
+}
+
+priv fn safe_vp(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < 1.0f32 { 1.0f32 } else { v }
+}
+
+priv fn safe_pitch(p: f32) -> f32 {
+    if !std.f32.is_finite(p) { 0.0f32 } else { std.f32.clamp(p, -MAX_PITCH_RAD, MAX_PITCH_RAD) }
+}
+
+priv fn safe_yaw(y: f32) -> f32 {
+    if !std.f32.is_finite(y) { 0.0f32 } else { y }
+}
+
+priv fn spring_step(val: f64, target: f64, vel: f64, omega: f64, dt: f64) -> (f64, f64) {
+    let y0 = val - target
+    let b = vel + omega * y0
+    let decay = std.f64.exp(-omega * dt)
+    (target + (y0 + b * dt) * decay, (vel - omega * b * dt) * decay)
+}
+
+/// Floating-origin `f64` camera supporting 2D infinite zoom and 3D tilted-plane projection.
+@derive(Eq, Show)
+pub struct Camera {
+    pub cx: f64
+    pub cy: f64
+    pub zoom: f64
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub pitch_rad: f32
+    pub yaw_rad: f32
+    priv vx: f64
+    priv vy: f64
+    priv vlog_zoom: f64
+    priv anim_active: bool
+    priv target_cx: f64
+    priv target_cy: f64
+    priv target_zoom: f64
+    priv omega: f64
+    priv fov_dist_px: f64
+}
+
+/// Create a flat 2D camera, clamping invalid/non-finite inputs safely.
+pub fn Camera.new(cx: f64, cy: f64, zoom: f64, viewport_w: f32, viewport_h: f32) -> Camera {
+    let scx = if std.f64.is_finite(cx) { cx } else { 0.0 }
+    let scy = if std.f64.is_finite(cy) { cy } else { 0.0 }
+    let sz = safe_zoom(zoom)
+    Camera {
+        cx: scx,
+        cy: scy,
+        zoom: sz,
+        viewport_w: safe_vp(viewport_w),
+        viewport_h: safe_vp(viewport_h),
+        pitch_rad: 0.0f32,
+        yaw_rad: 0.0f32,
+        vx: 0.0,
+        vy: 0.0,
+        vlog_zoom: 0.0,
+        anim_active: false,
+        target_cx: scx,
+        target_cy: scy,
+        target_zoom: sz,
+        omega: DEFAULT_SPRING_OMEGA,
+        fov_dist_px: DEFAULT_FOV_DIST_PX,
+    }
+}
+
+/// Convert to `vein_lod.Camera64` for zero-copy LOD cut evaluation.
+pub fn Camera.to_lod_camera(cam: Camera) -> Camera64 {
+    Camera64.new(cam.cx, cam.cy, safe_zoom(cam.zoom), safe_vp(cam.viewport_w), safe_vp(cam.viewport_h))
+}
+
+/// Set camera 3D pitch and yaw angles (clamped safely away from horizon singularity).
+pub fn Camera.set_tilt(mut cam: Camera, pitch_rad: f32, yaw_rad: f32) {
+    cam.pitch_rad = safe_pitch(pitch_rad)
+    cam.yaw_rad = safe_yaw(yaw_rad)
+}
+
+/// Update viewport dimensions safely (clamped `>= 1.0`).
+pub fn Camera.set_viewport(mut cam: Camera, w: f32, h: f32) {
+    cam.viewport_w = safe_vp(w)
+    cam.viewport_h = safe_vp(h)
+}
+
+/// Set inertial pan velocity in world units per second (cancels spring animation).
+pub fn Camera.set_velocity(mut cam: Camera, vx: f64, vy: f64) {
+    cam.vx = if std.f64.is_finite(vx) { vx } else { 0.0 }
+    cam.vy = if std.f64.is_finite(vy) { vy } else { 0.0 }
+    cam.anim_active = false
+}
+
+/// True while a smooth spring animation target is active.
+pub fn Camera.is_animating(cam: Camera) -> bool {
+    cam.anim_active
+}
+
+/// Compute camera-relative world offset `(dx, dy)` for screen pixel `(sx, sy)` strictly in `f64`.
+priv fn screen_to_local_offset(cam: Camera, sx: f64, sy: f64) -> Vec2d {
+    let vw = safe_vp(cam.viewport_w).to_f64()
+    let vh = safe_vp(cam.viewport_h).to_f64()
+    let z = safe_zoom(cam.zoom)
+    let ux = if std.f64.is_finite(sx) { sx - vw * 0.5 } else { 0.0 }
+    let uy = if std.f64.is_finite(sy) { sy - vh * 0.5 } else { 0.0 }
+
+    let pitch = safe_pitch(cam.pitch_rad).to_f64()
+    let yaw = safe_yaw(cam.yaw_rad).to_f64()
+    let rx: f64 = ux
+    let ry: f64 = uy
+    if pitch != 0.0 {
+        let sc = std.f64.sin_cos(pitch)
+        let sin_p = sc.0
+        let cos_p = sc.1
+        let d = cam.fov_dist_px
+        let ray_denom = std.f64.max(d * cos_p + uy * sin_p, 1e-3)
+        ry = (uy * d) / ray_denom
+        rx = (ux * d * cos_p) / ray_denom
+    }
+
+    let px: f64 = rx
+    let py: f64 = ry
+    if yaw != 0.0 {
+        let sc = std.f64.sin_cos(yaw)
+        let sin_y = sc.0
+        let cos_y = sc.1
+        px = rx * cos_y - ry * sin_y
+        py = rx * sin_y + ry * cos_y
+    }
+
+    Vec2d.new(px / z, py / z)
+}
+
+/// Unproject screen pixel `(sx, sy)` onto the world plane in `f64` (supports flat 2D and tilted 3D).
+pub fn Camera.screen_to_world(cam: Camera, sx: f64, sy: f64) -> Vec2d {
+    let off = screen_to_local_offset(cam, sx, sy)
+    Vec2d.new(cam.cx + off.x, cam.cy + off.y)
+}
+
+/// Project world point `(wx, wy)` to screen pixels in `f32` via floating-origin `f64` subtraction.
+pub fn Camera.world_to_screen(cam: Camera, wx: f64, wy: f64) -> Vec2f {
+    let vw = safe_vp(cam.viewport_w).to_f64()
+    let vh = safe_vp(cam.viewport_h).to_f64()
+    let z = safe_zoom(cam.zoom)
+    let dx = (if std.f64.is_finite(wx) { wx } else { cam.cx }) - cam.cx
+    let dy = (if std.f64.is_finite(wy) { wy } else { cam.cy }) - cam.cy
+    let px = dx * z
+    let py = dy * z
+
+    let yaw = safe_yaw(cam.yaw_rad).to_f64()
+    let rx: f64 = px
+    let ry: f64 = py
+    if yaw != 0.0 {
+        let sc = std.f64.sin_cos(yaw)
+        let sin_y = sc.0
+        let cos_y = sc.1
+        rx = px * cos_y + py * sin_y
+        ry = -px * sin_y + py * cos_y
+    }
+
+    let pitch = safe_pitch(cam.pitch_rad).to_f64()
+    let sx: f64 = vw * 0.5 + rx
+    let sy: f64 = vh * 0.5 + ry
+    if pitch != 0.0 {
+        let sc = std.f64.sin_cos(pitch)
+        let sin_p = sc.0
+        let cos_p = sc.1
+        let d = cam.fov_dist_px
+        let denom = std.f64.max(d - ry * sin_p, 1.0)
+        let persp = d / denom
+        sx = vw * 0.5 + rx * persp
+        sy = vh * 0.5 + (ry * cos_p) * persp
+    }
+    Vec2f.new(sx.to_f32(), sy.to_f32())
+}
+
+/// Zoom by `factor` while keeping the world point under screen cursor `(sx, sy)` strictly pinned.
+pub fn Camera.zoom_to_cursor(mut cam: Camera, sx: f64, sy: f64, factor: f64) {
+    if !std.f64.is_finite(factor) || factor <= 0.0 || !std.f64.is_finite(sx) || !std.f64.is_finite(sy) {
+        return
+    }
+    let off_before = screen_to_local_offset(cam, sx, sy)
+    cam.zoom = safe_zoom(safe_zoom(cam.zoom) * factor)
+    let off_after = screen_to_local_offset(cam, sx, sy)
+    cam.cx += off_before.x - off_after.x
+    cam.cy += off_before.y - off_after.y
+    cam.anim_active = false
+}
+
+/// Pan the camera by screen pixel delta `(dx, dy)`.
+pub fn Camera.pan_by_screen(mut cam: Camera, dx: f64, dy: f64) {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return }
+    let hw = safe_vp(cam.viewport_w).to_f64() * 0.5
+    let hh = safe_vp(cam.viewport_h).to_f64() * 0.5
+    let p0 = screen_to_local_offset(cam, hw, hh)
+    let p1 = screen_to_local_offset(cam, hw + dx, hh + dy)
+    cam.cx -= p1.x - p0.x
+    cam.cy -= p1.y - p0.y
+    cam.anim_active = false
+}
+
+priv fn compute_fit_pose(cam: Camera, bounds: Aabb64, padding: f64) -> Option<(f64, f64, f64)> {
+    if bounds.is_empty()
+        || !std.f64.is_finite(bounds.min_x)
+        || !std.f64.is_finite(bounds.min_y)
+        || !std.f64.is_finite(bounds.max_x)
+        || !std.f64.is_finite(bounds.max_y)
+    {
+        return .None
+    }
+    let pad = if std.f64.is_finite(padding) && padding >= 0.0 { padding } else { 0.0 }
+    let uw = std.f64.max(1.0, safe_vp(cam.viewport_w).to_f64() - 2.0 * pad)
+    let uh = std.f64.max(1.0, safe_vp(cam.viewport_h).to_f64() - 2.0 * pad)
+    let bw = std.f64.max(bounds.width(), 1e-6)
+    let bh = std.f64.max(bounds.height(), 1e-6)
+    let z = safe_zoom(std.f64.min(uw / bw, uh / bh))
+    let c = bounds.center()
+    .Some((c.x, c.y, z))
+}
+
+/// Immediately frame `bounds` within the viewport with pixel `padding`.
+pub fn Camera.fit_bounds(mut cam: Camera, bounds: Aabb64, padding: f64) {
+    let .Some(pose) = compute_fit_pose(cam, bounds, padding) else { return }
+    cam.cx = pose.0
+    cam.cy = pose.1
+    cam.zoom = pose.2
+    cam.vx = 0.0
+    cam.vy = 0.0
+    cam.vlog_zoom = 0.0
+    cam.anim_active = false
+}
+
+/// Start a critically damped spring animation toward `(target_cx, target_cy, target_zoom)`.
+pub fn Camera.animate_to(mut cam: Camera, target_cx: f64, target_cy: f64, target_zoom: f64) {
+    if !std.f64.is_finite(target_cx) || !std.f64.is_finite(target_cy) { return }
+    cam.target_cx = target_cx
+    cam.target_cy = target_cy
+    cam.target_zoom = safe_zoom(target_zoom)
+    cam.anim_active = true
+}
+
+/// Start a critically damped spring animation framing `bounds` (e.g. subgraph portal zoom).
+pub fn Camera.animate_to_bounds(mut cam: Camera, bounds: Aabb64, padding: f64) {
+    let .Some(pose) = compute_fit_pose(cam, bounds, padding) else { return }
+    cam.animate_to(pose.0, pose.1, pose.2)
+}
+
+/// Advance camera spring animation or inertial pan physics by `dt_s` seconds (zero-alloc).
+pub fn Camera.step_physics(mut cam: Camera, dt_s: f64) {
+    if !std.f64.is_finite(dt_s) || dt_s <= 0.0 { return }
+    let dt = std.f64.min(dt_s, 0.25)
+    if cam.anim_active {
+        let sx = spring_step(cam.cx, cam.target_cx, cam.vx, cam.omega, dt)
+        let sy = spring_step(cam.cy, cam.target_cy, cam.vy, cam.omega, dt)
+        let cur_lz = std.f64.ln(safe_zoom(cam.zoom))
+        let tgt_lz = std.f64.ln(safe_zoom(cam.target_zoom))
+        let sz = spring_step(cur_lz, tgt_lz, cam.vlog_zoom, cam.omega, dt)
+        cam.cx = sx.0
+        cam.vx = sx.1
+        cam.cy = sy.0
+        cam.vy = sy.1
+        cam.zoom = safe_zoom(std.f64.exp(sz.0))
+        cam.vlog_zoom = sz.1
+        let settled = (cam.cx - cam.target_cx).abs() < 1e-4
+            && (cam.cy - cam.target_cy).abs() < 1e-4
+            && (sz.0 - tgt_lz).abs() < 1e-4
+            && cam.vx.abs() < 1e-3
+            && cam.vy.abs() < 1e-3
+        if settled {
+            cam.cx = cam.target_cx
+            cam.cy = cam.target_cy
+            cam.zoom = cam.target_zoom
+            cam.vx = 0.0
+            cam.vy = 0.0
+            cam.vlog_zoom = 0.0
+            cam.anim_active = false
+        }
+        return
+    }
+    if cam.vx != 0.0 || cam.vy != 0.0 {
+        let decay = std.f64.exp(-DEFAULT_INERTIA_DAMPING * dt)
+        let factor = (1.0 - decay) / DEFAULT_INERTIA_DAMPING
+        cam.cx += cam.vx * factor
+        cam.cy += cam.vy * factor
+        cam.vx *= decay
+        cam.vy *= decay
+        if cam.vx.abs() < 1e-4 { cam.vx = 0.0 }
+        if cam.vy.abs() < 1e-4 { cam.vy = 0.0 }
+    }
+}

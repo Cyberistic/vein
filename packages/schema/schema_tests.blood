@@ -1,0 +1,545 @@
+namespace vein.schema
+
+// Failure-first test suite for vein_schema.
+// Covers every rejection mode, schema self-validation, zero-alloc hot path,
+// and all 7 Vein domain presets on one universal port-graph schema model.
+
+priv fn test_port(name: str, dir: PortDir, value_kind: ValueKind, max_links: u16) -> PortSpec {
+    PortSpec { name: name.clone(), dir, value_kind, min_links: 0, max_links, required: false }
+}
+
+priv fn first_port_by_name(reg: SchemaRegistry, kind_name: str, port_name: str) -> PortSpecId {
+    let .Some(nk_id) = reg.find_node_kind(kind_name) else { return PortSpecId.new(999_999) }
+    let .Some(nk) = reg.node_kind(nk_id) else { return PortSpecId.new(999_999) }
+    for pid in nk.ports {
+        if reg.port(pid) is .Some(p) && p.name == port_name { return pid }
+    }
+    PortSpecId.new(999_999)
+}
+
+test "rejects missing source or target port without trapping" {
+    let reg = SchemaRegistry.new(DomainId.new(100), "empty")
+    let p0 = PortSpecId.new(0)
+    let p9 = PortSpecId.new(9)
+
+    assert reg.can_connect(p0, p9, 0, 0) == .Rejected(.MissingSourcePort(p0))
+
+    let valid = reg.add_port(test_port("out", .Out, .Signal, UNBOUNDED_LINKS))
+    assert reg.can_connect(valid, p9, 0, 0) == .Rejected(.MissingTargetPort(p9))
+}
+
+test "rejects all invalid port direction pairs and accepts valid pairs" {
+    let reg = SchemaRegistry.new(DomainId.new(101), "dirs")
+    let p_in = reg.add_port(test_port("in", .In, .Signal, UNBOUNDED_LINKS))
+    let p_out = reg.add_port(test_port("out", .Out, .Signal, UNBOUNDED_LINKS))
+    let p_io = reg.add_port(test_port("io", .InOut, .Signal, UNBOUNDED_LINKS))
+    let p_bi = reg.add_port(test_port("bi", .BiDir, .Signal, UNBOUNDED_LINKS))
+
+    // Invalid pairs: In cannot emit; Out cannot receive.
+    assert reg.can_connect(p_in, p_in, 0, 0) == .Rejected(.DirectionMismatch { src: .In, dst: .In })
+    assert reg.can_connect(p_out, p_out, 0, 0) == .Rejected(.DirectionMismatch { src: .Out, dst: .Out })
+    assert reg.can_connect(p_in, p_out, 0, 0) == .Rejected(.DirectionMismatch { src: .In, dst: .Out })
+    assert reg.can_connect(p_in, p_io, 0, 0) == .Rejected(.DirectionMismatch { src: .In, dst: .InOut })
+    assert reg.can_connect(p_in, p_bi, 0, 0) == .Rejected(.DirectionMismatch { src: .In, dst: .BiDir })
+    assert reg.can_connect(p_io, p_out, 0, 0) == .Rejected(.DirectionMismatch { src: .InOut, dst: .Out })
+    assert reg.can_connect(p_bi, p_out, 0, 0) == .Rejected(.DirectionMismatch { src: .BiDir, dst: .Out })
+
+    // Valid pairs.
+    assert reg.can_connect(p_out, p_in, 0, 0) == .Allowed
+    assert reg.can_connect(p_out, p_io, 0, 0) == .Allowed
+    assert reg.can_connect(p_io, p_in, 0, 0) == .Allowed
+    assert reg.can_connect(p_io, p_io, 0, 0) == .Allowed
+    assert reg.can_connect(p_bi, p_bi, 0, 0) == .Allowed
+    assert reg.can_connect(p_out, p_bi, 0, 0) == .Allowed
+    assert reg.can_connect(p_bi, p_in, 0, 0) == .Allowed
+}
+
+test "rejects fan-out and fan-in overflows from port specs and global constraints" {
+    let reg = SchemaRegistry.new(DomainId.new(102), "fan")
+    let p_out_2 = reg.add_port(test_port("out2", .Out, .Signal, 2))
+    let p_in_1 = reg.add_port(test_port("in1", .In, .Signal, 1))
+    let p_out_0 = reg.add_port(test_port("out0", .Out, .Signal, 0))
+    let p_in_unb = reg.add_port(test_port("in_unb", .In, .Signal, UNBOUNDED_LINKS))
+
+    // Zero max_links rejects even the first connection.
+    assert reg.can_connect(p_out_0, p_in_unb, 0, 0) == .Rejected(.SourceFanOutExceeded { current: 0, max: 0 })
+    // Port-level limits.
+    assert reg.can_connect(p_out_2, p_in_1, 1, 0) == .Allowed
+    assert reg.can_connect(p_out_2, p_in_1, 2, 0) == .Rejected(.SourceFanOutExceeded { current: 2, max: 2 })
+    assert reg.can_connect(p_out_2, p_in_1, 0, 1) == .Rejected(.TargetFanInExceeded { current: 1, max: 1 })
+
+    // Global MaxFanIn / MaxFanOut tighten unbounded or looser ports.
+    reg.add_constraint(.MaxFanOut(1))
+    reg.add_constraint(.MaxFanIn(2))
+    assert reg.can_connect(p_out_2, p_in_unb, 1, 0) == .Rejected(.SourceFanOutExceeded { current: 1, max: 1 })
+    assert reg.can_connect(p_out_2, p_in_unb, 0, 2) == .Rejected(.TargetFanInExceeded { current: 2, max: 2 })
+}
+
+test "rejects bit-width mismatch, incompatible types, and explicit-only coercions" {
+    let reg = SchemaRegistry.new(DomainId.new(103), "types")
+    let b1 = reg.add_port(test_port("b1", .Out, .BitVec(1), UNBOUNDED_LINKS))
+    let b8 = reg.add_port(test_port("b8", .In, .BitVec(8), UNBOUNDED_LINKS))
+    let sig = reg.add_port(test_port("sig", .Out, .Signal, UNBOUNDED_LINKS))
+    let js = reg.add_port(test_port("js", .In, .Json, UNBOUNDED_LINKS))
+    let v4 = reg.add_port(test_port("v4", .Out, .VecF32(4), UNBOUNDED_LINKS))
+    let v1 = reg.add_port(test_port("v1", .In, .VecF32(1), UNBOUNDED_LINKS))
+    let f64_out = reg.add_port(test_port("f64", .Out, .ScalarF64, UNBOUNDED_LINKS))
+
+    // BitVec mismatch without coercion.
+    assert reg.can_connect(b1, b8, 0, 0) == .Rejected(.BitWidthMismatch { src_bits: 1, dst_bits: 8 })
+    // Completely incompatible types.
+    assert reg.can_connect(sig, js, 0, 0) == .Rejected(.IncompatibleTypes { src: .Signal, dst: .Json })
+
+    // Explicit-only coercion returns ExplicitCoercionRequired.
+    let exp_idx = reg.add_coercion(CoercionRule { from_kind: .VecF32(4), to_kind: .VecF32(1), cost: 5, implicit: false })
+    assert reg.can_connect(v4, v1, 0, 0) == .Rejected(.ExplicitCoercionRequired { rule_idx: exp_idx })
+
+    // Implicit coercion picks lowest cost deterministically.
+    let _hi = reg.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(1), cost: 10, implicit: true })
+    let lo = reg.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(1), cost: 2, implicit: true })
+    assert reg.can_connect(f64_out, v1, 0, 0) == .Coerced(lo)
+
+    // BitWidthExact blocks BitVec coercion even if an implicit rule is registered.
+    let _b_rule = reg.add_coercion(CoercionRule { from_kind: .BitVec(1), to_kind: .BitVec(8), cost: 1, implicit: true })
+    assert reg.can_connect(b1, b8, 0, 0) is .Coerced(_)
+    reg.add_constraint(.BitWidthExact)
+    assert reg.can_connect(b1, b8, 0, 0) == .Rejected(.BitWidthMismatch { src_bits: 1, dst_bits: 8 })
+}
+
+test "hierarchy validation rejects missing kinds, non-containers, multi-parent, and cycles" {
+    let reg = SchemaRegistry.new(DomainId.new(104), "hier")
+    reg.add_constraint(.SingleParent)
+    reg.add_constraint(.Acyclic)
+
+    let container = reg.add_node_kind(NodeKindSpec {
+        name: "box"
+        ports: []
+        allows_children: true
+        is_subgraph_def: false
+        shape_hint: .Frame
+    })
+    let leaf = reg.add_node_kind(NodeKindSpec {
+        name: "leaf"
+        ports: []
+        allows_children: false
+        is_subgraph_def: false
+        shape_hint: .Rect
+    })
+    let missing = NodeKindId.new(77)
+
+    assert reg.can_contain(missing, leaf, ContainContext {}) == .Rejected(.MissingParentKind(missing))
+    assert reg.can_contain(container, missing, ContainContext {}) == .Rejected(.MissingChildKind(missing))
+    assert reg.can_contain(leaf, leaf, ContainContext {}) == .Rejected(.ParentDisallowsChildren(leaf))
+    assert reg.can_contain(container, leaf, ContainContext { child_has_parent: true }) == .Rejected(.MultipleParentsNotAllowed)
+    assert reg.can_contain(container, container, ContainContext { creates_cycle: true }) == .Rejected(.CycleDetected)
+    assert reg.can_contain(container, leaf, ContainContext {}) == .Allowed
+}
+
+test "port link validation catches missing, required, under-linked, and over-linked ports" {
+    let reg = SchemaRegistry.new(DomainId.new(105), "links")
+    let req_p = reg.add_port(PortSpec {
+        name: "clk"
+        dir: .In
+        value_kind: .BitVec(1)
+        min_links: 0
+        max_links: 1
+        required: true
+    })
+    let multi_p = reg.add_port(PortSpec {
+        name: "inputs"
+        dir: .In
+        value_kind: .Json
+        min_links: 2
+        max_links: 4
+        required: false
+    })
+    let missing = PortSpecId.new(55)
+
+    assert (try reg.validate_port_links(missing, 0)).err() == .Some(.MissingPort(missing))
+    assert (try reg.validate_port_links(req_p, 0)).err() == .Some(.RequiredPortUnconnected(req_p))
+    reg.validate_port_links(req_p, 1)?
+    assert (try reg.validate_port_links(req_p, 2)).err() == .Some(.TooManyLinks { current: 2, max: 1 })
+    assert (try reg.validate_port_links(multi_p, 1)).err() == .Some(.TooFewLinks { current: 1, min: 2 })
+    reg.validate_port_links(multi_p, 3)?
+    assert (try reg.validate_port_links(multi_p, 5)).err() == .Some(.TooManyLinks { current: 5, max: 4 })
+}
+
+test "probability validation catches negative, >1, NaN, Inf, and non-unit sums" {
+    let reg = markov_chain_schema()
+    let ok_w: [f64; 2] = [0.25, 0.75]
+    let bad_neg: [f64; 2] = [-0.1, 1.1]
+    let bad_hi: [f64; 1] = [1.5]
+    let bad_nan: [f64; 2] = [std.f64.NAN, 0.5]
+    let bad_inf: [f64; 2] = [std.f64.INFINITY, 0.0]
+    let bad_sum: [f64; 2] = [0.4, 0.4]
+    let empty: Vec<f64> = []
+
+    reg.validate_outgoing_probs(ok_w, 1e-6, false)?
+    assert (try reg.validate_outgoing_probs(bad_neg, 1e-6, false)).err() == .Some(.InvalidWeight { index: 0 })
+    assert (try reg.validate_outgoing_probs(bad_hi, 1e-6, false)).err() == .Some(.InvalidWeight { index: 0 })
+    assert (try reg.validate_outgoing_probs(bad_nan, 1e-6, false)).err() == .Some(.InvalidWeight { index: 0 })
+    assert (try reg.validate_outgoing_probs(bad_inf, 1e-6, false)).err() == .Some(.InvalidWeight { index: 0 })
+    assert (try reg.validate_outgoing_probs(bad_sum, 1e-6, false)).err() is .Some(.SumMismatch { .. })
+    assert (try reg.validate_outgoing_probs(empty, 1e-6, false)).err() is .Some(.SumMismatch { .. })
+    reg.validate_outgoing_probs(empty, 1e-6, true)?
+}
+
+test "schema self-validation catches broken specs" {
+    let empty_dom = SchemaRegistry.new(DomainId.new(200), "")
+    assert (try empty_dom.validate_schema()).err() == .Some(.EmptyDomainName)
+
+    let bad_port = SchemaRegistry.new(DomainId.new(201), "bad_port")
+    let _p = bad_port.add_port(test_port("", .Out, .Signal, 1))
+    assert (try bad_port.validate_schema()).err() == .Some(.EmptyPortName(PortSpecId.new(0)))
+
+    let bad_bounds = SchemaRegistry.new(DomainId.new(202), "bad_bounds")
+    let _p2 = bad_bounds.add_port(PortSpec {
+        name: "impossible"
+        dir: .In
+        value_kind: .Signal
+        min_links: 3
+        max_links: 1
+        required: false
+    })
+    assert (try bad_bounds.validate_schema()).err() == .Some(.InvalidPortBounds(PortSpecId.new(0)))
+
+    let req_zero = SchemaRegistry.new(DomainId.new(203), "req_zero")
+    let _p3 = req_zero.add_port(PortSpec {
+        name: "dead"
+        dir: .In
+        value_kind: .Signal
+        min_links: 0
+        max_links: 0
+        required: true
+    })
+    assert (try req_zero.validate_schema()).err() == .Some(.InvalidPortBounds(PortSpecId.new(0)))
+
+    let dangling = SchemaRegistry.new(DomainId.new(204), "dangling")
+    let nk = dangling.add_node_kind(NodeKindSpec {
+        name: "orphan"
+        ports: [PortSpecId.new(42)]
+        allows_children: false
+        is_subgraph_def: false
+        shape_hint: .Rect
+    })
+    assert (try dangling.validate_schema()).err() == .Some(.DanglingPortRef { node_kind: nk, port: PortSpecId.new(42) })
+
+    let empty_nk = SchemaRegistry.new(DomainId.new(205), "empty_nk")
+    let _e = empty_nk.add_node_kind(NodeKindSpec { name: "", ports: [] })
+    assert (try empty_nk.validate_schema()).err() == .Some(.EmptyNodeKindName(NodeKindId.new(0)))
+
+    let dup_nk = SchemaRegistry.new(DomainId.new(206), "dup_nk")
+    let _a = dup_nk.add_node_kind(NodeKindSpec { name: "x", ports: [] })
+    let _b = dup_nk.add_node_kind(NodeKindSpec { name: "x", ports: [] })
+    assert (try dup_nk.validate_schema()).err() == .Some(.DuplicateNodeKindName(NodeKindId.new(1)))
+
+    let self_c = SchemaRegistry.new(DomainId.new(207), "self_c")
+    let _c = self_c.add_coercion(CoercionRule { from_kind: .Signal, to_kind: .Signal, cost: 0, implicit: true })
+    assert (try self_c.validate_schema()).err() == .Some(.SelfCoercion { rule_idx: 0 })
+
+    let dup_c = SchemaRegistry.new(DomainId.new(208), "dup_c")
+    let _c1 = dup_c.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(2), cost: 1, implicit: true })
+    let _c2 = dup_c.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(2), cost: 2, implicit: true })
+    assert (try dup_c.validate_schema()).err() == .Some(.DuplicateCoercion { rule_idx: 1 })
+}
+
+test "type interning and safe lookups return deterministic IDs and None out of range" {
+    let reg = SchemaRegistry.new(DomainId.new(209), "intern")
+    let t0 = reg.register_type(.BitVec(8))
+    let t1 = reg.register_type(.Custom(42))
+    let t0_again = reg.register_type(.BitVec(8))
+
+    assert t0 == t0_again
+    assert t0 != t1
+    assert reg.type_count() == 2
+    assert reg.type_kind(t0) == .Some(.BitVec(8))
+    assert reg.type_kind(t1) == .Some(.Custom(42))
+    assert reg.type_kind(TypeId.new(99)) == .None
+    assert reg.coercion(99) == .None
+    assert reg.find_node_kind("nope") == .None
+}
+
+test "domain preset 1: digital_circuit_schema validates gates, buses, transistors, clocks, inout" {
+    let reg = digital_circuit_schema()
+    reg.validate_schema()?
+    assert reg.has_constraint(.BitWidthExact)
+    assert reg.has_constraint(.Acyclic)
+
+    let and_a = first_port_by_name(reg, "gate.and", "a")
+    let and_y = first_port_by_name(reg, "gate.and", "y")
+    let bus8_out = first_port_by_name(reg, "bus.reg8", "q")
+    let bus8_in = first_port_by_name(reg, "bus.reg8", "d")
+    let clk_out = first_port_by_name(reg, "clock.source", "clk")
+    let dff_clk = first_port_by_name(reg, "bus.reg8", "clk")
+    let io_pin = first_port_by_name(reg, "pin.inout", "io")
+    let nmos_d = first_port_by_name(reg, "transistor.nmos", "drain")
+
+    assert reg.can_connect(and_y, and_a, 0, 0) == .Allowed
+    assert reg.can_connect(bus8_out, bus8_in, 0, 0) == .Allowed
+    assert reg.can_connect(clk_out, dff_clk, 4, 0) == .Allowed
+    // Multi-driver InOut bus & transistor drain allow multiple links.
+    assert reg.can_connect(io_pin, nmos_d, 3, 2) == .Allowed
+    // 1-bit -> 8-bit rejected by BitWidthExact.
+    assert reg.can_connect(and_y, bus8_in, 0, 0) == .Rejected(.BitWidthMismatch { src_bits: 1, dst_bits: 8 })
+    // Single-driver gate input rejects second driver.
+    assert reg.can_connect(and_y, and_a, 0, 1) == .Rejected(.TargetFanInExceeded { current: 1, max: 1 })
+
+    let .Some(mod_id) = reg.find_node_kind("module") else { assert false; return }
+    let .Some(gate_id) = reg.find_node_kind("gate.and") else { assert false; return }
+    let .Some(mod_spec) = reg.node_kind(mod_id) else { assert false; return }
+    assert mod_spec.is_subgraph_def
+    assert reg.can_contain(mod_id, gate_id, ContainContext {}) == .Allowed
+    assert reg.can_contain(gate_id, gate_id, ContainContext {}) == .Rejected(.ParentDisallowsChildren(gate_id))
+}
+
+test "domain preset 2: workflow_n8n_schema validates main/error outputs, coercions, sub-workflows" {
+    let reg = workflow_n8n_schema()
+    reg.validate_schema()?
+    assert reg.has_constraint(.Acyclic)
+
+    let trig_out = first_port_by_name(reg, "trigger", "main")
+    let http_in = first_port_by_name(reg, "http_request", "main_in")
+    let http_err = first_port_by_name(reg, "http_request", "error")
+    let merge_in = first_port_by_name(reg, "merge", "in")
+    let stream_in = first_port_by_name(reg, "stream_sink", "stream_in")
+    let stream_out = first_port_by_name(reg, "stream_source", "stream_out")
+
+    assert reg.can_connect(trig_out, http_in, 0, 0) == .Allowed
+    assert reg.can_connect(http_err, merge_in, 0, 3) == .Allowed
+    assert reg.can_connect(trig_out, stream_in, 0, 0) is .Coerced(_)
+    assert reg.can_connect(stream_out, http_in, 0, 0) is .Rejected(.ExplicitCoercionRequired { .. })
+
+    let .Some(sub_id) = reg.find_node_kind("sub_workflow") else { assert false; return }
+    let .Some(http_id) = reg.find_node_kind("http_request") else { assert false; return }
+    let .Some(sub_spec) = reg.node_kind(sub_id) else { assert false; return }
+    assert sub_spec.is_subgraph_def
+    assert reg.can_contain(sub_id, http_id, ContainContext {}) == .Allowed
+}
+
+test "domain preset 3: shader_graph_schema validates implicit widening and explicit narrowing" {
+    let reg = shader_graph_schema()
+    reg.validate_schema()?
+    assert reg.has_constraint(.MaxFanIn(1))
+
+    let u_f64 = first_port_by_name(reg, "uniform_float", "out")
+    let v2_out = first_port_by_name(reg, "const_vec2", "out")
+    let v3_out = first_port_by_name(reg, "const_vec3", "out")
+    let v4_out = first_port_by_name(reg, "texture_sample", "rgba")
+    let frag_in = first_port_by_name(reg, "frag_output", "color")
+    let f32_in = first_port_by_name(reg, "math_sin", "x")
+
+    assert reg.can_connect(v4_out, frag_in, 0, 0) == .Allowed
+    assert reg.can_connect(u_f64, frag_in, 0, 0) is .Coerced(_)
+    assert reg.can_connect(v2_out, frag_in, 0, 0) is .Coerced(_)
+    assert reg.can_connect(v3_out, frag_in, 0, 0) is .Coerced(_)
+    // Narrowing vec4 -> float requires explicit cast node.
+    assert reg.can_connect(v4_out, f32_in, 0, 0) is .Rejected(.ExplicitCoercionRequired { .. })
+    // Single-input constraint prevents fan-in > 1.
+    assert reg.can_connect(v4_out, frag_in, 0, 1) == .Rejected(.TargetFanInExceeded { current: 1, max: 1 })
+}
+
+test "domain preset 4: statechart_schema validates compound/parallel states, transitions, self-loops" {
+    let reg = statechart_schema()
+    reg.validate_schema()?
+    assert reg.has_constraint(.SingleParent)
+    assert !reg.has_constraint(.Acyclic)
+
+    let init_out = first_port_by_name(reg, "initial", "out")
+    let st_in = first_port_by_name(reg, "state.atomic", "in")
+    let st_out = first_port_by_name(reg, "state.atomic", "out")
+    let fin_in = first_port_by_name(reg, "final", "in")
+
+    assert reg.can_connect(init_out, st_in, 0, 0) == .Allowed
+    assert reg.can_connect(init_out, st_in, 1, 0) == .Rejected(.SourceFanOutExceeded { current: 1, max: 1 })
+    // Self-loop and multi-transition allowed.
+    assert reg.can_connect(st_out, st_in, 2, 2) == .Allowed
+    assert reg.can_connect(st_out, fin_in, 0, 0) == .Allowed
+
+    let .Some(comp) = reg.find_node_kind("state.compound") else { assert false; return }
+    let .Some(par) = reg.find_node_kind("state.parallel") else { assert false; return }
+    let .Some(atom) = reg.find_node_kind("state.atomic") else { assert false; return }
+    assert reg.can_contain(comp, atom, ContainContext {}) == .Allowed
+    assert reg.can_contain(par, comp, ContainContext {}) == .Allowed
+    assert reg.can_contain(atom, atom, ContainContext {}) == .Rejected(.ParentDisallowsChildren(atom))
+}
+
+test "domain preset 5: markov_chain_schema validates probability links and absorbing states" {
+    let reg = markov_chain_schema()
+    reg.validate_schema()?
+    assert reg.has_constraint(.OutgoingProbSumOne)
+    assert !reg.has_constraint(.Acyclic)
+
+    let st_out = first_port_by_name(reg, "state", "out")
+    let st_in = first_port_by_name(reg, "state", "in")
+    let abs_out = first_port_by_name(reg, "absorbing_state", "out")
+    let abs_in = first_port_by_name(reg, "absorbing_state", "in")
+
+    assert reg.can_connect(st_out, st_in, 3, 2) == .Allowed
+    assert reg.can_connect(st_out, abs_in, 0, 0) == .Allowed
+    assert reg.can_connect(abs_out, st_in, 0, 0) == .Rejected(.SourceFanOutExceeded { current: 0, max: 0 })
+}
+
+test "domain preset 6: tree_schema enforces strict single-parent acyclic hierarchy" {
+    let reg = tree_schema()
+    reg.validate_schema()?
+    assert reg.has_constraint(.SingleParent)
+    assert reg.has_constraint(.Acyclic)
+    assert reg.has_constraint(.MaxFanIn(1))
+
+    let .Some(root) = reg.find_node_kind("root") else { assert false; return }
+    let .Some(branch) = reg.find_node_kind("branch") else { assert false; return }
+    let .Some(leaf) = reg.find_node_kind("leaf") else { assert false; return }
+
+    assert reg.can_contain(root, branch, ContainContext {}) == .Allowed
+    assert reg.can_contain(branch, leaf, ContainContext {}) == .Allowed
+    assert reg.can_contain(leaf, leaf, ContainContext {}) == .Rejected(.ParentDisallowsChildren(leaf))
+    assert reg.can_contain(root, branch, ContainContext { child_has_parent: true }) == .Rejected(.MultipleParentsNotAllowed)
+    assert reg.can_contain(branch, root, ContainContext { creates_cycle: true }) == .Rejected(.CycleDetected)
+
+    let root_out = first_port_by_name(reg, "root", "child")
+    let leaf_in = first_port_by_name(reg, "leaf", "parent")
+    assert reg.can_connect(root_out, leaf_in, 0, 0) == .Allowed
+    assert reg.can_connect(root_out, leaf_in, 0, 1) == .Rejected(.TargetFanInExceeded { current: 1, max: 1 })
+}
+
+test "domain preset 7: freeform_schema validates circles, rects, frames, bidirectional links" {
+    let reg = freeform_schema()
+    reg.validate_schema()?
+    assert !reg.has_constraint(.Acyclic)
+
+    let c_p = first_port_by_name(reg, "circle", "anchor")
+    let r_p = first_port_by_name(reg, "rect", "anchor")
+    let f_p = first_port_by_name(reg, "frame", "anchor")
+
+    assert reg.can_connect(c_p, r_p, 5, 5) == .Allowed
+    assert reg.can_connect(r_p, c_p, 5, 5) == .Allowed
+    assert reg.can_connect(c_p, f_p, 0, 0) == .Allowed
+
+    let .Some(frame) = reg.find_node_kind("frame") else { assert false; return }
+    let .Some(circle) = reg.find_node_kind("circle") else { assert false; return }
+    let .Some(rect) = reg.find_node_kind("rect") else { assert false; return }
+    assert reg.can_contain(frame, circle, ContainContext {}) == .Allowed
+    assert reg.can_contain(frame, rect, ContainContext {}) == .Allowed
+    assert reg.can_contain(circle, rect, ContainContext {}) == .Rejected(.ParentDisallowsChildren(circle))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_hot_validation(
+    reg: SchemaRegistry,
+    src: PortSpecId,
+    dst: PortSpecId,
+    parent: NodeKindId,
+    child: NodeKindId,
+    probs: [f64],
+) -> bool {
+    let c = reg.can_connect(src, dst, 0, 0)
+    let h = reg.can_contain(parent, child, ContainContext {})
+    let l = (try reg.validate_port_links(dst, 1)).is_ok()
+    let p = (try reg.validate_outgoing_probs(probs, 1e-6, false)).is_ok()
+    (c is .Coerced(_)) && h == .Allowed && l && p
+}
+
+test "hot validation paths perform zero heap allocations" {
+    let reg = shader_graph_schema()
+    let src = first_port_by_name(reg, "const_vec2", "out")
+    let dst = first_port_by_name(reg, "frag_output", "color")
+    let .Some(parent) = reg.find_node_kind("shader_group") else { assert false; return }
+    let .Some(child) = reg.find_node_kind("const_vec2") else { assert false; return }
+    let probs: [f64; 2] = [0.3, 0.7]
+    assert check_hot_validation(reg, src, dst, parent, child, probs)
+}
+
+priv fn draw_dir(mut t: std.Tape) -> PortDir {
+    match t.pick(4) {
+        0 => .In
+        1 => .Out
+        2 => .InOut
+        _ => .BiDir
+    }
+}
+
+priv fn draw_value_kind(mut t: std.Tape) -> ValueKind {
+    match t.pick(10) {
+        0 => .Signal
+        1 => .BitVec(t.uint_span(1, 64).to_u16())
+        2 => .ScalarF64
+        3 => .VecF32(t.uint_span(1, 4).to_u8())
+        4 => .Json
+        5 => .Stream
+        6 => .StateEvent
+        7 => .Probability
+        8 => .Any
+        _ => .Custom(t.uint_span(0, 4).to_u32())
+    }
+}
+
+test "fuzz can_connect soundness and trap-freedom across arbitrary schemas" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let reg = SchemaRegistry.new(DomainId.new(300), "fuzz")
+    let exact_bits = t.pick(2) == 1
+    if exact_bits { reg.add_constraint(.BitWidthExact) }
+    if t.pick(2) == 1 { reg.add_constraint(.MaxFanIn(t.uint_span(0, 5).to_u16())) }
+    if t.pick(2) == 1 { reg.add_constraint(.MaxFanOut(t.uint_span(0, 5).to_u16())) }
+
+    let n_ports = t.uint_span(1, 8)
+    for i in 0..n_ports {
+        let max_l = if t.pick(3) == 0 { UNBOUNDED_LINKS } else { t.uint_span(0, 5).to_u16() }
+        let _p = reg.add_port(test_port("p$i", draw_dir(mut t), draw_value_kind(mut t), max_l))
+    }
+    let n_rules = t.uint_span(0, 8)
+    for _ in 0..n_rules {
+        let _r = reg.add_coercion(CoercionRule {
+            from_kind: draw_value_kind(mut t)
+            to_kind: draw_value_kind(mut t)
+            cost: t.uint_span(0, 20).to_u16()
+            implicit: t.pick(2) == 1
+        })
+    }
+
+    // Probe valid and out-of-range port IDs with arbitrary link counts.
+    for _ in 0..16 {
+        let s_id = PortSpecId.new(t.uint_span(0, n_ports + 2).to_u32())
+        let d_id = PortSpecId.new(t.uint_span(0, n_ports + 2).to_u32())
+        let s_links = t.uint_span(0, 6).to_u16()
+        let d_links = t.uint_span(0, 6).to_u16()
+        let v = reg.can_connect(s_id, d_id, s_links, d_links)
+
+        let verdict_sound = match v {
+            .Allowed => {
+                if reg.port(s_id) is .Some(sp) && reg.port(d_id) is .Some(dp) {
+                    let dirs_ok = (sp.dir is .Out | .InOut | .BiDir) && (dp.dir is .In | .InOut | .BiDir)
+                    let kinds_ok = sp.value_kind == dp.value_kind || sp.value_kind is .Any || dp.value_kind is .Any
+                    dirs_ok && kinds_ok
+                } else {
+                    false
+                }
+            }
+            .Coerced(idx) => {
+                if reg.port(s_id) is .Some(sp) && reg.port(d_id) is .Some(dp) {
+                    if reg.coercion(idx) is .Some(rule) {
+                        let exact_ok = !(exact_bits && (sp.value_kind is .BitVec(_)) && (dp.value_kind is .BitVec(_)))
+                        rule.implicit && rule.from_kind == sp.value_kind && rule.to_kind == dp.value_kind && exact_ok
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            .Rejected(err) => match err {
+                .MissingSourcePort(id) => id == s_id && reg.port(s_id).is_none()
+                .MissingTargetPort(id) => id == d_id && reg.port(d_id).is_none()
+                .DirectionMismatch { src, dst } => !(src is .Out | .InOut | .BiDir) || !(dst is .In | .InOut | .BiDir)
+                .SourceFanOutExceeded { current, max } => current == s_links && current >= max
+                .TargetFanInExceeded { current, max } => current == d_links && current >= max
+                .BitWidthMismatch { src_bits, dst_bits } => src_bits != dst_bits
+                .IncompatibleTypes { src, dst } => src != dst
+                .ExplicitCoercionRequired { rule_idx } => {
+                    if reg.coercion(rule_idx) is .Some(rule) { !rule.implicit } else { false }
+                }
+            }
+        }
+        assert verdict_sound
+    }
+}
+

@@ -1,0 +1,1296 @@
+namespace vein.mcp
+
+// The 10 Fixed Stateless Agent MCP Tools over Vein core packages:
+//   1. graph_inspect          - viewport/LOD-capped summary (never dumps 10M nodes)
+//   2. graph_patch            - atomic batch patch with dry_run preview & rollback
+//   3. graph_validate         - schema + dangling endpoint + cycle + GraphStore audit
+//   4. graph_layout           - layered / tree / sgd layout via vein_layout
+//   5. graph_route            - strict zero-collision Manhattan routing via vein_routing
+//   6. graph_export_vn        - canonical .vn Graph DSL export via vein_schema
+//   7. graph_import_vn        - .vn Graph DSL parse/import with line/col diagnostics
+//   8. graph_query_neighbors  - bounded CSR k-hop neighborhood via vein_graph.bake_csr
+//   9. graph_drc              - BVH-accelerated PCB Design Rule Check via vein_pcb.run_drc
+//  10. graph_diff_vn          - canonical structural diff between two .vn snapshots
+
+/// Fixed domain-agnostic 10-tool MCP surface (never one tool per node kind).
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolName {
+    GraphInspect
+    GraphPatch
+    GraphValidate
+    GraphLayout
+    GraphRoute
+    GraphExportVn
+    GraphImportVn
+    GraphQueryNeighbors
+    GraphDrc
+    GraphDiffVn
+}
+
+/// Deterministic ordered list of all 10 fixed MCP tools.
+pub fn all_tool_names() -> Vec<ToolName> {
+    [
+        .GraphInspect,
+        .GraphPatch,
+        .GraphValidate,
+        .GraphLayout,
+        .GraphRoute,
+        .GraphExportVn,
+        .GraphImportVn,
+        .GraphQueryNeighbors,
+        .GraphDrc,
+        .GraphDiffVn,
+    ]
+}
+
+/// Canonical tool name string.
+pub fn ToolName.as_str(tool: ToolName) -> str {
+    match tool {
+        .GraphInspect => "graph_inspect",
+        .GraphPatch => "graph_patch",
+        .GraphValidate => "graph_validate",
+        .GraphLayout => "graph_layout",
+        .GraphRoute => "graph_route",
+        .GraphExportVn => "graph_export_vn",
+        .GraphImportVn => "graph_import_vn",
+        .GraphQueryNeighbors => "graph_query_neighbors",
+        .GraphDrc => "graph_drc",
+        .GraphDiffVn => "graph_diff_vn",
+    }
+}
+
+/// Resolve a tool name string into a fixed `ToolName`.
+pub fn ToolName.from_str(name: str) -> Option<ToolName> {
+    if name == "graph_inspect" { return .Some(.GraphInspect) }
+    if name == "graph_patch" { return .Some(.GraphPatch) }
+    if name == "graph_validate" { return .Some(.GraphValidate) }
+    if name == "graph_layout" { return .Some(.GraphLayout) }
+    if name == "graph_route" { return .Some(.GraphRoute) }
+    if name == "graph_export_vn" { return .Some(.GraphExportVn) }
+    if name == "graph_import_vn" { return .Some(.GraphImportVn) }
+    if name == "graph_query_neighbors" { return .Some(.GraphQueryNeighbors) }
+    if name == "graph_drc" { return .Some(.GraphDrc) }
+    if name == "graph_diff_vn" { return .Some(.GraphDiffVn) }
+    .None
+}
+
+/// Structured outcome of invoking one MCP tool.
+pub struct ToolOutcome {
+    pub is_error: bool
+    pub payload_json: str
+}
+
+/// Stateful document holder queried and mutated atomically by the stateless MCP dispatcher.
+pub struct McpWorkspace {
+    pub doc: vein.schema.DslGraph
+    pub store: vein.graph.GraphStore
+    priv id_to_node: Map<str, NodeId>
+    priv slot_to_id: Vec<str>
+    priv pcb: Option<vein.pcb.PcbBoard>
+    pub rev: u64
+}
+
+/// Construct an empty `McpWorkspace`.
+pub fn McpWorkspace.new() -> McpWorkspace {
+    McpWorkspace {
+        doc: vein.schema.DslGraph { nodes: [], wires: [] },
+        store: vein.graph.GraphStore.new(),
+        id_to_node: Map.new(),
+        slot_to_id: [],
+        pcb: .None,
+        rev: 0u64,
+    }
+}
+
+/// Attach a `PcbBoard` to this workspace for `graph_drc`.
+pub fn McpWorkspace.attach_pcb(mut ws: McpWorkspace, move board: vein.pcb.PcbBoard) {
+    ws.pcb = .Some(move board)
+}
+
+/// Current revision counter (incremented only on committed mutations).
+pub fn McpWorkspace.revision(ws: McpWorkspace) -> u64 { ws.rev }
+
+/// Export canonical `.vn` DSL text of the current workspace graph.
+pub fn McpWorkspace.canonical_vn(ws: McpWorkspace) -> str {
+    vein.schema.print_vn(vein.schema.canonicalize_vn(ws.doc))
+}
+
+/// Write the deterministic 10-tool JSON Schema 2020-12 descriptor array for `tools/list`.
+pub fn write_tools_list_json(mut w: std.json.Writer) {
+    w.begin_array()
+    write_tool_desc(mut w, "graph_inspect", "Inspect viewport/LOD-capped graph summary without dumping full graph", true, false,
+        "{\"type\":\"object\",\"properties\":{\"min_x\":{\"type\":\"number\"},\"min_y\":{\"type\":\"number\"},\"max_x\":{\"type\":\"number\"},\"max_y\":{\"type\":\"number\"},\"max_items\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512}}}")
+    write_tool_desc(mut w, "graph_patch", "Apply atomic batch graph patch with optional dry_run preview and rollback", false, true,
+        "{\"type\":\"object\",\"required\":[\"ops\"],\"properties\":{\"dry_run\":{\"type\":\"boolean\"},\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}")
+    write_tool_desc(mut w, "graph_validate", "Audit graph schema, dangling wire endpoints, cycles, and GraphStore consistency", true, false,
+        "{\"type\":\"object\",\"properties\":{\"check_acyclic\":{\"type\":\"boolean\"}}}")
+    write_tool_desc(mut w, "graph_layout", "Run layered, tree, or SGD layout via vein_layout", false, false,
+        "{\"type\":\"object\",\"properties\":{\"algorithm\":{\"type\":\"string\",\"enum\":[\"layered\",\"tree\",\"sgd\"]},\"dry_run\":{\"type\":\"boolean\"},\"node_gap\":{\"type\":\"number\"},\"layer_gap\":{\"type\":\"number\"}}}")
+    write_tool_desc(mut w, "graph_route", "Compute strict zero-collision orthogonal Manhattan route via vein_routing", true, false,
+        "{\"type\":\"object\",\"required\":[\"src\",\"dst\"],\"properties\":{\"src\":{\"type\":\"object\"},\"dst\":{\"type\":\"object\"},\"stub_len\":{\"type\":\"number\"},\"obstacle_pad\":{\"type\":\"number\"},\"use_graph_obstacles\":{\"type\":\"boolean\"},\"obstacles\":{\"type\":\"array\"}}}")
+    write_tool_desc(mut w, "graph_export_vn", "Export canonical diffable .vn Graph DSL text via vein_schema", true, false,
+        "{\"type\":\"object\",\"properties\":{\"canonical\":{\"type\":\"boolean\"}}}")
+    write_tool_desc(mut w, "graph_import_vn", "Parse and import .vn Graph DSL with exact line/col diagnostics", false, true,
+        "{\"type\":\"object\",\"required\":[\"text\"],\"properties\":{\"text\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}}}")
+    write_tool_desc(mut w, "graph_query_neighbors", "Query bounded CSR 1-hop or k-hop neighborhood via vein_graph.bake_csr", true, false,
+        "{\"type\":\"object\",\"required\":[\"node_id\"],\"properties\":{\"node_id\":{\"type\":\"string\"},\"max_hops\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8},\"max_nodes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512}}}")
+    write_tool_desc(mut w, "graph_drc", "Run BVH-accelerated PCB Design Rule Check via vein_pcb.run_drc", true, false,
+        "{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\",\"enum\":[\"workspace\",\"life_devboard\",\"esp32_s3_devkit\"]},\"min_clearance_mm\":{\"type\":\"number\"},\"min_edge_clearance_mm\":{\"type\":\"number\"},\"min_trace_width_mm\":{\"type\":\"number\"}}}")
+    write_tool_desc(mut w, "graph_diff_vn", "Compute canonical structural diff between two .vn graph snapshots", true, false,
+        "{\"type\":\"object\",\"required\":[\"after_vn\"],\"properties\":{\"before_vn\":{\"type\":\"string\"},\"after_vn\":{\"type\":\"string\"}}}")
+    w.end_array()
+}
+
+priv fn write_tool_desc(
+    mut w: std.json.Writer,
+    name: str,
+    desc: str,
+    read_only: bool,
+    destructive: bool,
+    input_schema_raw: str,
+) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    let _ok = try {
+        w.field_raw("inputSchema", input_schema_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("inputSchema")
+            w.begin_object()
+            w.field_str("type", "object")
+            w.end_object()
+            false
+        }
+    }
+    w.key("annotations")
+    w.begin_object()
+    w.field_bool("readOnlyHint", read_only)
+    w.field_bool("destructiveHint", destructive)
+    w.field_bool("idempotentHint", read_only)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn find_node_idx(doc: vein.schema.DslGraph, id: str) -> Option<u64> {
+    for i in 0u64..doc.nodes.len() {
+        if doc.nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn node_prop_f32(n: vein.schema.DslNode, key: str, fallback: f32) -> f32 {
+    for p in n.props {
+        if p.key == key {
+            let parsed = try {
+                let v = std.num.parse_f64(p.value)?
+                if std.f64.is_finite(v) && v > 0.0 { v.to_f32() } else { fallback }
+            } catch {
+                std.Malformed { .. } => fallback,
+            }
+            return parsed
+        }
+    }
+    fallback
+}
+
+priv fn shape_from_name(name: str) -> Option<vein.schema.ShapeHint> {
+    if name == "rect" { return .Some(.Rect) }
+    if name == "rounded_rect" { return .Some(.RoundedRect) }
+    if name == "circle" { return .Some(.Circle) }
+    if name == "diamond" { return .Some(.Diamond) }
+    if name == "pill" { return .Some(.Pill) }
+    if name == "frame" { return .Some(.Frame) }
+    if name == "gate" { return .Some(.Gate) }
+    if name == "pin" { return .Some(.Pin) }
+    if name == "state" { return .Some(.State) }
+    .None
+}
+
+priv fn shape_to_name(s: vein.schema.ShapeHint) -> str {
+    match s {
+        .Rect => "rect",
+        .RoundedRect => "rounded_rect",
+        .Circle => "circle",
+        .Diamond => "diamond",
+        .Pill => "pill",
+        .Frame => "frame",
+        .Gate => "gate",
+        .Pin => "pin",
+        .State => "state",
+        .Custom(_) => "rect",
+    }
+}
+
+priv fn dsl_error_kind_name(k: vein.schema.DslErrorKind) -> str {
+    match k {
+        .UnexpectedEof => "UnexpectedEof",
+        .ExpectedToken => "ExpectedToken",
+        .InvalidNumber => "InvalidNumber",
+        .InvalidIdent => "InvalidIdent",
+        .UnterminatedString => "UnterminatedString",
+        .UnknownShape => "UnknownShape",
+        .DuplicateNodeId => "DuplicateNodeId",
+        .UnknownKeyword => "UnknownKeyword",
+    }
+}
+
+priv fn port_side_from_str(s: str) -> Option<PortSide> {
+    if s == "east" || s == "East" { return .Some(.East) }
+    if s == "west" || s == "West" { return .Some(.West) }
+    if s == "north" || s == "North" { return .Some(.North) }
+    if s == "south" || s == "South" { return .Some(.South) }
+    .None
+}
+
+priv fn sync_store_inner(
+    doc: vein.schema.DslGraph,
+    mut st: vein.graph.GraphStore,
+    mut id_map: Map<str, NodeId>,
+    mut slot_ids: Vec<str>,
+) fails { vein.graph.GraphError } {
+    let out_ports: Map<str, PortId> = Map.new()
+    let in_ports: Map<str, PortId> = Map.new()
+
+    for n in doc.nodes {
+        let w = node_prop_f32(n, "w", 120.0f32).to_f64()
+        let h = node_prop_f32(n, "h", 48.0f32).to_f64()
+        let bounds = Aabb64.new(n.x, n.y, n.x + w, n.y + h)
+        let nid = st.add_node(bounds, .None, vein.schema.NodeKindId.new(0u32), 0u32)?
+        id_map.insert(n.id.clone(), nid)
+        let slot = nid.to_handle().index.to_u64()
+        if slot >= slot_ids.len() {
+            slot_ids.reserve(slot + 1u64 - slot_ids.len())
+            while slot_ids.len() <= slot {
+                slot_ids.push("")
+            }
+        }
+        slot_ids[slot] = n.id.clone()
+        let op = st.add_port(nid, vein.schema.PortSpecId.new(0u32), .Out)?
+        out_ports.insert(n.id.clone(), op)
+        let ip = st.add_port(nid, vein.schema.PortSpecId.new(1u32), .In)?
+        in_ports.insert(n.id.clone(), ip)
+    }
+
+    for wire in doc.wires {
+        if out_ports.lookup(wire.src_node) is .Some(sp) {
+            if in_ports.lookup(wire.dst_node) is .Some(dp) {
+                let _net = st.connect_ports(sp, dp)?
+            }
+        }
+    }
+}
+
+/// Rebuild the live SoA `GraphStore` mirror from `ws.doc` so CSR queries and handle checks match.
+priv fn sync_store_from_doc(mut ws: McpWorkspace) {
+    let st = vein.graph.GraphStore.new()
+    let id_map: Map<str, NodeId> = Map.new()
+    let slot_ids: Vec<str> = []
+
+    let _ok = try {
+        sync_store_inner(ws.doc, mut st, mut id_map, mut slot_ids)?
+        true
+    } catch {
+        vein.graph.GraphError.CapacityExceeded
+        | vein.graph.GraphError.StaleNode(_)
+        | vein.graph.GraphError.StalePort(_)
+        | vein.graph.GraphError.StaleNet(_)
+        | vein.graph.GraphError.StalePin(_)
+        | vein.graph.GraphError.StaleCell(_)
+        | vein.graph.GraphError.AlreadyConnected
+        | vein.graph.GraphError.HierarchyCycle
+        | vein.graph.GraphError.CellCycle
+        | vein.graph.GraphError.NotACellInstance
+        | vein.graph.GraphError.UnknownProtoNode(_)
+        | vein.graph.GraphError.UnknownProtoPort(_)
+        | vein.graph.GraphError.DuplicateProtoId(_)
+        | vein.graph.GraphError.SchemaRejected(_) => false,
+    }
+
+    ws.store = move st
+    ws.id_to_node = move id_map
+    ws.slot_to_id = move slot_ids
+}
+
+priv fn make_tool_err(code: str, msg: str) -> ToolOutcome {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    ToolOutcome { is_error: true, payload_json: w.finish() }
+}
+
+priv fn clone_dsl_graph(g: vein.schema.DslGraph) -> vein.schema.DslGraph {
+    let nodes: Vec<vein.schema.DslNode> = Vec.with_capacity<vein.schema.DslNode>(g.nodes.len())
+    for n in g.nodes {
+        let props: Vec<vein.schema.DslProp> = Vec.with_capacity<vein.schema.DslProp>(n.props.len())
+        for p in n.props {
+            props.push(vein.schema.DslProp { key: p.key.clone(), value: p.value.clone() })
+        }
+        nodes.push(vein.schema.DslNode {
+            id: n.id.clone(),
+            kind: n.kind.clone(),
+            x: n.x,
+            y: n.y,
+            shape: n.shape,
+            props: move props,
+        })
+    }
+    let wires: Vec<vein.schema.DslWire> = Vec.with_capacity<vein.schema.DslWire>(g.wires.len())
+    for e in g.wires {
+        let net_c: Option<str> = match e.net {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        wires.push(vein.schema.DslWire {
+            src_node: e.src_node.clone(),
+            src_port: e.src_port.clone(),
+            dst_node: e.dst_node.clone(),
+            dst_port: e.dst_port.clone(),
+            net: move net_c,
+        })
+    }
+    vein.schema.DslGraph { nodes: move nodes, wires: move wires }
+}
+
+// --- Tool 1: graph_inspect (viewport/LOD-capped summary) ---
+priv fn run_graph_inspect(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let req_cap = args.u64_or("max_items", 64u64)?
+    let max_items = if req_cap == 0u64 { 1u64 } else if req_cap > 512u64 { 512u64 } else { req_cap }
+    let opt_min_x = args.opt_f64("min_x")?
+    let opt_min_y = args.opt_f64("min_y")?
+    let opt_max_x = args.opt_f64("max_x")?
+    let opt_max_y = args.opt_f64("max_y")?
+    let use_vp = opt_min_x.is_some() && opt_min_y.is_some() && opt_max_x.is_some() && opt_max_y.is_some()
+    let vx0 = opt_min_x ?? 0.0
+    let vy0 = opt_min_y ?? 0.0
+    let vx1 = opt_max_x ?? 0.0
+    let vy1 = opt_max_y ?? 0.0
+    if use_vp && (!std.f64.is_finite(vx0) || !std.f64.is_finite(vy0) || !std.f64.is_finite(vx1) || !std.f64.is_finite(vy1)) {
+        return make_tool_err("INVALID_VIEWPORT", "viewport coordinates must be finite")
+    }
+
+    let visible: Vec<u64> = []
+    for i in 0u64..ws.doc.nodes.len() {
+        let n = ws.doc.nodes[i]
+        if use_vp {
+            let nw = node_prop_f32(n, "w", 120.0f32).to_f64()
+            let nh = node_prop_f32(n, "h", 48.0f32).to_f64()
+            if n.x + nw < vx0 || n.x > vx1 || n.y + nh < vy0 || n.y > vy1 {
+                continue
+            }
+        }
+        visible.push(i)
+    }
+
+    let emit_n = if visible.len() < max_items { visible.len() } else { max_items }
+    let truncated = visible.len() > emit_n
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("rev", ws.rev)
+    w.field_u64("total_nodes", ws.doc.nodes.len())
+    w.field_u64("total_wires", ws.doc.wires.len())
+    w.field_u64("visible_nodes", visible.len())
+    w.field_u64("returned_nodes", emit_n)
+    w.field_bool("truncated", truncated)
+    w.key("nodes")
+    w.begin_array()
+    for k in 0u64..emit_n {
+        let n = ws.doc.nodes[visible[k]]
+        w.begin_object()
+        w.field_str("id", n.id)
+        w.field_str("kind", n.kind)
+        w.field_f64("x", n.x)
+        w.field_f64("y", n.y)
+        if n.shape is .Some(sh) {
+            w.field_str("shape", shape_to_name(sh))
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 2: graph_patch (atomic batch patch with dry_run preview & rollback) ---
+priv fn run_graph_patch(mut ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let dry_run = args.bool_or("dry_run", false)?
+    let .Some(ops_cur) = args.get_field("ops")? else {
+        return make_tool_err("MISSING_OPS", "graph_patch requires an 'ops' array")
+    }
+    if ops_cur.kind()? != .Array {
+        return make_tool_err("INVALID_OPS", "'ops' must be a JSON array")
+    }
+
+    let staged = clone_dsl_graph(ws.doc)
+    let applied: u64 = 0u64
+    let iter = ops_cur
+
+    while true {
+        let .Some(op_cur) = iter.next_elem()? else { break }
+        if op_cur.kind()? != .Object {
+            return make_tool_err("INVALID_OP", "each patch op must be an object (rolled back)")
+        }
+        let .Some(op_kind) = op_cur.opt_str("op")? else {
+            return make_tool_err("MISSING_OP_KIND", "patch op missing string 'op' field (rolled back)")
+        }
+
+        if op_kind == "add_node" {
+            let .Some(id) = op_cur.opt_str("id")? else {
+                return make_tool_err("INVALID_OP", "add_node requires string 'id'")
+            }
+            let .Some(kind) = op_cur.opt_str("kind")? else {
+                return make_tool_err("INVALID_OP", "add_node requires string 'kind'")
+            }
+            if !vein.schema.is_valid_simple_ident(id) {
+                return make_tool_err("INVALID_IDENT", "add_node id '${id}' contains invalid .vn identifier characters (rolled back)")
+            }
+            if !vein.schema.is_valid_ident(kind) {
+                return make_tool_err("INVALID_IDENT", "add_node kind '${kind}' contains invalid .vn identifier characters (rolled back)")
+            }
+            if find_node_idx(staged, id).is_some() {
+                return make_tool_err("DUPLICATE_NODE", "add_node duplicate id '${id}' (rolled back)")
+            }
+            let x = op_cur.f64_or("x", 0.0)?
+            let y = op_cur.f64_or("y", 0.0)?
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+                return make_tool_err("INVALID_COORD", "add_node coordinates must be finite")
+            }
+            let shape: Option<vein.schema.ShapeHint> = match op_cur.opt_str("shape")? {
+                .Some(s) => match shape_from_name(s) {
+                    .Some(sh) => .Some(sh),
+                    .None => return make_tool_err("UNKNOWN_SHAPE", "unknown shape '${s}'"),
+                },
+                .None => .None,
+            }
+            staged.nodes.push(vein.schema.DslNode {
+                id,
+                kind,
+                x,
+                y,
+                shape,
+                props: [],
+            })
+        } else if op_kind == "remove_node" {
+            let .Some(id) = op_cur.opt_str("id")? else {
+                return make_tool_err("INVALID_OP", "remove_node requires string 'id'")
+            }
+            let .Some(idx) = find_node_idx(staged, id) else {
+                return make_tool_err("NODE_NOT_FOUND", "remove_node unknown id '${id}' (rolled back)")
+            }
+            let kept_nodes: Vec<vein.schema.DslNode> = []
+            for i in 0u64..staged.nodes.len() {
+                if i != idx {
+                    let n = staged.nodes[i]
+                    let props: Vec<vein.schema.DslProp> = []
+                    for p in n.props { props.push(vein.schema.DslProp { key: p.key.clone(), value: p.value.clone() }) }
+                    kept_nodes.push(vein.schema.DslNode { id: n.id.clone(), kind: n.kind.clone(), x: n.x, y: n.y, shape: n.shape, props: move props })
+                }
+            }
+            let kept_wires: Vec<vein.schema.DslWire> = []
+            for e in staged.wires {
+                if e.src_node != id && e.dst_node != id {
+                    let net_c: Option<str> = match e.net { .Some(s) => .Some(s.clone()), .None => .None }
+                    kept_wires.push(vein.schema.DslWire {
+                        src_node: e.src_node.clone(),
+                        src_port: e.src_port.clone(),
+                        dst_node: e.dst_node.clone(),
+                        dst_port: e.dst_port.clone(),
+                        net: move net_c,
+                    })
+                }
+            }
+            staged.nodes = move kept_nodes
+            staged.wires = move kept_wires
+        } else if op_kind == "move_node" {
+            let .Some(id) = op_cur.opt_str("id")? else {
+                return make_tool_err("INVALID_OP", "move_node requires string 'id'")
+            }
+            let .Some(idx) = find_node_idx(staged, id) else {
+                return make_tool_err("NODE_NOT_FOUND", "move_node unknown id '${id}' (rolled back)")
+            }
+            let x = op_cur.f64_or("x", staged.nodes[idx].x)?
+            let y = op_cur.f64_or("y", staged.nodes[idx].y)?
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+                return make_tool_err("INVALID_COORD", "move_node coordinates must be finite")
+            }
+            staged.nodes[idx].x = x
+            staged.nodes[idx].y = y
+        } else if op_kind == "set_prop" {
+            let .Some(id) = op_cur.opt_str("id")? else {
+                return make_tool_err("INVALID_OP", "set_prop requires string 'id'")
+            }
+            let .Some(key) = op_cur.opt_str("key")? else {
+                return make_tool_err("INVALID_OP", "set_prop requires string 'key'")
+            }
+            let .Some(value) = op_cur.opt_str("value")? else {
+                return make_tool_err("INVALID_OP", "set_prop requires string 'value'")
+            }
+            if !vein.schema.is_valid_simple_ident(key) {
+                return make_tool_err("INVALID_IDENT", "set_prop key '${key}' contains invalid .vn identifier characters (rolled back)")
+            }
+            let .Some(idx) = find_node_idx(staged, id) else {
+                return make_tool_err("NODE_NOT_FOUND", "set_prop unknown id '${id}' (rolled back)")
+            }
+            let updated = for p in mut staged.nodes[idx].props {
+                if p.key == key {
+                    p.value = value.clone()
+                    break true
+                }
+            } else { false }
+            if !updated {
+                staged.nodes[idx].props.push(vein.schema.DslProp { key, value })
+            }
+        } else if op_kind == "add_wire" {
+            let .Some(sn) = op_cur.opt_str("src_node")? else {
+                return make_tool_err("INVALID_OP", "add_wire requires 'src_node'")
+            }
+            let .Some(sp) = op_cur.opt_str("src_port")? else {
+                return make_tool_err("INVALID_OP", "add_wire requires 'src_port'")
+            }
+            let .Some(dn) = op_cur.opt_str("dst_node")? else {
+                return make_tool_err("INVALID_OP", "add_wire requires 'dst_node'")
+            }
+            let .Some(dp) = op_cur.opt_str("dst_port")? else {
+                return make_tool_err("INVALID_OP", "add_wire requires 'dst_port'")
+            }
+            if !vein.schema.is_valid_simple_ident(sp) || !vein.schema.is_valid_simple_ident(dp) {
+                return make_tool_err("INVALID_IDENT", "add_wire port names must be valid .vn identifiers (rolled back)")
+            }
+            if find_node_idx(staged, sn).is_none() || find_node_idx(staged, dn).is_none() {
+                return make_tool_err("DANGLING_WIRE", "add_wire endpoint not found (${sn} -> ${dn}; rolled back)")
+            }
+            let net = op_cur.opt_str("net")?
+            if net is .Some(net_name) {
+                if !vein.schema.is_valid_ident(net_name) {
+                    return make_tool_err("INVALID_IDENT", "add_wire net '${net_name}' contains invalid .vn identifier characters (rolled back)")
+                }
+            }
+            staged.wires.push(vein.schema.DslWire {
+                src_node: sn,
+                src_port: sp,
+                dst_node: dn,
+                dst_port: dp,
+                net,
+            })
+        } else if op_kind == "remove_wire" {
+            let .Some(sn) = op_cur.opt_str("src_node")? else {
+                return make_tool_err("INVALID_OP", "remove_wire requires 'src_node'")
+            }
+            let .Some(sp) = op_cur.opt_str("src_port")? else {
+                return make_tool_err("INVALID_OP", "remove_wire requires 'src_port'")
+            }
+            let .Some(dn) = op_cur.opt_str("dst_node")? else {
+                return make_tool_err("INVALID_OP", "remove_wire requires 'dst_node'")
+            }
+            let .Some(dp) = op_cur.opt_str("dst_port")? else {
+                return make_tool_err("INVALID_OP", "remove_wire requires 'dst_port'")
+            }
+            let kept: Vec<vein.schema.DslWire> = []
+            let removed = false
+            for e in staged.wires {
+                if !removed && e.src_node == sn && e.src_port == sp && e.dst_node == dn && e.dst_port == dp {
+                    removed = true
+                } else {
+                    let net_c: Option<str> = match e.net { .Some(s) => .Some(s.clone()), .None => .None }
+                    kept.push(vein.schema.DslWire {
+                        src_node: e.src_node.clone(),
+                        src_port: e.src_port.clone(),
+                        dst_node: e.dst_node.clone(),
+                        dst_port: e.dst_port.clone(),
+                        net: move net_c,
+                    })
+                }
+            }
+            if !removed {
+                return make_tool_err("WIRE_NOT_FOUND", "remove_wire did not match any wire (rolled back)")
+            }
+            staged.wires = move kept
+        } else {
+            return make_tool_err("UNKNOWN_OP", "unknown patch op '${op_kind}' (rolled back)")
+        }
+        applied += 1u64
+    }
+
+    let preview_nodes = staged.nodes.len()
+    let preview_wires = staged.wires.len()
+    if !dry_run {
+        ws.doc = move staged
+        sync_store_from_doc(mut ws)
+        ws.rev += 1u64
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("dry_run", dry_run)
+    w.field_u64("applied", applied)
+    w.field_u64("rev", ws.rev)
+    w.field_u64("nodes", preview_nodes)
+    w.field_u64("wires", preview_wires)
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 3: graph_validate (schema + cycle + dangling endpoint + GraphStore audit) ---
+priv fn run_graph_validate(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let check_acyclic = args.bool_or("check_acyclic", false)?
+    let issues_code: Vec<str> = []
+    let issues_target: Vec<str> = []
+    let issues_msg: Vec<str> = []
+
+    let seen: Set<str> = Set.new()
+    let n_count = ws.doc.nodes.len()
+    let idx_map: Map<str, u64> = Map.new()
+
+    for i in 0u64..n_count {
+        let n = ws.doc.nodes[i]
+        if n.id.is_empty() {
+            issues_code.push("EMPTY_NODE_ID")
+            issues_target.push("")
+            issues_msg.push("node has empty id")
+        } else if !seen.insert(n.id.clone()) {
+            issues_code.push("DUPLICATE_NODE_ID")
+            issues_target.push(n.id.clone())
+            issues_msg.push("duplicate node id")
+        } else {
+            idx_map.insert(n.id.clone(), i)
+        }
+        if n.kind.is_empty() {
+            issues_code.push("EMPTY_NODE_KIND")
+            issues_target.push(n.id.clone())
+            issues_msg.push("node has empty kind")
+        }
+        if !std.f64.is_finite(n.x) || !std.f64.is_finite(n.y) {
+            issues_code.push("NON_FINITE_POS")
+            issues_target.push(n.id.clone())
+            issues_msg.push("node position is non-finite")
+        }
+    }
+
+    let adj: Vec<Vec<u64>> = []
+    for _ in 0u64..n_count { adj.push([]) }
+    let in_deg = Vec.filled(n_count, 0u64)
+
+    for e in ws.doc.wires {
+        let su = idx_map.lookup(e.src_node)
+        let dv = idx_map.lookup(e.dst_node)
+        if su.is_none() {
+            issues_code.push("DANGLING_SRC")
+            issues_target.push(e.src_node.clone())
+            issues_msg.push("wire source node does not exist")
+        }
+        if dv.is_none() {
+            issues_code.push("DANGLING_DST")
+            issues_target.push(e.dst_node.clone())
+            issues_msg.push("wire destination node does not exist")
+        }
+        if su is .Some(u) {
+            if dv is .Some(v) {
+                adj[u].push(v)
+                in_deg[v] += 1u64
+            }
+        }
+    }
+
+    // Kahn topological check for cycle detection.
+    let q: Vec<u64> = []
+    for i in 0u64..n_count {
+        if in_deg[i] == 0u64 { q.push(i) }
+    }
+    let head: u64 = 0u64
+    let visited: u64 = 0u64
+    while head < q.len() {
+        let u = q[head]
+        head += 1u64
+        visited += 1u64
+        for v in adj[u] {
+            in_deg[v] -= 1u64
+            if in_deg[v] == 0u64 { q.push(v) }
+        }
+    }
+    let has_cycle = visited < n_count
+    if check_acyclic && has_cycle {
+        issues_code.push("CYCLE_DETECTED")
+        issues_target.push("graph")
+        issues_msg.push("directed cycle detected in acyclic graph")
+    }
+    if ws.store.node_count() != n_count {
+        issues_code.push("STORE_DESYNC")
+        issues_target.push("store")
+        issues_msg.push("GraphStore live node count differs from document")
+    }
+
+    let valid = issues_code.len() == 0u64
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("valid", valid)
+    w.field_bool("has_cycle", has_cycle)
+    w.field_u64("node_count", n_count)
+    w.field_u64("wire_count", ws.doc.wires.len())
+    w.field_u64("store_epoch", ws.store.epoch())
+    w.key("issues")
+    w.begin_array()
+    for i in 0u64..issues_code.len() {
+        w.begin_object()
+        w.field_str("code", issues_code[i])
+        w.field_str("target", issues_target[i])
+        w.field_str("message", issues_msg[i])
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 4: graph_layout (vein_layout layered / tree / sgd) ---
+priv fn run_graph_layout(mut ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let algo = args.str_or("algorithm", "layered")?
+    let dry_run = args.bool_or("dry_run", false)?
+    let node_gap = args.f64_or("node_gap", 24.0)?.to_f32()
+    let layer_gap = args.f64_or("layer_gap", 48.0)?.to_f32()
+
+    let inp = LayoutInput.new()
+    let id_to_idx: Map<str, u32> = Map.new()
+    for n in ws.doc.nodes {
+        let nw = node_prop_f32(n, "w", 120.0f32)
+        let nh = node_prop_f32(n, "h", 48.0f32)
+        let idx = inp.add_node(nw, nh)
+        id_to_idx.insert(n.id.clone(), idx)
+    }
+    for e in ws.doc.wires {
+        if id_to_idx.lookup(e.src_node) is .Some(u) {
+            if id_to_idx.lookup(e.dst_node) is .Some(v) {
+                inp.add_edge(u, v)
+            }
+        }
+    }
+
+    let layout_opt: Option<LayoutResult> = if algo == "layered" {
+        let cfg = LayeredConfig { node_gap, layer_gap, sweeps: 8u32, anchor_weight: 0.0f32 }
+        try { .Some(layout_layered(inp, cfg)?) } catch {
+            LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.NodeOutOfBounds | LayoutError.InvalidDimension | LayoutError.InvalidConfig => .None,
+        }
+    } else if algo == "tree" {
+        let cfg = TreeConfig { sibling_gap: node_gap, subtree_gap: node_gap, level_gap: layer_gap }
+        try { .Some(layout_tree(inp, cfg)?) } catch {
+            LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.NodeOutOfBounds | LayoutError.InvalidDimension | LayoutError.InvalidConfig => .None,
+        }
+    } else if algo == "sgd" {
+        let cfg = SgdConfig.default()
+        try { .Some(layout_sgd(inp, cfg)?) } catch {
+            LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.NodeOutOfBounds | LayoutError.InvalidDimension | LayoutError.InvalidConfig => .None,
+        }
+    } else {
+        return make_tool_err("UNKNOWN_ALGORITHM", "algorithm must be layered, tree, or sgd")
+    }
+
+    let .Some(res) = layout_opt else {
+        return make_tool_err("LAYOUT_ERROR", "layout configuration or dimensions invalid")
+    }
+
+    if !dry_run {
+        let k: u64 = 0u64
+        for n in mut ws.doc.nodes {
+            if k < res.xs.len() {
+                n.x = res.xs[k].to_f64()
+                n.y = res.ys[k].to_f64()
+            }
+            k += 1u64
+        }
+        sync_store_from_doc(mut ws)
+        ws.rev += 1u64
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("algorithm", algo)
+    w.field_bool("dry_run", dry_run)
+    w.field_u64("rev", ws.rev)
+    w.field_u64("crossings", res.crossings.to_u64())
+    w.field_u64("nodes_laid_out", res.xs.len())
+    w.key("bounds")
+    w.begin_object()
+    w.field_f64("min_x", res.bounds.min_x.to_f64())
+    w.field_f64("min_y", res.bounds.min_y.to_f64())
+    w.field_f64("max_x", res.bounds.max_x.to_f64())
+    w.field_f64("max_y", res.bounds.max_y.to_f64())
+    w.end_object()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+priv fn parse_anchor_cursor(c: std.json.Cursor) -> Option<RouteAnchor> fails { std.json.Bad } {
+    if c.kind()? != .Object { return .None }
+    let .Some(x) = c.opt_f64("x")? else { return .None }
+    let .Some(y) = c.opt_f64("y")? else { return .None }
+    let side_s = c.str_or("side", "east")?
+    let .Some(side) = port_side_from_str(side_s) else { return .None }
+    .Some(RouteAnchor.new(x.to_f32(), y.to_f32(), side))
+}
+
+// --- Tool 5: graph_route (strict zero-collision Manhattan routing via vein_routing) ---
+priv fn run_graph_route(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let .Some(src_cur) = args.get_field("src")? else {
+        return make_tool_err("MISSING_ANCHOR", "graph_route requires 'src' anchor object")
+    }
+    let .Some(dst_cur) = args.get_field("dst")? else {
+        return make_tool_err("MISSING_ANCHOR", "graph_route requires 'dst' anchor object")
+    }
+    let .Some(src) = parse_anchor_cursor(src_cur)? else {
+        return make_tool_err("INVALID_ANCHOR", "invalid 'src' anchor {x, y, side}")
+    }
+    let .Some(dst) = parse_anchor_cursor(dst_cur)? else {
+        return make_tool_err("INVALID_ANCHOR", "invalid 'dst' anchor {x, y, side}")
+    }
+
+    let cfg = RouteConfig {
+        stub_len: args.f64_or("stub_len", 16.0)?.to_f32(),
+        obstacle_pad: args.f64_or("obstacle_pad", 4.0)?.to_f32(),
+        bus_gap: 6.0f32,
+        jump_radius: 5.0f32,
+    }
+    let use_graph_obs = args.bool_or("use_graph_obstacles", true)?
+
+    let obs: Vec<SpatialBox> = []
+    if use_graph_obs {
+        for n in ws.doc.nodes {
+            let nw = node_prop_f32(n, "w", 120.0f32)
+            let nh = node_prop_f32(n, "h", 48.0f32)
+            obs.push(SpatialBox.new(n.x.to_f32(), n.y.to_f32(), n.x.to_f32() + nw, n.y.to_f32() + nh))
+        }
+    }
+    if args.get_field("obstacles")? is .Some(obs_cur) {
+        if obs_cur.kind()? != .Array {
+            return make_tool_err("INVALID_OBSTACLES", "'obstacles' must be an array")
+        }
+        let it = obs_cur
+        while true {
+            let .Some(bcur) = it.next_elem()? else { break }
+            if bcur.kind()? != .Object { return make_tool_err("INVALID_OBSTACLES", "each obstacle must be an object") }
+            let .Some(x0) = bcur.opt_f64("min_x")? else { return make_tool_err("INVALID_OBSTACLES", "obstacle missing min_x") }
+            let .Some(y0) = bcur.opt_f64("min_y")? else { return make_tool_err("INVALID_OBSTACLES", "obstacle missing min_y") }
+            let .Some(x1) = bcur.opt_f64("max_x")? else { return make_tool_err("INVALID_OBSTACLES", "obstacle missing max_x") }
+            let .Some(y1) = bcur.opt_f64("max_y")? else { return make_tool_err("INVALID_OBSTACLES", "obstacle missing max_y") }
+            obs.push(SpatialBox.new(x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32()))
+        }
+    }
+
+    let bvh = BvhIndex.build_slice(obs.view_of())
+    let buf = PolylineBuffer.with_capacity(32u64)
+    let err_name = ""
+    let routed: Option<PolylineRoute> = try {
+        .Some(route_manhattan_strict(src, dst, cfg, obs.view_of(), bvh, mut buf)?)
+    } catch {
+        RouteError.InvalidAnchor => { err_name = "InvalidAnchor"; .None },
+        RouteError.BlockedStart => { err_name = "BlockedStart"; .None },
+        RouteError.BlockedGoal => { err_name = "BlockedGoal"; .None },
+        RouteError.ExpansionBudgetExceeded => { err_name = "ExpansionBudgetExceeded"; .None },
+        RouteError.NoCollisionFreePath => { err_name = "NoCollisionFreePath"; .None },
+    }
+
+    let .Some(r) = routed else {
+        return make_tool_err(err_name, "strict collision-free route failed: ${err_name}")
+    }
+
+    let xs = buf.route_xs(r)
+    let ys = buf.route_ys(r)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("segment_count", if xs.len() > 0u64 { xs.len() - 1u64 } else { 0u64 })
+    w.key("points")
+    w.begin_array()
+    for i in 0u64..xs.len() {
+        w.begin_array()
+        w.f64(xs[i].to_f64())
+        w.f64(ys[i].to_f64())
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 6: graph_export_vn (vein_schema.print_vn) ---
+priv fn run_graph_export_vn(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let canonical = args.bool_or("canonical", true)?
+    let text = if canonical {
+        vein.schema.print_vn(vein.schema.canonicalize_vn(ws.doc))
+    } else {
+        vein.schema.print_vn(ws.doc)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("rev", ws.rev)
+    w.field_bool("canonical", canonical)
+    w.field_str("text", text)
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 7: graph_import_vn (vein_schema.parse_vn with line/col diagnostics) ---
+priv fn run_graph_import_vn(mut ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let .Some(text) = args.opt_str("text")? else {
+        return make_tool_err("MISSING_TEXT", "graph_import_vn requires string 'text'")
+    }
+    let dry_run = args.bool_or("dry_run", false)?
+
+    let err_line: u32 = 0u32
+    let err_col: u32 = 0u32
+    let err_kind = ""
+    let parsed: Option<vein.schema.DslGraph> = try {
+        .Some(vein.schema.parse_vn(text)?)
+    } catch {
+        vein.schema.DslError { line, col, kind } => {
+            err_line = line
+            err_col = col
+            err_kind = dsl_error_kind_name(kind)
+            .None
+        }
+    }
+
+    let .Some(g) = parsed else {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", false)
+        w.field_str("code", "DSL_PARSE_ERROR")
+        w.field_str("kind", err_kind)
+        w.field_u64("line", err_line.to_u64())
+        w.field_u64("col", err_col.to_u64())
+        w.end_object()
+        return ToolOutcome { is_error: true, payload_json: w.finish() }
+    }
+
+    let nc = g.nodes.len()
+    let wc = g.wires.len()
+    if !dry_run {
+        ws.doc = move g
+        sync_store_from_doc(mut ws)
+        ws.rev += 1u64
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("dry_run", dry_run)
+    w.field_u64("rev", ws.rev)
+    w.field_u64("nodes", nc)
+    w.field_u64("wires", wc)
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 8: graph_query_neighbors (bounded CSR k-hop neighborhood via vein_graph.bake_csr) ---
+priv fn run_graph_query_neighbors(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let .Some(root_id) = args.opt_str("node_id")? else {
+        return make_tool_err("MISSING_NODE_ID", "graph_query_neighbors requires string 'node_id'")
+    }
+    let req_hops = args.u64_or("max_hops", 1u64)?
+    let max_hops: u32 = if req_hops == 0u64 { 1u32 } else if req_hops > 8u64 { 8u32 } else { req_hops.to_u32() }
+    let req_nodes = args.u64_or("max_nodes", 64u64)?
+    let max_nodes = if req_nodes == 0u64 { 1u64 } else if req_nodes > 512u64 { 512u64 } else { req_nodes }
+
+    let .Some(root_nid) = ws.id_to_node.lookup(root_id) else {
+        return make_tool_err("NODE_NOT_FOUND", "unknown node_id '${root_id}'")
+    }
+
+    let csr = vein.graph.bake_csr(ws.store)
+    let slot_count = csr.node_count().to_u64()
+    let root_slot = root_nid.to_handle().index
+    let visited = Vec.filled(slot_count, false)
+    if root_slot.to_u64() < slot_count {
+        visited[root_slot.to_u64()] = true
+    }
+
+    let q_slot: Vec<u32> = [root_slot]
+    let q_hop: Vec<u32> = [0u32]
+    let head: u64 = 0u64
+
+    let out_slots: Vec<u32> = []
+    let out_hops: Vec<u32> = []
+    let truncated = false
+
+    while head < q_slot.len() {
+        let cur = q_slot[head]
+        let hop = q_hop[head]
+        head += 1u64
+        if hop >= max_hops { continue }
+
+        let nbrs = csr.neighbors(cur)
+        for nb in nbrs {
+            let nbi = nb.to_u64()
+            if nbi >= slot_count || visited[nbi] { continue }
+            visited[nbi] = true
+            if out_slots.len() >= max_nodes {
+                truncated = true
+                break
+            }
+            out_slots.push(nb)
+            out_hops.push(hop + 1u32)
+            q_slot.push(nb)
+            q_hop.push(hop + 1u32)
+        }
+        if truncated { break }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("root", root_id)
+    w.field_u64("max_hops", max_hops.to_u64())
+    w.field_u64("returned", out_slots.len())
+    w.field_bool("truncated", truncated)
+    w.field_u64("csr_epoch", csr.epoch())
+    w.key("neighbors")
+    w.begin_array()
+    for i in 0u64..out_slots.len() {
+        let sl = out_slots[i].to_u64()
+        let nid_str = if sl < ws.slot_to_id.len() { ws.slot_to_id[sl] } else { "" }
+        let kind_str = match find_node_idx(ws.doc, nid_str) {
+            .Some(di) => ws.doc.nodes[di].kind,
+            .None => "",
+        }
+        w.begin_object()
+        w.field_str("id", nid_str)
+        w.field_str("kind", kind_str)
+        w.field_u64("hop", out_hops[i].to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+// --- Tool 9: graph_drc (vein_pcb.run_drc) ---
+priv fn write_drc_report(board_name: str, board: vein.pcb.PcbBoard, rules: vein.pcb.DrcRules) -> ToolOutcome {
+    let viols = vein.pcb.run_drc(board, rules)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("board", board_name)
+    w.field_u64("component_count", board.component_count().to_u64())
+    w.field_u64("net_count", board.net_count().to_u64())
+    w.field_u64("trace_count", board.trace_count().to_u64())
+    w.field_u64("violation_count", viols.len())
+    w.field_bool("clean", viols.len() == 0u64)
+    w.key("violations")
+    w.begin_array()
+    for v in viols {
+        w.begin_object()
+        match v {
+            .CourtyardOverlap { comp_a, comp_b } => {
+                w.field_str("kind", "CourtyardOverlap")
+                w.field_u64("comp_a", comp_a.to_u64())
+                w.field_u64("comp_b", comp_b.to_u64())
+            },
+            .BoardEdgeOverhang { comp } => {
+                w.field_str("kind", "BoardEdgeOverhang")
+                w.field_u64("comp", comp.to_u64())
+            },
+            .ClearanceViolation { net_a, net_b, dist_mm } => {
+                w.field_str("kind", "ClearanceViolation")
+                w.field_u64("net_a", net_a.to_u64())
+                w.field_u64("net_b", net_b.to_u64())
+                w.field_f64("dist_mm", dist_mm.to_f64())
+            },
+            .TraceTooNarrow { trace_idx, width_mm } => {
+                w.field_str("kind", "TraceTooNarrow")
+                w.field_u64("trace_idx", trace_idx.to_u64())
+                w.field_f64("width_mm", width_mm.to_f64())
+            },
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+priv fn run_graph_drc(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let board_sel = args.str_or("board", "workspace")?
+    let def = vein.pcb.DrcRules.default()
+    let rules = vein.pcb.DrcRules {
+        min_clearance_mm: args.f64_or("min_clearance_mm", def.min_clearance_mm.to_f64())?.to_f32(),
+        min_edge_clearance_mm: args.f64_or("min_edge_clearance_mm", def.min_edge_clearance_mm.to_f64())?.to_f32(),
+        min_trace_width_mm: args.f64_or("min_trace_width_mm", def.min_trace_width_mm.to_f64())?.to_f32(),
+    }
+
+    if board_sel == "workspace" {
+        if ws.pcb is .Some(b) {
+            return write_drc_report("workspace", b, rules)
+        }
+        return make_tool_err("NO_PCB_ATTACHED", "no PcbBoard attached to workspace; pass board='life_devboard' or 'esp32_s3_devkit'")
+    } else if board_sel == "life_devboard" {
+        let board_opt: Option<vein.pcb.PcbBoard> = try { .Some(vein.pcb.vein_life_devboard()?) } catch {
+            vein.pcb.PcbError.InvalidBoardSize | vein.pcb.PcbError.InvalidComponent(_) | vein.pcb.PcbError.InvalidPin { .. } | vein.pcb.PcbError.InvalidNet(_) | vein.pcb.PcbError.InvalidTraceWidth => .None,
+        }
+        let .Some(b) = board_opt else { return make_tool_err("PCB_BUILD_ERROR", "failed to construct life_devboard") }
+        return write_drc_report("life_devboard", b, rules)
+    } else if board_sel == "esp32_s3_devkit" {
+        let board_opt: Option<vein.pcb.PcbBoard> = try { .Some(vein.pcb.esp32_s3_devkit()?) } catch {
+            vein.pcb.PcbError.InvalidBoardSize | vein.pcb.PcbError.InvalidComponent(_) | vein.pcb.PcbError.InvalidPin { .. } | vein.pcb.PcbError.InvalidNet(_) | vein.pcb.PcbError.InvalidTraceWidth => .None,
+        }
+        let .Some(b) = board_opt else { return make_tool_err("PCB_BUILD_ERROR", "failed to construct esp32_s3_devkit") }
+        return write_drc_report("esp32_s3_devkit", b, rules)
+    }
+    make_tool_err("UNKNOWN_BOARD", "board must be workspace, life_devboard, or esp32_s3_devkit")
+}
+
+// --- Tool 10: graph_diff_vn (canonical structural diff between two .vn snapshots) ---
+priv fn wire_sig(e: vein.schema.DslWire) -> str {
+    let base = "${e.src_node}.${e.src_port}->${e.dst_node}.${e.dst_port}"
+    match e.net {
+        .Some(n) => "${base}[${n}]",
+        .None => base,
+    }
+}
+
+priv fn run_graph_diff_vn(ws: McpWorkspace, args: std.json.Cursor) -> ToolOutcome fails { std.json.Bad } {
+    let .Some(after_src) = args.opt_str("after_vn")? else {
+        return make_tool_err("MISSING_AFTER_VN", "graph_diff_vn requires string 'after_vn'")
+    }
+    let before_g = match args.opt_str("before_vn")? {
+        .Some(before_src) => {
+            let parsed: Option<vein.schema.DslGraph> = try {
+                .Some(vein.schema.canonicalize_vn(vein.schema.parse_vn(before_src)?))
+            } catch {
+                vein.schema.DslError { .. } => .None,
+            }
+            let .Some(bg) = parsed else {
+                return make_tool_err("DSL_PARSE_ERROR", "failed to parse before_vn")
+            }
+            bg
+        },
+        .None => vein.schema.canonicalize_vn(ws.doc),
+    }
+
+    let after_opt: Option<vein.schema.DslGraph> = try {
+        .Some(vein.schema.canonicalize_vn(vein.schema.parse_vn(after_src)?))
+    } catch {
+        vein.schema.DslError { .. } => .None,
+    }
+    let .Some(after_g) = after_opt else {
+        return make_tool_err("DSL_PARSE_ERROR", "failed to parse after_vn")
+    }
+
+    // Both `before_g.nodes` and `after_g.nodes` are canonically sorted by `id` -> O(N) two-pointer merge.
+    let added_nodes: Vec<str> = []
+    let removed_nodes: Vec<str> = []
+    let modified_nodes: Vec<str> = []
+    let bi: u64 = 0u64
+    let ai: u64 = 0u64
+    let bn_len = before_g.nodes.len()
+    let an_len = after_g.nodes.len()
+    while bi < bn_len && ai < an_len {
+        let bn = before_g.nodes[bi]
+        let an = after_g.nodes[ai]
+        match bn.id.cmp(an.id) {
+            .Less => {
+                removed_nodes.push(bn.id.clone())
+                bi += 1u64
+            },
+            .Greater => {
+                added_nodes.push(an.id.clone())
+                ai += 1u64
+            },
+            .Equal => {
+                if bn != an {
+                    modified_nodes.push(an.id.clone())
+                }
+                bi += 1u64
+                ai += 1u64
+            },
+        }
+    }
+    while bi < bn_len {
+        removed_nodes.push(before_g.nodes[bi].id.clone())
+        bi += 1u64
+    }
+    while ai < an_len {
+        added_nodes.push(after_g.nodes[ai].id.clone())
+        ai += 1u64
+    }
+
+    let before_ws: Set<str> = Set.new()
+    let after_ws: Set<str> = Set.new()
+    for e in before_g.wires { let _i = before_ws.insert(wire_sig(e)) }
+    for e in after_g.wires { let _i = after_ws.insert(wire_sig(e)) }
+
+    let added_wires: Vec<str> = []
+    let removed_wires: Vec<str> = []
+    for e in after_g.wires {
+        let sig = wire_sig(e)
+        if !before_ws.contains(sig) { added_wires.push(sig) }
+    }
+    for e in before_g.wires {
+        let sig = wire_sig(e)
+        if !after_ws.contains(sig) { removed_wires.push(sig) }
+    }
+
+    let identical = added_nodes.len() == 0u64
+        && removed_nodes.len() == 0u64
+        && modified_nodes.len() == 0u64
+        && added_wires.len() == 0u64
+        && removed_wires.len() == 0u64
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("identical", identical)
+    w.key("added_nodes")
+    w.begin_array()
+    for s in added_nodes { w.str(s) }
+    w.end_array()
+    w.key("removed_nodes")
+    w.begin_array()
+    for s in removed_nodes { w.str(s) }
+    w.end_array()
+    w.key("modified_nodes")
+    w.begin_array()
+    for s in modified_nodes { w.str(s) }
+    w.end_array()
+    w.key("added_wires")
+    w.begin_array()
+    for s in added_wires { w.str(s) }
+    w.end_array()
+    w.key("removed_wires")
+    w.begin_array()
+    for s in removed_wires { w.str(s) }
+    w.end_array()
+    w.end_object()
+    ToolOutcome { is_error: false, payload_json: w.finish() }
+}
+
+/// Dispatch one of the 10 fixed MCP tools against `ws` with validated JSON `args` cursor.
+pub fn dispatch_tool(
+    mut ws: McpWorkspace,
+    tool: ToolName,
+    args: std.json.Cursor,
+) -> ToolOutcome fails { std.json.Bad } {
+    if args.kind()? != .Object {
+        return make_tool_err("INVALID_ARGS", "tool arguments must be a JSON object")
+    }
+    match tool {
+        .GraphInspect => run_graph_inspect(ws, args)?,
+        .GraphPatch => run_graph_patch(mut ws, args)?,
+        .GraphValidate => run_graph_validate(ws, args)?,
+        .GraphLayout => run_graph_layout(mut ws, args)?,
+        .GraphRoute => run_graph_route(ws, args)?,
+        .GraphExportVn => run_graph_export_vn(ws, args)?,
+        .GraphImportVn => run_graph_import_vn(mut ws, args)?,
+        .GraphQueryNeighbors => run_graph_query_neighbors(ws, args)?,
+        .GraphDrc => run_graph_drc(ws, args)?,
+        .GraphDiffVn => run_graph_diff_vn(ws, args)?,
+    }
+}

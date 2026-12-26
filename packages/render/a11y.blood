@@ -1,0 +1,144 @@
+// Virtualized spatial accessibility focus navigator over visible NodeInstance boxes.
+
+/// 4-way keyboard navigation direction for virtualized graph focus traversal.
+@derive(Copy, Eq, Show)
+pub enum NavDir {
+    Left
+    Right
+    Up
+    Down
+}
+
+/// Deterministic zero-DOM spatial keyboard focus navigator.
+@derive(Copy, Eq, Show)
+pub struct A11yNavigator {
+    priv current: Option<u32>
+}
+
+/// Construct an A11yNavigator with no initial focus.
+pub fn A11yNavigator.new() -> A11yNavigator {
+    A11yNavigator { current: .None }
+}
+
+/// Currently focused `node_key`, or `.None` if unfocused.
+pub fn A11yNavigator.focused(nav: A11yNavigator) -> Option<u32> {
+    nav.current
+}
+
+/// Explicitly set focus to `key` (or `.None` to clear).
+pub fn A11yNavigator.set_focus(mut nav: A11yNavigator, key: Option<u32>) {
+    nav.current = key
+}
+
+/// Clear keyboard focus.
+pub fn A11yNavigator.clear_focus(mut nav: A11yNavigator) {
+    nav.current = .None
+}
+
+priv fn pick_entry_node(nodes: [NodeInstance]) -> Option<u32> {
+    if nodes.len() == 0u64 {
+        return .None
+    }
+    let best = nodes[0]
+    for i in 1..nodes.len() {
+        let c = nodes[i]
+        let better = if c.y != best.y {
+            c.y < best.y
+        } else if c.x != best.x {
+            c.x < best.x
+        } else {
+            c.node_key < best.node_key
+        }
+        if better {
+            best = c
+        }
+    }
+    .Some(best.node_key)
+}
+
+/// Pure cone-weighted nearest-neighbor directional query over visible `NodeInstance` boxes.
+/// Prefers candidates inside the 90-degree directional cone (`cross <= primary`) and penalizes
+/// lateral offset so grid/column navigation tracks rows and columns naturally.
+pub fn find_nav_target(cur_key: u32, dir: NavDir, nodes: [NodeInstance]) -> Option<u32> {
+    if nodes.len() == 0u64 {
+        return .None
+    }
+    let cur_idx: u64 = nodes.len()
+    for i in 0..nodes.len() {
+        if nodes[i].node_key == cur_key {
+            cur_idx = i
+            break
+        }
+    }
+    if cur_idx == nodes.len() {
+        return pick_entry_node(nodes)
+    }
+
+    let cur = nodes[cur_idx]
+    let cx = cur.x + 0.5f32 * cur.w
+    let cy = cur.y + 0.5f32 * cur.h
+
+    let found = false
+    let best_in_cone = false
+    let best_score = 0.0f32
+    let best_key = cur_key
+
+    for i in 0..nodes.len() {
+        let cand = nodes[i]
+        if cand.node_key == cur_key { continue }
+        let nx = cand.x + 0.5f32 * cand.w
+        let ny = cand.y + 0.5f32 * cand.h
+        let dx = nx - cx
+        let dy = ny - cy
+        let proj = match dir {
+            .Right => (dx, std.f32.abs(dy))
+            .Left => (-dx, std.f32.abs(dy))
+            .Down => (dy, std.f32.abs(dx))
+            .Up => (-dy, std.f32.abs(dx))
+        }
+        let primary = proj.0
+        let cross = proj.1
+        if !(primary > 1e-4f32) || !std.f32.is_finite(primary) || !std.f32.is_finite(cross) {
+            continue
+        }
+
+        let in_cone = cross <= primary
+        let score = primary * primary + 4.0f32 * cross * cross
+        let better = if !found {
+            true
+        } else if in_cone != best_in_cone {
+            in_cone
+        } else if score != best_score {
+            score < best_score
+        } else {
+            cand.node_key < best_key
+        }
+        if better {
+            found = true
+            best_in_cone = in_cone
+            best_score = score
+            best_key = cand.node_key
+        }
+    }
+
+    if found { .Some(best_key) } else { .Some(cur_key) }
+}
+
+/// Move focus in `dir` across visible `nodes`, initializing at top-left if currently unfocused.
+/// Returns `.None` if `nodes` is empty, and clamps cleanly at edges without losing focus.
+pub fn A11yNavigator.move_focus(
+    mut nav: A11yNavigator,
+    dir: NavDir,
+    nodes: [NodeInstance],
+) -> Option<u32> {
+    if nodes.len() == 0u64 {
+        nav.current = .None
+        return .None
+    }
+    let next = match nav.current {
+        .None => pick_entry_node(nodes)
+        .Some(cur_key) => find_nav_target(cur_key, dir, nodes)
+    }
+    nav.current = next
+    next
+}

@@ -1,0 +1,416 @@
+namespace vein.dsp
+
+// Modular Eurorack synthesizer patch graph (`ModularSynth`) with dynamic patch cables,
+// 3 flagship blood-studio presets, live per-module telemetry, and zero-allocation
+// 128-sample WebAudio block rendering (`render_block_into`).
+
+/// Maximum number of active patch cables in the modulation matrix (pre-reserved).
+pub const MAX_PATCH_CABLES: u64 = 16
+
+/// Eurorack module node identifier.
+@derive(Copy, Eq, Hash, Show)
+pub enum SynthModule {
+    Vco1
+    Vco2
+    Sub
+    Lfo
+    Vcf
+    Adsr
+    Delay
+    Drive
+    Master
+}
+
+/// Modulatable synthesis parameter target for patch cables.
+@derive(Copy, Eq, Hash, Show)
+pub enum ModTarget {
+    Vco1Pitch
+    Vco2Pitch
+    VcfCutoff
+    VcfResonance
+    DriveAmount
+    DelayMix
+    MasterAmp
+}
+
+/// Modulation patch cable connecting a source module to a parameter target.
+@derive(Copy, Eq, Show)
+pub struct PatchCable {
+    pub src_mod: SynthModule
+    pub dst_param: ModTarget
+    pub amount: f32
+}
+
+/// Built-in flagship Eurorack patches.
+@derive(Copy, Eq, Hash, Show)
+pub enum SynthPreset {
+    ArterialAcidBass
+    BloodCathedralPad
+    CyberPulseArp
+}
+
+/// Complete knob state for `ModularSynth`.
+@derive(Eq, Show)
+pub struct SynthParams {
+    pub vco1_shape: OscShape
+    pub vco2_shape: OscShape
+    pub vco2_detune_semi: f32
+    pub vco1_level: f32
+    pub vco2_level: f32
+    pub sub_level: f32
+    pub lfo_shape: OscShape
+    pub lfo_rate_hz: f32
+    pub vcf_cutoff_hz: f32
+    pub vcf_resonance: f32
+    pub vcf_env_amt: f32
+    pub attack_s: f32
+    pub decay_s: f32
+    pub sustain: f32
+    pub release_s: f32
+    pub drive_amount: f32
+    pub delay_time_l_s: f32
+    pub delay_time_r_s: f32
+    pub delay_feedback: f32
+    pub delay_mix: f32
+    pub master_gain: f32
+}
+
+/// Full 48 kHz modular Eurorack synthesizer engine (zero heap allocations during rendering).
+pub struct ModularSynth {
+    pub sample_rate: f32
+    pub params: SynthParams
+    priv vco1: PolyBlepOsc
+    priv vco2: PolyBlepOsc
+    priv sub: PolyBlepOsc
+    priv lfo: Lfo
+    priv vcf_l: LadderFilter
+    priv vcf_r: LadderFilter
+    priv adsr: AdsrEnv
+    priv delay: StereoDelay
+    priv cables: Vec<PatchCable>
+    priv current_midi: f32
+    priv last_block_rms: f32
+    priv last_vco1: f32
+    priv last_vco2: f32
+    priv last_sub: f32
+    priv last_lfo: f32
+    priv last_vcf: f32
+    priv last_drive: f32
+    priv last_delay: f32
+}
+
+priv fn preset_params(preset: SynthPreset) -> SynthParams {
+    match preset {
+        .ArterialAcidBass => SynthParams {
+            vco1_shape: .Saw
+            vco2_shape: .Square
+            vco2_detune_semi: -0.08f32
+            vco1_level: 0.72f32
+            vco2_level: 0.35f32
+            sub_level: 0.48f32
+            lfo_shape: .Sine
+            lfo_rate_hz: 2.2f32
+            vcf_cutoff_hz: 420.0f32
+            vcf_resonance: 0.78f32
+            vcf_env_amt: 3200.0f32
+            attack_s: 0.004f32
+            decay_s: 0.22f32
+            sustain: 0.35f32
+            release_s: 0.14f32
+            drive_amount: 4.5f32
+            delay_time_l_s: 0.18f32
+            delay_time_r_s: 0.27f32
+            delay_feedback: 0.36f32
+            delay_mix: 0.22f32
+            master_gain: 0.85f32
+        }
+        .BloodCathedralPad => SynthParams {
+            vco1_shape: .Saw
+            vco2_shape: .Triangle
+            vco2_detune_semi: 7.05f32
+            vco1_level: 0.55f32
+            vco2_level: 0.50f32
+            sub_level: 0.30f32
+            lfo_shape: .Triangle
+            lfo_rate_hz: 0.35f32
+            vcf_cutoff_hz: 900.0f32
+            vcf_resonance: 0.42f32
+            vcf_env_amt: 1600.0f32
+            attack_s: 0.06f32
+            decay_s: 0.55f32
+            sustain: 0.78f32
+            release_s: 0.65f32
+            drive_amount: 1.8f32
+            delay_time_l_s: 0.37f32
+            delay_time_r_s: 0.51f32
+            delay_feedback: 0.58f32
+            delay_mix: 0.44f32
+            master_gain: 0.80f32
+        }
+        .CyberPulseArp => SynthParams {
+            vco1_shape: .Square
+            vco2_shape: .Saw
+            vco2_detune_semi: 12.04f32
+            vco1_level: 0.62f32
+            vco2_level: 0.44f32
+            sub_level: 0.28f32
+            lfo_shape: .Square
+            lfo_rate_hz: 6.0f32
+            vcf_cutoff_hz: 1450.0f32
+            vcf_resonance: 0.62f32
+            vcf_env_amt: 2600.0f32
+            attack_s: 0.002f32
+            decay_s: 0.14f32
+            sustain: 0.25f32
+            release_s: 0.12f32
+            drive_amount: 3.1f32
+            delay_time_l_s: 0.125f32
+            delay_time_r_s: 0.1875f32
+            delay_feedback: 0.48f32
+            delay_mix: 0.32f32
+            master_gain: 0.82f32
+        }
+    }
+}
+
+/// Create a new `ModularSynth` initialized to `ArterialAcidBass` at `sample_rate`.
+pub fn ModularSynth.new(sample_rate: f32) -> ModularSynth {
+    ModularSynth.from_preset(.ArterialAcidBass, sample_rate)
+}
+
+/// Create a new `ModularSynth` loaded with one of the 3 flagship Eurorack presets.
+pub fn ModularSynth.from_preset(preset: SynthPreset, sample_rate: f32) -> ModularSynth {
+    let sr = clamp_finite(sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    let p = preset_params(preset)
+    let synth = ModularSynth {
+        sample_rate: sr
+        vco1: PolyBlepOsc.new(p.vco1_shape, 101u64)
+        vco2: PolyBlepOsc.new(p.vco2_shape, 202u64)
+        sub: PolyBlepOsc.new(.Square, 303u64)
+        lfo: Lfo.new(p.lfo_shape, p.lfo_rate_hz)
+        vcf_l: LadderFilter.new()
+        vcf_r: LadderFilter.new()
+        adsr: AdsrEnv.new(p.attack_s, p.decay_s, p.sustain, p.release_s)
+        delay: StereoDelay.new()
+        cables: Vec.with_capacity<PatchCable>(MAX_PATCH_CABLES)
+        current_midi: 36.0f32
+        last_block_rms: 0.0f32
+        last_vco1: 0.0f32
+        last_vco2: 0.0f32
+        last_sub: 0.0f32
+        last_lfo: 0.0f32
+        last_vcf: 0.0f32
+        last_drive: 0.0f32
+        last_delay: 0.0f32
+        params: move p
+    }
+    synth.load_preset(preset)
+    synth
+}
+
+/// Load a preset's knobs and default patch cables in place (zero allocations after init).
+pub fn ModularSynth.load_preset(mut s: ModularSynth, preset: SynthPreset) {
+    s.params = preset_params(preset)
+    s.vco1.shape = s.params.vco1_shape
+    s.vco2.shape = s.params.vco2_shape
+    s.lfo.shape = s.params.lfo_shape
+    s.lfo.rate_hz = s.params.lfo_rate_hz
+    s.cables.clear()
+    match preset {
+        .ArterialAcidBass => {
+            let _a = s.add_cable(PatchCable { src_mod: .Lfo, dst_param: .VcfCutoff, amount: 0.25f32 })
+            let _b = s.add_cable(PatchCable { src_mod: .Adsr, dst_param: .DriveAmount, amount: 0.35f32 })
+        }
+        .BloodCathedralPad => {
+            let _a = s.add_cable(PatchCable { src_mod: .Lfo, dst_param: .Vco2Pitch, amount: 0.12f32 })
+            let _b = s.add_cable(PatchCable { src_mod: .Lfo, dst_param: .VcfCutoff, amount: 0.30f32 })
+            let _c = s.add_cable(PatchCable { src_mod: .Adsr, dst_param: .DelayMix, amount: 0.15f32 })
+        }
+        .CyberPulseArp => {
+            let _a = s.add_cable(PatchCable { src_mod: .Lfo, dst_param: .VcfCutoff, amount: 0.35f32 })
+            let _b = s.add_cable(PatchCable { src_mod: .Lfo, dst_param: .VcfResonance, amount: 0.12f32 })
+        }
+    }
+}
+
+/// Connect a modulation `PatchCable` if under `MAX_PATCH_CABLES`.
+pub fn ModularSynth.add_cable(mut s: ModularSynth, cable: PatchCable) -> bool {
+    if s.cables.len() >= MAX_PATCH_CABLES {
+        return false
+    }
+    s.cables.push(PatchCable {
+        src_mod: cable.src_mod
+        dst_param: cable.dst_param
+        amount: clamp_finite(cable.amount, -2.0f32, 2.0f32, 0.0f32)
+    })
+    true
+}
+
+/// Remove all active patch cables.
+pub fn ModularSynth.clear_cables(mut s: ModularSynth) {
+    s.cables.clear()
+}
+
+/// Read-only view of all active patch cables.
+pub fn ModularSynth.cables_view(s: ModularSynth) -> [PatchCable] {
+    s.cables.view_of()
+}
+
+/// Trigger a MIDI note (`0..=127`) with velocity (`0.05..=1.0`).
+pub fn ModularSynth.note_on(mut s: ModularSynth, midi: u8, velocity: f32) {
+    s.current_midi = clamp_finite(midi.to_f32(), 0.0f32, 127.0f32, 48.0f32)
+    s.adsr.attack_s = s.params.attack_s
+    s.adsr.decay_s = s.params.decay_s
+    s.adsr.sustain = s.params.sustain
+    s.adsr.release_s = s.params.release_s
+    s.adsr.note_on(velocity)
+}
+
+/// Release the currently sounding note into ADSR release phase.
+pub fn ModularSynth.note_off(mut s: ModularSynth) {
+    s.adsr.note_off()
+}
+
+/// RMS energy of the most recently rendered stereo block (`0.0..=1.0`).
+pub fn ModularSynth.last_rms(s: ModularSynth) -> f32 { s.last_block_rms }
+
+/// Instantaneous telemetry amplitude of a module from the latest sample (for glowing UI cables/scopes).
+pub fn ModularSynth.module_level(s: ModularSynth, m: SynthModule) -> f32 {
+    match m {
+        .Vco1 => s.last_vco1
+        .Vco2 => s.last_vco2
+        .Sub => s.last_sub
+        .Lfo => s.last_lfo
+        .Vcf => s.last_vcf
+        .Adsr => s.adsr.level()
+        .Delay => s.last_delay
+        .Drive => s.last_drive
+        .Master => s.last_block_rms
+    }
+}
+
+/// Render a stereo audio block into caller-owned buffers `out_l` and `out_r`.
+/// Performs ZERO heap allocations and guarantees every written sample is finite in `[-1.0, 1.0]`.
+pub fn ModularSynth.render_block_into(mut s: ModularSynth, mut out_l: [f32], mut out_r: [f32]) {
+    let n = if out_l.len() <= out_r.len() { out_l.len() } else { out_r.len() }
+    if n == 0 {
+        s.last_block_rms = 0.0f32
+        return
+    }
+
+    let sr = clamp_finite(s.sample_rate, 8000.0f32, 192000.0f32, DEFAULT_SAMPLE_RATE)
+    s.vco1.shape = s.params.vco1_shape
+    s.vco2.shape = s.params.vco2_shape
+    s.lfo.shape = s.params.lfo_shape
+    s.lfo.rate_hz = s.params.lfo_rate_hz
+    s.adsr.attack_s = s.params.attack_s
+    s.adsr.decay_s = s.params.decay_s
+    s.adsr.sustain = s.params.sustain
+    s.adsr.release_s = s.params.release_s
+
+    let base_midi = clamp_finite(s.current_midi, 0.0f32, 127.0f32, 48.0f32)
+    let detune = clamp_finite(s.params.vco2_detune_semi, -24.0f32, 24.0f32, 0.0f32)
+    let v1_lvl = clamp_finite(s.params.vco1_level, 0.0f32, 1.5f32, 0.6f32)
+    let v2_lvl = clamp_finite(s.params.vco2_level, 0.0f32, 1.5f32, 0.4f32)
+    let sub_lvl = clamp_finite(s.params.sub_level, 0.0f32, 1.5f32, 0.3f32)
+    let base_cut = clamp_finite(s.params.vcf_cutoff_hz, 20.0f32, sr * 0.42f32, 1000.0f32)
+    let base_res = clamp_finite(s.params.vcf_resonance, 0.0f32, 0.96f32, 0.3f32)
+    let env_cut = clamp_finite(s.params.vcf_env_amt, -8000.0f32, 12000.0f32, 1500.0f32)
+    let base_drv = clamp_finite(s.params.drive_amount, 1.0f32, 24.0f32, 1.5f32)
+    let base_dmix = clamp_finite(s.params.delay_mix, 0.0f32, 1.0f32, 0.2f32)
+    let base_gain = clamp_finite(s.params.master_gain, 0.0f32, 2.0f32, 0.8f32)
+
+    let cable_count = s.cables.len()
+    let energy: f64 = 0.0
+
+    for i in 0..n {
+        let lfo_v = s.lfo.next_sample(sr)
+        let env_v = s.adsr.next_sample(sr)
+
+        // Evaluate patch-cable modulation sums (zero allocations).
+        let mod_p1: f32 = 0.0f32
+        let mod_p2: f32 = 0.0f32
+        let mod_cut: f32 = 0.0f32
+        let mod_res: f32 = 0.0f32
+        let mod_drv: f32 = 0.0f32
+        let mod_dmix: f32 = 0.0f32
+        let mod_amp: f32 = 0.0f32
+
+        for ci in 0..cable_count {
+            let c = s.cables[ci]
+            let src_v = match c.src_mod {
+                .Lfo => lfo_v
+                .Adsr => env_v
+                .Vco1 => s.last_vco1
+                .Vco2 => s.last_vco2
+                .Sub => s.last_sub
+                .Vcf => s.last_vcf
+                .Drive => s.last_drive
+                .Delay => s.last_delay
+                .Master => s.last_block_rms
+            }
+            let delta = src_v * c.amount
+            match c.dst_param {
+                .Vco1Pitch => mod_p1 += delta * 2.0f32
+                .Vco2Pitch => mod_p2 += delta * 2.0f32
+                .VcfCutoff => mod_cut += delta * 2400.0f32
+                .VcfResonance => mod_res += delta * 0.4f32
+                .DriveAmount => mod_drv += delta * 6.0f32
+                .DelayMix => mod_dmix += delta * 0.5f32
+                .MasterAmp => mod_amp += delta * 0.5f32
+            }
+        }
+
+        let f1 = midi_to_hz(base_midi + mod_p1)
+        let f2 = midi_to_hz(base_midi + detune + mod_p2)
+        let f_sub = midi_to_hz(base_midi - 12.0f32)
+
+        let o1 = s.vco1.next_sample(f1, sr)
+        let o2 = s.vco2.next_sample(f2, sr)
+        let os = s.sub.next_sample(f_sub, sr)
+
+        // Subtle stereo spread between VCO1 (slightly left) and VCO2 (slightly right).
+        let mix_l = o1 * (v1_lvl * 0.65f32) + o2 * (v2_lvl * 0.45f32) + os * (sub_lvl * 0.55f32)
+        let mix_r = o1 * (v1_lvl * 0.45f32) + o2 * (v2_lvl * 0.65f32) + os * (sub_lvl * 0.55f32)
+
+        let cut = base_cut + env_v * env_cut + mod_cut
+        let res = base_res + mod_res
+        let fl = s.vcf_l.process(mix_l, cut, res, sr)
+        let fr = s.vcf_r.process(mix_r, cut, res, sr)
+
+        // VCA + arterial blood overdrive.
+        let amp = clamp_finite(env_v * (1.0f32 + mod_amp), 0.0f32, 2.0f32, env_v)
+        let drv = base_drv + mod_drv
+        let dl = blood_overdrive(fl * amp, drv)
+        let dr = blood_overdrive(fr * amp, drv)
+
+        // Stereo ping-pong feedback delay + master soft-clipper.
+        let (sl, sr_out) = s.delay.process(
+            dl,
+            dr,
+            s.params.delay_time_l_s,
+            s.params.delay_time_r_s,
+            s.params.delay_feedback,
+            base_dmix + mod_dmix,
+            sr,
+        )
+
+        let final_l = soft_clip(sl * base_gain)
+        let final_r = soft_clip(sr_out * base_gain)
+        out_l[i] = final_l
+        out_r[i] = final_r
+
+        let mono = (final_l.to_f64() + final_r.to_f64()) * 0.5
+        energy += mono * mono
+
+        s.last_vco1 = o1
+        s.last_vco2 = o2
+        s.last_sub = os
+        s.last_lfo = lfo_v
+        s.last_vcf = (fl + fr) * 0.5f32
+        s.last_drive = (dl + dr) * 0.5f32
+        s.last_delay = (sl + sr_out) * 0.5f32
+    }
+
+    s.last_block_rms = clamp_finite(std.f64.sqrt(energy / n.to_f64()).to_f32(), 0.0f32, 1.0f32, 0.0f32)
+}

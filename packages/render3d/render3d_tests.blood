@@ -1,0 +1,426 @@
+namespace vein.render3d
+
+// Failure-first, invariant, zero-allocation (`@budget(max_heap_allocs: 0)`), and ABI boundary tests
+// for pure-Blood `vein_render3d`.
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn assert_valid_mesh(verts: [f32], indices: [u32], counts: MeshCounts) {
+    assert counts.vertex_count > 0u32
+    assert counts.index_count > 0u32
+    assert (counts.index_count % 3u32) == 0u32
+    for v in 0u64..counts.vertex_count.to_u64() {
+        let b = v * VERTEX_FLOATS
+        let px = verts[b]
+        let py = verts[b + 1u64]
+        let pz = verts[b + 2u64]
+        let nx = verts[b + 3u64]
+        let ny = verts[b + 4u64]
+        let nz = verts[b + 5u64]
+        let u = verts[b + 6u64]
+        let vv = verts[b + 7u64]
+        assert std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz)
+        assert std.f32.is_finite(u) && std.f32.is_finite(vv)
+        let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        assert approx(nlen, 1.0f32, 1.0e-3f32)
+    }
+    for i in 0u64..counts.index_count.to_u64() {
+        assert indices[i] < counts.vertex_count
+    }
+    // Verify strict outward CCW triangle winding: dot(cross(p1 - p0, p2 - p0), n_avg) > 0 for every non-degenerate tri!
+    let tri_count = counts.index_count.to_u64() / 3u64
+    for t in 0u64..tri_count {
+        let i0 = indices[t * 3u64].to_u64() * VERTEX_FLOATS
+        let i1 = indices[t * 3u64 + 1u64].to_u64() * VERTEX_FLOATS
+        let i2 = indices[t * 3u64 + 2u64].to_u64() * VERTEX_FLOATS
+        let p0 = Vec3.new(verts[i0], verts[i0 + 1u64], verts[i0 + 2u64])
+        let p1 = Vec3.new(verts[i1], verts[i1 + 1u64], verts[i1 + 2u64])
+        let p2 = Vec3.new(verts[i2], verts[i2 + 1u64], verts[i2 + 2u64])
+        let fn_vec = p1.sub(p0).cross(p2.sub(p0))
+        if fn_vec.len_sq() > 1.0e-12f32 {
+            let n0 = Vec3.new(verts[i0 + 3u64], verts[i0 + 4u64], verts[i0 + 5u64])
+            let n1 = Vec3.new(verts[i1 + 3u64], verts[i1 + 4u64], verts[i1 + 5u64])
+            let n2 = Vec3.new(verts[i2 + 3u64], verts[i2 + 4u64], verts[i2 + 5u64])
+            let n_sum = n0.add(n1).add(n2)
+            assert fn_vec.dot(n_sum) > 0.0f32
+        }
+    }
+}
+
+test "mat4 inverse identity and perspective projection invariants" {
+    let m = Mat4.translate(3.5f32, -2.0f32, 7.25f32)
+        .mul(Mat4.rotate_xyz(0.4f32, -0.7f32, 0.25f32))
+        .mul(Mat4.scale(2.0f32, 0.75f32, 1.5f32))
+    let .Some(inv) = m.invert() else { assert false; return }
+    let prod = m.mul(inv)
+    let id = Mat4.identity()
+    assert approx(prod.m0, id.m0, 1.0e-4f32)
+    assert approx(prod.m5, id.m5, 1.0e-4f32)
+    assert approx(prod.m10, id.m10, 1.0e-4f32)
+    assert approx(prod.m15, id.m15, 1.0e-4f32)
+    assert approx(prod.m12, 0.0f32, 1.0e-4f32)
+    assert approx(prod.m13, 0.0f32, 1.0e-4f32)
+    assert approx(prod.m14, 0.0f32, 1.0e-4f32)
+
+    // Singular zero-scale matrix fails cleanly with .None.
+    assert Mat4.scale(0.0f32, 1.0f32, 1.0f32).invert().is_none()
+
+    // Perspective maps near -> -1, far -> +1; reversed-Z maps near -> 1, far -> 0.
+    let p = Mat4.perspective(std.f32.HALF_PI, 1.6f32, 0.5f32, 100.0f32)
+    let p_near = p.transform_point(Vec3.new(0.0f32, 0.0f32, -0.5f32))
+    let p_far = p.transform_point(Vec3.new(0.0f32, 0.0f32, -100.0f32))
+    assert approx(p_near.z, -1.0f32, 1.0e-4f32)
+    assert approx(p_far.z, 1.0f32, 1.0e-4f32)
+
+    let rz = Mat4.perspective_rev_z(std.f32.HALF_PI, 1.6f32, 0.5f32, 100.0f32)
+    let rz_near = rz.transform_point(Vec3.new(0.0f32, 0.0f32, -0.5f32))
+    let rz_far = rz.transform_point(Vec3.new(0.0f32, 0.0f32, -100.0f32))
+    assert approx(rz_near.z, 1.0f32, 1.0e-4f32)
+    assert approx(rz_far.z, 0.0f32, 1.0e-4f32)
+}
+
+test "orbit camera ray plane and aabb picking exact hits and misses" {
+    let cam = OrbitCamera3D.new(2.0, 0.0, -3.0, 0.0f32, 0.6f32, 10.0f32, 0.9f32, 1.6f32, 0.1f32, 200.0f32)
+    // Center NDC (0, 0) ray looks directly at target (2, 0, -3) on plane y = 0!
+    let .Some(ray) = cam.screen_ray_world(0.0f32, 0.0f32) else { assert false; return }
+    let .Some(hit) = ray_plane_y(ray, 0.0f32) else { assert false; return }
+    assert approx(hit.x, 2.0f32, 1.0e-3f32)
+    assert approx(hit.y, 0.0f32, 1.0e-4f32)
+    assert approx(hit.z, -3.0f32, 1.0e-3f32)
+
+    // Parallel horizontal ray misses y = 0 cleanly.
+    let horiz = Ray3 { origin: Vec3.new(0.0f32, 5.0f32, 0.0f32), dir: Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+    assert ray_plane_y(horiz, 0.0f32).is_none()
+
+    // Exact ray_plane_z and ray_aabb hits and misses.
+    let fwd = Ray3 { origin: Vec3.new(1.0f32, 2.0f32, 5.0f32), dir: Vec3.new(0.0f32, 0.0f32, -1.0f32) }
+    let .Some(hz) = ray_plane_z(fwd, 0.0f32) else { assert false; return }
+    assert approx(hz.x, 1.0f32, 1.0e-5f32) && approx(hz.y, 2.0f32, 1.0e-5f32) && approx(hz.z, 0.0f32, 1.0e-5f32)
+
+    let .Some(t_box) = ray_aabb(fwd, Vec3.new(0.0f32, 0.0f32, -1.0f32), Vec3.new(2.0f32, 3.0f32, 1.0f32)) else { assert false; return }
+    assert approx(t_box, 4.0f32, 1.0e-5f32)
+    assert ray_aabb(fwd, Vec3.new(10.0f32, 10.0f32, -1.0f32), Vec3.new(12.0f32, 12.0f32, 1.0f32)).is_none()
+
+    // Floating-origin camera-local view remains crisp even at huge f64 world coordinates!
+    let far_cam = OrbitCamera3D.new(10_000_000.0, 0.0, -10_000_000.0, 0.7f32, 0.4f32, 12.0f32, 0.8f32, 1.5f32, 0.1f32, 500.0f32)
+    let eye_loc = far_cam.eye_local()
+    assert approx(eye_loc.len(), 12.0f32, 1.0e-4f32)
+}
+
+test "openpbr material presets and warm bone highlight" {
+    let bone = col_bone()
+    assert approx(bone.x, 0.97f32, 1.0e-5f32)
+    assert approx(bone.y, 0.951f32, 1.0e-5f32)
+    assert approx(bone.z, 0.912f32, 1.0e-5f32)
+    assert std.mem.size_of<Material3D>() == 64u64
+
+    let buf: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for _ in 0u64..16u64 { buf.push(0.0f32) }
+    for id in 0u32..PRESET_COUNT {
+        let .Some(mat) = Material3D.preset(id) else { assert false; return }
+        assert mat.roughness >= 0.0f32 && mat.roughness <= 1.0f32
+        assert mat.metallic >= 0.0f32 && mat.metallic <= 1.0f32
+        assert mat.opacity > 0.0f32 && mat.opacity <= 1.0f32
+        assert vein3d_material_preset(id, mut buf.items.slice_mut(0u64, 16u64)) == 16i32
+    }
+    assert Material3D.preset(99u32).is_none()
+    assert vein3d_material_preset(99u32, mut buf.items.slice_mut(0u64, 16u64)) == VEIN3D_E_ARG
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_mesh_suite(
+    pts: [f32],
+    mut verts: [f32],
+    mut inds: [u32],
+    mut mats: [f32],
+    mut hit: [f32],
+) -> i32 {
+    let cam = OrbitCamera3D.new(0.0, 0.0, 0.0, 0.5f32, 0.4f32, 8.0f32, 0.8f32, 1.6f32, 0.1f32, 100.0f32)
+    let ok_v = cam.view_world().write_into(mut mats, 0u64)
+    let ok_p = cam.proj().write_into(mut mats, 16u64)
+    let ok_vp = cam.view_proj_world().write_into(mut mats, 32u64)
+    let .Some(ray) = cam.screen_ray_world(0.0f32, 0.0f32) else { return -1i32 }
+    let .Some(hp) = ray_plane_y(ray, 0.0f32) else { return -2i32 }
+    hit[0u64] = hp.x
+    hit[1u64] = hp.y
+    hit[2u64] = hp.z
+    let .Some(_) = write_box_into(2.0f32, 1.0f32, 3.0f32, mut verts, mut inds) else { return -3i32 }
+    let .Some(_) = write_beveled_slab_into(2.0f32, 0.6f32, 1.5f32, 0.12f32, mut verts, mut inds) else { return -4i32 }
+    let .Some(_) = write_sphere_into(1.0f32, 8u32, 12u32, mut verts, mut inds) else { return -5i32 }
+    let .Some(_) = write_cylinder_into(0.5f32, 0.8f32, 2.0f32, 12u32, true, mut verts, mut inds) else { return -6i32 }
+    let .Some(_) = write_torus_into(1.2f32, 0.25f32, 10u32, 16u32, mut verts, mut inds) else { return -7i32 }
+    let .Some(_) = write_tube_into(pts, 8u32, true, mut verts, mut inds) else { return -8i32 }
+    if ok_v && ok_p && ok_vp { 0i32 } else { -9i32 }
+}
+
+test "procedural mesh invariants zero heap allocs and abi boundary" {
+    assert vein3d_abi_version() == VEIN3D_ABI_VERSION
+
+    let vcap: u64 = 2048u64 * VERTEX_FLOATS
+    let icap: u64 = 4096u64
+    let verts: Vec<f32> = Vec.with_capacity<f32>(vcap)
+    for _ in 0u64..vcap { verts.push(0.0f32) }
+    let inds: Vec<u32> = Vec.with_capacity<u32>(icap)
+    for _ in 0u64..icap { inds.push(0u32) }
+    let counts: Vec<u32> = [0u32, 0u32]
+    let mats: Vec<f32> = Vec.with_capacity<f32>(51u64)
+    for _ in 0u64..51u64 { mats.push(0.0f32) }
+    let hit: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+
+    // Helical vertical-turn polyline exercising parallel-transport Bishop frames!
+    let pts: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32, 0.20f32,
+        0.0f32, 1.0f32, 0.0f32, 0.18f32,
+        0.5f32, 2.0f32, 0.5f32, 0.14f32,
+        1.2f32, 2.2f32, 0.0f32, 0.10f32,
+        1.6f32, 1.4f32, -0.8f32, 0.08f32,
+    ]
+
+    // 1. Verify each mesh builder's geometry, normals, and index bounds individually.
+    let .Some(cb) = write_box_into(2.0f32, 1.0f32, 3.0f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert cb.vertex_count == 24u32 && cb.index_count == 36u32
+    assert_valid_mesh(verts.view_of(), inds.view_of(), cb)
+
+    let .Some(cs) = write_beveled_slab_into(2.0f32, 0.6f32, 1.5f32, 0.12f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert cs.vertex_count == 96u32 && cs.index_count == 132u32
+    assert_valid_mesh(verts.view_of(), inds.view_of(), cs)
+
+    let .Some(csp) = write_sphere_into(1.0f32, 10u32, 16u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), csp)
+
+    let .Some(cc) = write_cylinder_into(0.4f32, 0.7f32, 2.0f32, 12u32, true, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), cc)
+
+    let .Some(cto) = write_torus_into(1.2f32, 0.25f32, 10u32, 18u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), cto)
+
+    let .Some(ct) = write_tube_into(pts.view_of(), 10u32, true, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), ct)
+
+    // 2. Verify @budget(max_heap_allocs: 0) across all 5 mesh builders + camera + ray pick!
+    let rc = run_zero_alloc_mesh_suite(
+        pts.view_of(),
+        mut verts.items.slice_mut(0u64, vcap),
+        mut inds.items.slice_mut(0u64, icap),
+        mut mats.items.slice_mut(0u64, 51u64),
+        mut hit.items.slice_mut(0u64, 3u64),
+    )
+    assert rc == 0i32
+
+    // 2b. Verify every @export ABI entry directly from test root.
+    let mats67: Vec<f32> = Vec.with_capacity<f32>(67u64)
+    for _ in 0u64..67u64 { mats67.push(0.0f32) }
+    assert vein3d_camera_matrices(0.0, 0.0, 0.0, 0.5f32, 0.4f32, 8.0f32, 0.8f32, 1.6f32, 0.1f32, 100.0f32, mut mats67.items.slice_mut(0u64, 67u64)) == VEIN3D_OK
+    let trs: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    for _ in 0u64..16u64 { trs.push(0.0f32) }
+    assert vein3d_compose_trs(1.0f32, 2.0f32, 3.0f32, 0.1f32, 0.2f32, 0.3f32, 1.0f32, 1.0f32, 1.0f32, mut trs.items.slice_mut(0u64, 16u64)) == VEIN3D_OK
+    assert approx(trs[12u64], 1.0f32, 1.0e-5f32) && approx(trs[13u64], 2.0f32, 1.0e-5f32) && approx(trs[14u64], 3.0f32, 1.0e-5f32)
+    assert vein3d_ray_plane_y(0.0, 0.0, 0.0, 0.5f32, 0.4f32, 8.0f32, 0.8f32, 1.6f32, 0.1f32, 100.0f32, 0.0f32, 0.0f32, 0.0f32, mut hit.items.slice_mut(0u64, 3u64)) == 1i32
+    assert vein3d_ray_plane_z(0.0, 0.0, 0.0, 0.0f32, 0.0f32, 8.0f32, 0.8f32, 1.6f32, 0.1f32, 100.0f32, 0.0f32, 0.0f32, 0.0f32, mut hit.items.slice_mut(0u64, 3u64)) == 1i32
+    let out_t: Vec<f32> = [0.0f32]
+    assert vein3d_ray_aabb(0.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, -1.0f32, -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, mut out_t.items.slice_mut(0u64, 1u64)) == 1i32
+    assert approx(out_t[0u64], 4.0f32, 1.0e-5f32)
+    assert vein3d_mesh_box(2.0f32, 1.0f32, 3.0f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_OK
+    assert counts[0u64] == 24u32 && counts[1u64] == 36u32
+    assert vein3d_mesh_beveled_slab(2.0f32, 0.6f32, 1.5f32, 0.12f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_OK
+    assert counts[0u64] == 96u32 && counts[1u64] == 132u32
+    assert vein3d_mesh_sphere(1.0f32, 8u32, 12u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_OK
+    assert vein3d_mesh_cylinder(0.5f32, 0.8f32, 2.0f32, 12u32, 1u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_OK
+    assert vein3d_mesh_torus(1.2f32, 0.25f32, 10u32, 18u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_OK
+    assert vein3d_mesh_torus(std.f32.NAN, 0.25f32, 10u32, 18u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_E_ARG
+    assert vein3d_mesh_tube(pts.view_of(), 8u32, 1u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_OK
+
+    // 3. Failure-first capacity / bad-argument / NaN / zero-dir ray checks.
+    assert vein3d_mesh_box(-1.0f32, 1.0f32, 1.0f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_E_ARG
+    assert vein3d_mesh_box(std.f32.NAN, 1.0f32, 1.0f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_E_ARG
+    assert vein3d_mesh_sphere(std.f32.NAN, 8u32, 12u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_E_ARG
+    assert vein3d_mesh_box(1.0f32, 1.0f32, 1.0f32, mut verts.items.slice_mut(0u64, 8u64), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_E_CAPACITY
+    assert vein3d_mesh_tube(pts.view_of()[0u64..3u64], 8u32, 0u32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap), mut counts.items.slice_mut(0u64, 2u64)) == VEIN3D_E_ARG
+    // Zero-direction ray must miss cleanly instead of normalizing into (0, 1, 0).
+    assert vein3d_ray_aabb(0.0f32, -5.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, mut out_t.items.slice_mut(0u64, 1u64)) == 0i32
+    // OrbitCamera3D.new guards far < near and NaN inputs cleanly.
+    let safe_cam = OrbitCamera3D.new(std.f64.NAN, 0.0, 0.0, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, -5.0f32, -10.0f32)
+    assert safe_cam.near >= 1.0e-4f32 && safe_cam.far > safe_cam.near
+    assert_mat4_finite(safe_cam.view_proj_world())
+
+    // 4. Safe generational scratch handle alloc/free + double-free rejection.
+    assert vein3d_alloc(0u32) == 0u64
+    let h = vein3d_alloc(1024u32)
+    assert h != 0u64
+    assert vein3d_free(h) == VEIN3D_OK
+    assert vein3d_free(h) == VEIN3D_E_HANDLE
+}
+
+priv fn assert_mat4_finite(m: Mat4) {
+    assert std.f32.is_finite(m.m0) && std.f32.is_finite(m.m1) && std.f32.is_finite(m.m2) && std.f32.is_finite(m.m3)
+    assert std.f32.is_finite(m.m4) && std.f32.is_finite(m.m5) && std.f32.is_finite(m.m6) && std.f32.is_finite(m.m7)
+    assert std.f32.is_finite(m.m8) && std.f32.is_finite(m.m9) && std.f32.is_finite(m.m10) && std.f32.is_finite(m.m11)
+    assert std.f32.is_finite(m.m12) && std.f32.is_finite(m.m13) && std.f32.is_finite(m.m14) && std.f32.is_finite(m.m15)
+}
+
+priv fn assert_mat4_approx_identity(m: Mat4, eps: f32) {
+    assert approx(m.m0, 1.0f32, eps) && approx(m.m1, 0.0f32, eps) && approx(m.m2, 0.0f32, eps) && approx(m.m3, 0.0f32, eps)
+    assert approx(m.m4, 0.0f32, eps) && approx(m.m5, 1.0f32, eps) && approx(m.m6, 0.0f32, eps) && approx(m.m7, 0.0f32, eps)
+    assert approx(m.m8, 0.0f32, eps) && approx(m.m9, 0.0f32, eps) && approx(m.m10, 1.0f32, eps) && approx(m.m11, 0.0f32, eps)
+    assert approx(m.m12, 0.0f32, eps) && approx(m.m13, 0.0f32, eps) && approx(m.m14, 0.0f32, eps) && approx(m.m15, 1.0f32, eps)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fuzz_zero_alloc_mesh_call(
+    kind: u32,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    r_seg: u32,
+    s_seg: u32,
+    capped: bool,
+    pts: [f32],
+    mut verts: [f32],
+    mut inds: [u32],
+) -> Option<MeshCounts> {
+    match kind {
+        0u32 => write_box_into(a, b, c, mut verts, mut inds)
+        1u32 => write_beveled_slab_into(a, b, c, d, mut verts, mut inds)
+        2u32 => write_sphere_into(a, r_seg, s_seg, mut verts, mut inds)
+        3u32 => write_cylinder_into(a, b, c, s_seg, capped, mut verts, mut inds)
+        4u32 => write_torus_into(a, b, r_seg, s_seg, mut verts, mut inds)
+        _ => write_tube_into(pts, s_seg, capped, mut verts, mut inds)
+    }
+}
+
+test "fuzz_render3d: OrbitCamera3D inverse, ray_plane_y/ray_aabb parity, and zero-alloc mesh invariants" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+
+    // 1. Random OrbitCamera3D -> finite view/proj/view_proj and exact view * invert(view) ~= I!
+    let tx = random.int_span(-500, 500).to_f64() * 0.5
+    let ty = random.int_span(-500, 500).to_f64() * 0.5
+    let tz = random.int_span(-500, 500).to_f64() * 0.5
+    let yaw = (random.int_span(-314, 314).to_f32()) * 0.01f32
+    let pitch = (random.int_span(-140, 140).to_f32()) * 0.01f32
+    let dist = 0.5f32 + (random.uint_span(0u64, 795u64).to_f32()) * 0.1f32
+    let fov = 0.35f32 + (random.uint_span(0u64, 185u64).to_f32()) * 0.01f32
+    let aspect = 0.4f32 + (random.uint_span(0u64, 260u64).to_f32()) * 0.01f32
+
+    let cam = OrbitCamera3D.new(tx, ty, tz, yaw, pitch, dist, fov, aspect, 0.05f32, 400.0f32)
+    let view = cam.view_world()
+    let proj = cam.proj()
+    let vp = cam.view_proj_world()
+    assert_mat4_finite(view)
+    assert_mat4_finite(proj)
+    assert_mat4_finite(vp)
+
+    let .Some(inv_view) = view.invert() else { assert false; return }
+    assert_mat4_finite(inv_view)
+    assert_mat4_approx_identity(view.mul(inv_view), 2.0e-3f32)
+
+    // 2. Random rays against ray_plane_y and ray_aabb (hit containment & exact miss parity).
+    let ox = random.int_span(-200, 200).to_f32() * 0.1f32
+    let oy = random.int_span(-200, 200).to_f32() * 0.1f32
+    let oz = random.int_span(-200, 200).to_f32() * 0.1f32
+    let dx_raw = random.int_span(-100, 100).to_f32() * 0.01f32
+    let dy_raw = random.int_span(-100, 100).to_f32() * 0.01f32
+    let dz_raw = random.int_span(-100, 100).to_f32() * 0.01f32
+    let raw_d = Vec3.new(dx_raw, dy_raw, dz_raw)
+    let dir = if raw_d.len_sq() > 1.0e-4f32 { raw_d.normalize() } else { Vec3.new(0.0f32, -1.0f32, 0.0f32) }
+    let ray = Ray3 { origin: Vec3.new(ox, oy, oz), dir }
+    let plane_y = random.int_span(-150, 150).to_f32() * 0.1f32
+
+    match ray_plane_y(ray, plane_y) {
+        .Some(hit) => {
+            assert approx(hit.y, plane_y, 1.0e-4f32)
+            assert std.f32.is_finite(hit.x) && std.f32.is_finite(hit.z)
+            assert hit.sub(ray.origin).dot(ray.dir) >= -1.0e-3f32
+        }
+        .None => {
+            assert ray.dir.y.abs() < 1.0e-7f32 || ((plane_y - ray.origin.y) / ray.dir.y) < 0.0f32
+        }
+    }
+
+    let bx0 = random.int_span(-80, 80).to_f32() * 0.1f32
+    let by0 = random.int_span(-80, 80).to_f32() * 0.1f32
+    let bz0 = random.int_span(-80, 80).to_f32() * 0.1f32
+    let bw = 0.5f32 + random.uint_span(0u64, 60u64).to_f32() * 0.1f32
+    let bh = 0.5f32 + random.uint_span(0u64, 60u64).to_f32() * 0.1f32
+    let bd = 0.5f32 + random.uint_span(0u64, 60u64).to_f32() * 0.1f32
+    let min_p = Vec3.new(bx0, by0, bz0)
+    let max_p = Vec3.new(bx0 + bw, by0 + bh, bz0 + bd)
+    let center = Vec3.new(bx0 + bw * 0.5f32, by0 + bh * 0.5f32, bz0 + bd * 0.5f32)
+
+    // General ray hit-point containment check
+    if ray_aabb(ray, min_p, max_p) is .Some(t_hit) {
+        assert t_hit >= 0.0f32 && std.f32.is_finite(t_hit)
+        let hp = ray.origin.add(ray.dir.scale(t_hit))
+        assert hp.x >= min_p.x - 2.0e-3f32 && hp.x <= max_p.x + 2.0e-3f32
+        assert hp.y >= min_p.y - 2.0e-3f32 && hp.y <= max_p.y + 2.0e-3f32
+        assert hp.z >= min_p.z - 2.0e-3f32 && hp.z <= max_p.z + 2.0e-3f32
+    }
+
+    // Guaranteed hit aimed at AABB center from outside + guaranteed miss aimed strictly away!
+    let far_origin = center.add(dir.scale(bw + bh + bd + 5.0f32))
+    let aimed_in = Ray3 { origin: far_origin, dir: dir.neg() }
+    let aimed_out = Ray3 { origin: far_origin, dir }
+    let .Some(t_in) = ray_aabb(aimed_in, min_p, max_p) else { assert false; return }
+    assert t_in > 0.0f32
+    assert ray_aabb(aimed_out, min_p, max_p).is_none()
+
+    // 3. Random variable-radius 3D polylines + box/slab/sphere/cylinder under @budget(max_heap_allocs: 0)!
+    let vcap: u64 = 1024u64 * VERTEX_FLOATS
+    let icap: u64 = 4096u64
+    let verts: Vec<f32> = Vec.with_capacity<f32>(vcap)
+    for _ in 0u64..vcap { verts.push(0.0f32) }
+    let inds: Vec<u32> = Vec.with_capacity<u32>(icap)
+    for _ in 0u64..icap { inds.push(0u32) }
+
+    let pt_n = random.uint_span(2u64, 8u64)
+    let pts: Vec<f32> = Vec.with_capacity<f32>(pt_n * 4u64)
+    let px: f32 = 0.0f32
+    let py: f32 = 0.0f32
+    let pz: f32 = 0.0f32
+    for _ in 0u64..pt_n {
+        let step_x = (random.int_span(-12, 12).to_f32()) * 0.05f32
+        let step_y = 0.85f32 + (random.uint_span(0u64, 24u64).to_f32()) * 0.05f32
+        let step_z = (random.int_span(-12, 12).to_f32()) * 0.05f32
+        let rad = 0.03f32 + (random.uint_span(0u64, 18u64).to_f32()) * 0.01f32
+        px += step_x
+        py += step_y
+        pz += step_z
+        pts.push(px)
+        pts.push(py)
+        pts.push(pz)
+        pts.push(rad)
+    }
+
+    let w = 0.2f32 + random.uint_span(0u64, 80u64).to_f32() * 0.1f32
+    let h = 0.2f32 + random.uint_span(0u64, 80u64).to_f32() * 0.1f32
+    let d = 0.2f32 + random.uint_span(0u64, 80u64).to_f32() * 0.1f32
+    let bev = random.uint_span(0u64, 20u64).to_f32() * 0.01f32
+    let rings = 3u32 + random.uint_span(0u64, 5u64).to_u32()
+    let segs = 3u32 + random.uint_span(0u64, 9u64).to_u32()
+    let capped = random.uint_span(0u64, 1u64) == 1u64
+
+    let .Some(c0) = fuzz_zero_alloc_mesh_call(0u32, w, h, d, bev, rings, segs, capped, pts.view_of(), mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), c0)
+
+    let .Some(c1) = fuzz_zero_alloc_mesh_call(1u32, w, h, d, bev, rings, segs, capped, pts.view_of(), mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), c1)
+
+    let .Some(c2) = fuzz_zero_alloc_mesh_call(2u32, w, h, d, bev, rings, segs, capped, pts.view_of(), mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), c2)
+
+    let .Some(c3) = fuzz_zero_alloc_mesh_call(3u32, w, h, d, bev, rings, segs, capped, pts.view_of(), mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), c3)
+
+    let minor_r = 0.08f32 + random.uint_span(0u64, 30u64).to_f32() * 0.02f32
+    let major_r = minor_r + 0.15f32 + random.uint_span(0u64, 50u64).to_f32() * 0.05f32
+    let .Some(c4) = fuzz_zero_alloc_mesh_call(4u32, major_r, minor_r, d, bev, rings, segs, capped, pts.view_of(), mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), c4)
+
+    let .Some(c5) = fuzz_zero_alloc_mesh_call(5u32, w, h, d, bev, rings, segs, capped, pts.view_of(), mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) else { assert false; return }
+    assert_valid_mesh(verts.view_of(), inds.view_of(), c5)
+}

@@ -1,0 +1,452 @@
+namespace vein.pcb
+
+// Freestanding zero-import WebAssembly / C-ABI surface for `vein_pcb` (`vein-pcb.wasm`).
+// Zero `unsafe`, generational `std.hot` handles, caller-owned flat Float32Array readouts.
+
+/// Packed ABI version (`0x0001_0000` = v1.0).
+pub const PCB_ABI_VERSION: u32 = 0x0001_0000u32
+
+/// ABI status codes.
+pub const PCB_OK: i32 = 0i32
+pub const PCB_E_HANDLE: i32 = -1i32
+pub const PCB_E_ERROR: i32 = -2i32
+
+priv fn pcb_err_code(err: PcbError) -> i32 {
+    match err {
+        .InvalidBoardSize => -2i32
+        .InvalidComponent(_) => -3i32
+        .InvalidPin { .. } => -4i32
+        .InvalidNet(_) => -5i32
+        .InvalidTraceWidth => -6i32
+    }
+}
+
+/// Number of `f32` scalars written by `vein_pcb_read_summary`.
+pub const PCB_SUMMARY_FLOATS: u64 = 20u64
+/// Number of `f32` scalars per cell written by `vein_pcb_read_mesh`.
+pub const PCB_MESH_CELL_FLOATS: u64 = 8u64
+/// Number of `f32` scalars per trace segment written by `vein_pcb_read_traces`.
+pub const PCB_TRACE_SEG_FLOATS: u64 = 7u64
+/// Number of `f32` scalars per via written by `vein_pcb_read_vias`.
+pub const PCB_VIA_FLOATS: u64 = 5u64
+/// Number of `f32` scalars per component written by `vein_pcb_read_components`.
+pub const PCB_COMP_FLOATS: u64 = 8u64
+
+priv struct PcbBox {
+    priv board: PcbBoard
+    priv rules: DrcRules
+    priv mesh: CapacityMesh
+    priv usb_dp_net: Option<u32>
+    priv usb_dm_net: Option<u32>
+    priv copper_before_mm: f32
+    priv vias_before: u32
+    priv bends_90_before: u32
+    priv usb_skew_before_mm: f32
+    priv usb_skew_after_mm: f32
+    priv meanders_added: u32
+    priv drc_violations: u32
+    priv negotiation_iters: u32
+}
+
+/// Stub entry point for freestanding `cdylib` compilation.
+pub fn main() -> u8 {
+    0u8
+}
+
+priv fn make_pcb_box(move board: PcbBoard) -> u64 {
+    let rules = DrcRules.default()
+    let mesh = CapacityMesh.build(board, rules, 0.25f32, 0.60f32, 4u8)
+    let dp = board.find_net_by_name("USB_DP")
+    let dm = board.find_net_by_name("USB_DM")
+    let copper = total_copper_length_mm(board)
+    let vias = board.via_count()
+    let bends = count_90_deg_bends(board)
+    let drc = run_drc(board, rules).len().to_u32()
+    let skew = match (dp, dm) {
+        (.Some(p), .Some(n)) => std.f32.abs(net_copper_length_mm(board, p) - net_copper_length_mm(board, n))
+        _ => 0.0f32
+    }
+    let boxed = PcbBox {
+        board
+        rules
+        mesh
+        usb_dp_net: dp
+        usb_dm_net: dm
+        copper_before_mm: copper
+        vias_before: vias
+        bends_90_before: bends
+        usb_skew_before_mm: skew
+        usb_skew_after_mm: skew
+        meanders_added: 0u32
+        drc_violations: drc
+        negotiation_iters: 0u32
+    }
+    match std.hot.try_box_new(move boxed) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+/// Create a live boxed ESP32-S3 USB-C DevKit board handle (`0` on error).
+pub fn pcb_create_esp32() -> u64 {
+    match (try esp32_s3_usb_devkit()) {
+        .Ok(board) => make_pcb_box(move board)
+        .Err(err) => {
+            let _code = pcb_err_code(err)
+            0u64
+        }
+    }
+}
+
+/// Create a live boxed Vein Life DevBoard handle (`0` on error).
+pub fn pcb_create_life() -> u64 {
+    match (try vein_life_devboard()) {
+        .Ok(board) => make_pcb_box(move board)
+        .Err(err) => {
+            let _code = pcb_err_code(err)
+            0u64
+        }
+    }
+}
+
+/// Create a live boxed custom empty PCB board handle (`w_mm x h_mm`, returns `0` on invalid size).
+pub fn pcb_create_custom(w_mm: f32, h_mm: f32) -> u64 {
+    match (try PcbBoard.new(w_mm, h_mm)) {
+        .Ok(board) => make_pcb_box(move board)
+        .Err(err) => {
+            let _code = pcb_err_code(err)
+            0u64
+        }
+    }
+}
+
+/// Place a component by `FootprintKind.tag()` (`1..=12`) on `handle`; returns component index or `< 0`.
+pub fn pcb_add_component(handle: u64, kind_tag: u32, x_mm: f32, y_mm: f32, rot_deg: f32) -> i32 {
+    if !std.f32.is_finite(x_mm) || !std.f32.is_finite(y_mm) || !std.f32.is_finite(rot_deg) {
+        return PCB_E_ERROR
+    }
+    let kind = match FootprintKind.from_tag(kind_tag) {
+        .Some(k) => k
+        .None => return PCB_E_ERROR
+    }
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        let idx = b.board.add_component(kind, x_mm, y_mm, rot_deg, "U", "VAL")
+        idx.to_i32()
+    } ?? PCB_E_HANDLE
+}
+
+/// Move and rotate an existing component on `handle`; returns `PCB_OK` or `< 0`.
+pub fn pcb_move_component(handle: u64, comp_idx: u32, x_mm: f32, y_mm: f32, rot_deg: f32) -> i32 {
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        match (try b.board.move_component(comp_idx, x_mm, y_mm, rot_deg)) {
+            .Ok(_) => PCB_OK
+            .Err(err) => pcb_err_code(err)
+        }
+    } ?? PCB_E_HANDLE
+}
+
+/// Add a new empty net on `handle` (`kind_flag`: `1` = USB_DP, `2` = USB_DM, else general); returns net index or `< 0`.
+pub fn pcb_add_net(handle: u64, kind_flag: i32) -> i32 {
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        let name = if kind_flag == 1i32 { "USB_DP" } else if kind_flag == 2i32 { "USB_DM" } else { "NET" }
+        let empty: [NetPin; 0] = []
+        match (try b.board.add_net(name, empty)) {
+            .Ok(idx) => {
+                if kind_flag == 1i32 { b.usb_dp_net = .Some(idx) }
+                else if kind_flag == 2i32 { b.usb_dm_net = .Some(idx) }
+                idx.to_i32()
+            }
+            .Err(err) => pcb_err_code(err)
+        }
+    } ?? PCB_E_HANDLE
+}
+
+/// Connect `(comp_idx, pin_num)` to `net_idx` on `handle`; returns `PCB_OK` or `< 0`.
+pub fn pcb_connect_pin(handle: u64, net_idx: u32, comp_idx: u32, pin_num: u32) -> i32 {
+    if pin_num == 0u32 || pin_num > 65535u32 { return PCB_E_ERROR }
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        let pin = NetPin { comp_idx, pin_num: pin_num.to_u16() }
+        match (try b.board.connect_pin_to_net(net_idx, pin)) {
+            .Ok(_) => PCB_OK
+            .Err(err) => pcb_err_code(err)
+        }
+    } ?? PCB_E_HANDLE
+}
+
+/// Destroy a boxed PCB handle.
+pub fn pcb_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<PcbBox>(handle) { PCB_OK } else { PCB_E_HANDLE }
+}
+
+/// Run 2-layer Capacity-Mesh autorouting on `handle` at adaptive `depth` (`1..=5`).
+pub fn pcb_autoroute(handle: u64, depth: i32) -> i32 {
+    let d: u8 = if depth < 1i32 { 1u8 } else if depth > 5i32 { 5u8 } else { depth.to_u8() }
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        let cfg = AutorouteConfig.default()
+        cfg.capacity_depth = d
+        let res = match (try autoroute_capacity_mesh(mut b.board, b.rules, cfg)) {
+            .Ok(v) => v
+            .Err(err) => return pcb_err_code(err)
+        }
+        b.mesh = move res.0
+        let rep = res.1
+        b.copper_before_mm = rep.copper_length_mm
+        b.vias_before = rep.via_count
+        b.bends_90_before = rep.bend_90_count
+        b.drc_violations = rep.drc_violations
+        b.negotiation_iters = rep.negotiation_iters
+        b.meanders_added = 0u32
+        let skew = match (b.usb_dp_net, b.usb_dm_net) {
+            (.Some(p), .Some(n)) => std.f32.abs(net_copper_length_mm(b.board, p) - net_copper_length_mm(b.board, n))
+            _ => 0.0f32
+        }
+        b.usb_skew_before_mm = skew
+        b.usb_skew_after_mm = skew
+        PCB_OK
+    } ?? PCB_E_HANDLE
+}
+
+/// Run DRC-guarded trace optimization (jog cleanup, 90->45 miters, single-layer via minimization).
+pub fn pcb_optimize(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        let rep = match (try optimize_pcb_traces(mut b.board, b.rules)) {
+            .Ok(v) => v
+            .Err(err) => return pcb_err_code(err)
+        }
+        b.copper_before_mm = rep.copper_before_mm
+        b.vias_before = rep.vias_before
+        b.bends_90_before = rep.bends_90_before
+        b.drc_violations = rep.drc_violations
+        let skew = match (b.usb_dp_net, b.usb_dm_net) {
+            (.Some(p), .Some(n)) => std.f32.abs(net_copper_length_mm(b.board, p) - net_copper_length_mm(b.board, n))
+            _ => 0.0f32
+        }
+        b.usb_skew_before_mm = skew
+        b.usb_skew_after_mm = skew
+        PCB_OK
+    } ?? PCB_E_HANDLE
+}
+
+/// Run USB `D+` / `D-` differential-pair serpentine/trombone length matching (`< 0.1 mm` skew).
+pub fn pcb_match_usb(handle: u64) -> i32 {
+    std.hot.try_with_box_mut<PcbBox, i32>(handle) { mut b =>
+        let (np, nn) = match (b.usb_dp_net, b.usb_dm_net) {
+            (.Some(p), .Some(n)) => (p, n)
+            _ => {
+                // Fallback for boards without USB_DP/USB_DM (e.g. crystal diff pair on Life DevBoard).
+                if b.board.net_count() >= 4u32 { (2u32, 3u32) } else { return PCB_OK }
+            }
+        }
+        let rep = match (try match_diff_pair_length(mut b.board, np, nn, b.rules)) {
+            .Ok(v) => v
+            .Err(err) => return pcb_err_code(err)
+        }
+        b.usb_skew_before_mm = rep.skew_before_mm
+        b.usb_skew_after_mm = rep.skew_after_mm
+        b.meanders_added = rep.meanders_added
+        b.drc_violations = rep.drc_violations
+        PCB_OK
+    } ?? PCB_E_HANDLE
+}
+
+/// Write 20 summary `f32` metrics into `out`; returns `20` on success or negative error.
+/// Layout:
+///  [0] board_w_mm       [1] board_h_mm        [2] component_count  [3] net_count
+///  [4] trace_count      [5] via_count         [6] mesh_cell_count  [7] mesh_edge_count
+///  [8] copper_now_mm    [9] copper_before_mm  [10] vias_before     [11] bends_90_now
+///  [12] bends_90_before [13] drc_violations   [14] usb_skew_before [15] usb_skew_after
+///  [16] meanders_added  [17] negotiation_iters [18] trace_seg_count [19] abi_version_f32
+pub fn pcb_read_summary(handle: u64, mut out: [f32]) -> i32 {
+    if out.len() < PCB_SUMMARY_FLOATS { return PCB_E_ERROR }
+    std.hot.try_with_box<PcbBox, i32>(handle) { b =>
+        let segs: u32 = 0u32
+        let traces = b.board.traces_view()
+        for i in 0..traces.len() {
+            let n = b.board.trace_xs(traces[i]).len()
+            if n >= 2 { segs += (n - 1).to_u32() }
+        }
+        out[0] = b.board.board_w_mm
+        out[1] = b.board.board_h_mm
+        out[2] = b.board.component_count().to_f32()
+        out[3] = b.board.net_count().to_f32()
+        out[4] = b.board.trace_count().to_f32()
+        out[5] = b.board.via_count().to_f32()
+        out[6] = b.mesh.cells.len().to_f32()
+        out[7] = b.mesh.edges.len().to_f32()
+        out[8] = total_copper_length_mm(b.board)
+        out[9] = b.copper_before_mm
+        out[10] = b.vias_before.to_f32()
+        out[11] = count_90_deg_bends(b.board).to_f32()
+        out[12] = b.bends_90_before.to_f32()
+        out[13] = b.drc_violations.to_f32()
+        out[14] = b.usb_skew_before_mm
+        out[15] = b.usb_skew_after_mm
+        out[16] = b.meanders_added.to_f32()
+        out[17] = b.negotiation_iters.to_f32()
+        out[18] = segs.to_f32()
+        out[19] = PCB_ABI_VERSION.to_f32()
+        PCB_SUMMARY_FLOATS.to_i32()
+    } ?? PCB_E_HANDLE
+}
+
+/// Write `8` floats per `CapacityCell` into `out`:
+/// `[x0, y0, x1, y1, wire_cap_total, demand_total, via_cap, obstacle_mask]`.
+/// Returns number of cells written.
+pub fn pcb_read_mesh(handle: u64, mut out: [f32]) -> i32 {
+    std.hot.try_with_box<PcbBox, i32>(handle) { b =>
+        let max_cells = out.len() / PCB_MESH_CELL_FLOATS
+        let n = if b.mesh.cells.len() < max_cells { b.mesh.cells.len() } else { max_cells }
+        for i in 0..n {
+            let c = b.mesh.cells[i]
+            let base = i * PCB_MESH_CELL_FLOATS
+            out[base] = c.x0
+            out[base + 1] = c.y0
+            out[base + 2] = c.x1
+            out[base + 3] = c.y1
+            out[base + 4] = (c.wire_cap_f + c.wire_cap_b).to_f32()
+            out[base + 5] = (c.demand_f + c.demand_b).to_f32()
+            out[base + 6] = c.via_cap.to_f32()
+            out[base + 7] = c.obstacle_mask.to_f32()
+        }
+        n.to_i32()
+    } ?? PCB_E_HANDLE
+}
+
+/// Write `7` floats per copper trace segment into `out`:
+/// `[net_idx, layer_id (0=F.Cu, 1=B.Cu), width_mm, x0, y0, x1, y1]`.
+/// Returns number of segments written.
+pub fn pcb_read_traces(handle: u64, mut out: [f32]) -> i32 {
+    std.hot.try_with_box<PcbBox, i32>(handle) { b =>
+        let max_segs = out.len() / PCB_TRACE_SEG_FLOATS
+        let written: u64 = 0u64
+        let traces = b.board.traces_view()
+        for ti in 0..traces.len() {
+            let tr = traces[ti]
+            let layer_f = if tr.layer is .BackCu { 1.0f32 } else { 0.0f32 }
+            let xs = b.board.trace_xs(tr)
+            let ys = b.board.trace_ys(tr)
+            for k in 1..xs.len() {
+                if written >= max_segs { break }
+                let base = written * PCB_TRACE_SEG_FLOATS
+                out[base] = tr.net_idx.to_f32()
+                out[base + 1] = layer_f
+                out[base + 2] = tr.width_mm
+                out[base + 3] = xs[k - 1]
+                out[base + 4] = ys[k - 1]
+                out[base + 5] = xs[k]
+                out[base + 6] = ys[k]
+                written += 1u64
+            }
+        }
+        written.to_i32()
+    } ?? PCB_E_HANDLE
+}
+
+/// Write `5` floats per via into `out`: `[net_idx, x_mm, y_mm, drill_mm, pad_mm]`.
+/// Returns number of vias written.
+pub fn pcb_read_vias(handle: u64, mut out: [f32]) -> i32 {
+    std.hot.try_with_box<PcbBox, i32>(handle) { b =>
+        let max_vias = out.len() / PCB_VIA_FLOATS
+        let vias = b.board.vias_view()
+        let n = if vias.len() < max_vias { vias.len() } else { max_vias }
+        for i in 0..n {
+            let v = vias[i]
+            let base = i * PCB_VIA_FLOATS
+            out[base] = v.net_idx.to_f32()
+            out[base + 1] = v.x_mm
+            out[base + 2] = v.y_mm
+            out[base + 3] = v.drill_mm
+            out[base + 4] = v.pad_mm
+        }
+        n.to_i32()
+    } ?? PCB_E_HANDLE
+}
+
+/// Write `8` floats per placed component into `out`:
+/// `[comp_idx, footprint_tag, x_mm, y_mm, rot_deg, body_w_mm, body_h_mm, body_z_mm]`.
+pub fn pcb_read_components(handle: u64, mut out: [f32]) -> i32 {
+    std.hot.try_with_box<PcbBox, i32>(handle) { b =>
+        let max_c = out.len() / PCB_COMP_FLOATS
+        let parts = b.board.project_3d_parts()
+        let n = if parts.len() < max_c { parts.len() } else { max_c }
+        for i in 0..n {
+            let p = parts[i]
+            let base = i * PCB_COMP_FLOATS
+            out[base] = p.comp_idx.to_f32()
+            out[base + 1] = p.footprint_tag.to_f32()
+            out[base + 2] = p.x_mm
+            out[base + 3] = p.y_mm
+            out[base + 4] = p.rot_deg
+            out[base + 5] = p.body_w_mm
+            out[base + 6] = p.body_h_mm
+            out[base + 7] = p.body_z_mm
+        }
+        n.to_i32()
+    } ?? PCB_E_HANDLE
+}
+
+// ============================================================================
+// Freestanding WASM / C-ABI Exports (`vein_pcb_*`)
+// ============================================================================
+
+@export("vein_pcb_abi_version")
+pub fn vein_pcb_abi_version() -> u32 { PCB_ABI_VERSION }
+
+@export("vein_pcb_create_esp32")
+pub fn vein_pcb_create_esp32() -> u64 { pcb_create_esp32() }
+
+@export("vein_pcb_create_life")
+pub fn vein_pcb_create_life() -> u64 { pcb_create_life() }
+
+@export("vein_pcb_create_custom")
+pub fn vein_pcb_create_custom(w_mm: f32, h_mm: f32) -> u64 { pcb_create_custom(w_mm, h_mm) }
+
+@export("vein_pcb_add_component")
+pub fn vein_pcb_add_component(handle: u64, kind_tag: u32, x_mm: f32, y_mm: f32, rot_deg: f32) -> i32 {
+    pcb_add_component(handle, kind_tag, x_mm, y_mm, rot_deg)
+}
+
+@export("vein_pcb_move_component")
+pub fn vein_pcb_move_component(handle: u64, comp_idx: u32, x_mm: f32, y_mm: f32, rot_deg: f32) -> i32 {
+    pcb_move_component(handle, comp_idx, x_mm, y_mm, rot_deg)
+}
+
+@export("vein_pcb_add_net")
+pub fn vein_pcb_add_net(handle: u64, kind_flag: i32) -> i32 { pcb_add_net(handle, kind_flag) }
+
+@export("vein_pcb_connect_pin")
+pub fn vein_pcb_connect_pin(handle: u64, net_idx: u32, comp_idx: u32, pin_num: u32) -> i32 {
+    pcb_connect_pin(handle, net_idx, comp_idx, pin_num)
+}
+
+@export("vein_pcb_destroy")
+pub fn vein_pcb_destroy(handle: u64) -> i32 { pcb_destroy(handle) }
+
+@export("vein_pcb_autoroute")
+pub fn vein_pcb_autoroute(handle: u64, depth: i32) -> i32 { pcb_autoroute(handle, depth) }
+
+@export("vein_pcb_optimize")
+pub fn vein_pcb_optimize(handle: u64) -> i32 { pcb_optimize(handle) }
+
+@export("vein_pcb_match_usb")
+pub fn vein_pcb_match_usb(handle: u64) -> i32 { pcb_match_usb(handle) }
+
+/// Wire signature: `(handle: bigint, outPtr: i32, outLen: i32) -> i32`.
+@export("vein_pcb_read_summary")
+pub fn vein_pcb_read_summary(handle: u64, mut out: [f32]) -> i32 { pcb_read_summary(handle, mut out) }
+
+/// Wire signature: `(handle: bigint, outPtr: i32, outLen: i32) -> i32`.
+@export("vein_pcb_read_mesh")
+pub fn vein_pcb_read_mesh(handle: u64, mut out: [f32]) -> i32 { pcb_read_mesh(handle, mut out) }
+
+/// Wire signature: `(handle: bigint, outPtr: i32, outLen: i32) -> i32`.
+@export("vein_pcb_read_traces")
+pub fn vein_pcb_read_traces(handle: u64, mut out: [f32]) -> i32 { pcb_read_traces(handle, mut out) }
+
+/// Wire signature: `(handle: bigint, outPtr: i32, outLen: i32) -> i32`.
+@export("vein_pcb_read_vias")
+pub fn vein_pcb_read_vias(handle: u64, mut out: [f32]) -> i32 { pcb_read_vias(handle, mut out) }
+
+/// Wire signature: `(handle: bigint, outPtr: i32, outLen: i32) -> i32`.
+@export("vein_pcb_read_components")
+pub fn vein_pcb_read_components(handle: u64, mut out: [f32]) -> i32 { pcb_read_components(handle, mut out) }

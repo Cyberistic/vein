@@ -1,0 +1,388 @@
+namespace vein.mcp
+
+// Failure-first, E2E workflow, and hostile-input fuzz tests for vein_mcp.
+
+priv fn assert_valid_jsonrpc_envelope(resp: str) {
+    let bytes = std.bytes.of_str(resp)
+    let ok = try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let ver = c.opt_str("jsonrpc")?
+        let has_res = c.get_field("result")?.is_some()
+        let has_err = c.get_field("error")?.is_some()
+        ver == .Some("2.0") && (has_res != has_err)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+priv fn rpc_err_code(resp: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(resp)
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        match c.get_field("error")? {
+            .Some(e) => e.opt_i64("code")?,
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+test "rpc rejects malformed JSON, invalid requests, unknown methods, and unknown tools fail-closed" {
+    let ws = McpWorkspace.new()
+
+    // 1. Malformed / truncated / empty / trailing garbage -> -32700 Parse error.
+    let bad_inputs: [str; 5] = ["", "{bad", "{\"jsonrpc\":\"2.0\"", "{}{}", "not json"]
+    for bad in bad_inputs {
+        let r = handle_jsonrpc(mut ws, bad)
+        assert_valid_jsonrpc_envelope(r)
+        assert rpc_err_code(r) == .Some(-32700i64)
+    }
+
+    // 2. Top-level array / wrong jsonrpc version / missing method -> -32600 Invalid Request.
+    let r_arr = handle_jsonrpc(mut ws, "[1,2,3]")
+    assert rpc_err_code(r_arr) == .Some(-32600i64)
+    let r_ver = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"tools/list\"}")
+    assert rpc_err_code(r_ver) == .Some(-32600i64)
+    let r_nom = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":2}")
+    assert rpc_err_code(r_nom) == .Some(-32600i64)
+
+    // 3. Unknown method -> -32601 Method not found.
+    let r_meth = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"bogus/method\"}")
+    assert rpc_err_code(r_meth) == .Some(-32601i64)
+
+    // 4. Unknown tool name -> -32602 Invalid params (never one tool per node kind!).
+    let r_tool = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"create_and_gate\",\"arguments\":{}}}")
+    assert rpc_err_code(r_tool) == .Some(-32602i64)
+    assert ws.revision() == 0u64
+}
+
+test "tools/list exposes exactly 10 fixed domain-agnostic stateless tools deterministically" {
+    let ws = McpWorkspace.new()
+    let r1 = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\"}")
+    assert_valid_jsonrpc_envelope(r1)
+    assert r1.contains("2026-07-28")
+
+    let l1 = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}")
+    let l2 = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}")
+    assert l1 == l2
+    assert_valid_jsonrpc_envelope(l1)
+
+    let bytes = std.bytes.of_str(l1)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let res = c.field("result")?
+    let tools = res.field("tools")?
+    let count: u64 = 0u64
+    let seen: Vec<str> = []
+    while true {
+        let .Some(item) = tools.next_elem()? else { break }
+        let name = item.field("name")?.as_str()?
+        assert ToolName.from_str(name).is_some()
+        seen.push(name)
+        count += 1u64
+    }
+    assert count == 10u64
+    assert all_tool_names().len() == 10u64
+}
+
+test "graph_patch dry_run leaves workspace byte-identical and invalid batch rolls back atomically" {
+    let ws = McpWorkspace.new()
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_import_vn\",\"arguments\":{\"text\":\"node a: gate.and @(0,0)\\nnode b: gate.or @(120,0)\\nwire a.out -> b.in\\n\"}}}"
+    let r_imp = handle_jsonrpc(mut ws, init_req)
+    assert_valid_jsonrpc_envelope(r_imp)
+    assert ws.revision() == 1u64
+    let before_vn = ws.canonical_vn()
+
+    // 1. Valid multi-op patch with dry_run=true -> succeeds, reports preview, leaves workspace byte-identical!
+    let dry_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"dry_run\":true,\"ops\":[{\"op\":\"add_node\",\"id\":\"c\",\"kind\":\"gate.xor\",\"x\":240,\"y\":0},{\"op\":\"add_wire\",\"src_node\":\"b\",\"src_port\":\"out\",\"dst_node\":\"c\",\"dst_port\":\"in\"}]}}}"
+    let r_dry = handle_jsonrpc(mut ws, dry_req)
+    assert_valid_jsonrpc_envelope(r_dry)
+    assert r_dry.contains("\"dry_run\":true")
+    assert r_dry.contains("\"nodes\":3")
+    assert ws.revision() == 1u64
+    assert ws.canonical_vn() == before_vn
+
+    // 2. Atomic rollback: op 0 adds node 'd', op 1 adds wire to nonexistent 'ghost' -> MUST roll back 'd'!
+    let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"dry_run\":false,\"ops\":[{\"op\":\"add_node\",\"id\":\"d\",\"kind\":\"gate.not\",\"x\":300,\"y\":50},{\"op\":\"add_wire\",\"src_node\":\"d\",\"src_port\":\"out\",\"dst_node\":\"ghost\",\"dst_port\":\"in\"}]}}}"
+    let r_bad = handle_jsonrpc(mut ws, bad_req)
+    assert_valid_jsonrpc_envelope(r_bad)
+    assert r_bad.contains("\"isError\":true")
+    assert r_bad.contains("DANGLING_WIRE")
+    assert ws.revision() == 1u64
+    assert ws.canonical_vn() == before_vn
+}
+
+test "graph_inspect enforces viewport bounds and strict max_items cap" {
+    let ws = McpWorkspace.new()
+    // Build a 100-node grid in .vn text.
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..100u64 {
+        let x = (i % 10u64) * 200u64
+        let y = (i / 10u64) * 100u64
+        buf.push_str("node n${i}: cell.logic @(${x},${y})\n")
+    }
+    let vn = buf.to_str()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", 1u64)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", "graph_import_vn")
+    w.key("arguments")
+    w.begin_object()
+    w.field_str("text", vn)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let _imp = handle_jsonrpc(mut ws, w.finish())
+    assert ws.doc.nodes.len() == 100u64
+
+    // Cap to max_items=12 -> MUST return exactly 12 nodes with truncated=true!
+    let r_cap = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_inspect\",\"arguments\":{\"max_items\":12}}}")
+    let bc = std.bytes.of_str(r_cap)
+    let sc = std.json.Cursor.new(bc.view_of()).field("result")?.field("structuredContent")?
+    assert sc.field("total_nodes")?.as_u64()? == 100u64
+    assert sc.field("returned_nodes")?.as_u64()? == 12u64
+    assert sc.field("truncated")?.as_bool()?
+
+    // Viewport query covering only x=[0..250], y=[0..150] -> small subset, not truncated.
+    let r_vp = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_inspect\",\"arguments\":{\"min_x\":0,\"min_y\":0,\"max_x\":250,\"max_y\":150,\"max_items\":50}}}")
+    let bv = std.bytes.of_str(r_vp)
+    let sv = std.json.Cursor.new(bv.view_of()).field("result")?.field("structuredContent")?
+    let vis = sv.field("visible_nodes")?.as_u64()?
+    assert vis > 0u64 && vis <= 6u64
+    assert !sv.field("truncated")?.as_bool()?
+}
+
+test "full E2E agent workflow across all 10 MCP tools" {
+    let ws = McpWorkspace.new()
+
+    // 1. graph_import_vn
+    let r_imp = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_import_vn\",\"arguments\":{\"text\":\"node src: clk @(0,0)\\nnode mid: alu @(0,0)\\nnode dst: reg @(0,0)\\nwire src.q -> mid.a\\nwire mid.y -> dst.d\\n\"}}}")
+    assert r_imp.contains("\"isError\":false")
+    let snap_before = ws.canonical_vn()
+
+    // 2. graph_patch (commit: add node + wire + set prop)
+    let r_pat = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"ops\":[{\"op\":\"add_node\",\"id\":\"tap\",\"kind\":\"probe\",\"x\":0,\"y\":0,\"shape\":\"pill\"},{\"op\":\"add_wire\",\"src_node\":\"mid\",\"src_port\":\"y\",\"dst_node\":\"tap\",\"dst_port\":\"in\"},{\"op\":\"set_prop\",\"id\":\"tap\",\"key\":\"label\",\"value\":\"probe0\"}]}}}")
+    assert r_pat.contains("\"isError\":false")
+    assert ws.doc.nodes.len() == 4u64
+    assert ws.doc.wires.len() == 3u64
+
+    // 3. graph_layout (layered)
+    let r_lay = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_layout\",\"arguments\":{\"algorithm\":\"layered\"}}}")
+    assert r_lay.contains("\"isError\":false")
+    // Layer ordering placed src above mid above dst!
+    assert ws.doc.nodes[0].y < ws.doc.nodes[1].y
+    assert ws.doc.nodes[1].y < ws.doc.nodes[2].y
+
+    // 4. graph_validate (check_acyclic=true -> valid, no cycle)
+    let r_val = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_validate\",\"arguments\":{\"check_acyclic\":true}}}")
+    let bval = std.bytes.of_str(r_val)
+    let sval = std.json.Cursor.new(bval.view_of()).field("result")?.field("structuredContent")?
+    assert sval.field("valid")?.as_bool()?
+    assert !sval.field("has_cycle")?.as_bool()?
+
+    // 5. graph_query_neighbors (CSR 1-hop vs 2-hop from src)
+    let r_n1 = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_query_neighbors\",\"arguments\":{\"node_id\":\"src\",\"max_hops\":1}}}")
+    let bn1 = std.bytes.of_str(r_n1)
+    let sn1 = std.json.Cursor.new(bn1.view_of()).field("result")?.field("structuredContent")?
+    assert sn1.field("returned")?.as_u64()? == 1u64
+
+    let r_n2 = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_query_neighbors\",\"arguments\":{\"node_id\":\"src\",\"max_hops\":2}}}")
+    let bn2 = std.bytes.of_str(r_n2)
+    let sn2 = std.json.Cursor.new(bn2.view_of()).field("result")?.field("structuredContent")?
+    assert sn2.field("returned")?.as_u64()? == 3u64
+
+    // 6. graph_route (strict Manhattan around explicit obstacle + BlockedStart error)
+    let r_rt = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_route\",\"arguments\":{\"use_graph_obstacles\":false,\"src\":{\"x\":0,\"y\":50,\"side\":\"east\"},\"dst\":{\"x\":200,\"y\":50,\"side\":\"west\"},\"obstacles\":[{\"min_x\":60,\"min_y\":10,\"max_x\":140,\"max_y\":90}]}}}")
+    assert r_rt.contains("\"isError\":false")
+    assert r_rt.contains("\"segment_count\":")
+
+    let r_blk = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_route\",\"arguments\":{\"use_graph_obstacles\":false,\"src\":{\"x\":100,\"y\":50,\"side\":\"east\"},\"dst\":{\"x\":200,\"y\":50,\"side\":\"west\"},\"obstacles\":[{\"min_x\":60,\"min_y\":10,\"max_x\":140,\"max_y\":90}]}}}")
+    assert r_blk.contains("\"isError\":true")
+    assert r_blk.contains("BlockedStart")
+
+    // 7. graph_drc (built-in esp32_s3_devkit -> clean; plus attached violating workspace board -> reports CourtyardOverlap!)
+    let r_drc = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_drc\",\"arguments\":{\"board\":\"esp32_s3_devkit\"}}}")
+    let bdrc = std.bytes.of_str(r_drc)
+    let sdrc = std.json.Cursor.new(bdrc.view_of()).field("result")?.field("structuredContent")?
+    assert sdrc.field("clean")?.as_bool()?
+    assert sdrc.field("violation_count")?.as_u64()? == 0u64
+
+    let bad_pcb = vein.pcb.PcbBoard.new(40.0f32, 40.0f32)?
+    let _c0 = bad_pcb.add_component(.Smd0603Resistor, 20.0f32, 20.0f32, 0.0f32, "R1", "10k")
+    let _c1 = bad_pcb.add_component(.Smd0603Resistor, 20.2f32, 20.0f32, 0.0f32, "R2", "10k")
+    ws.attach_pcb(move bad_pcb)
+    let r_drc_bad = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_drc\",\"arguments\":{\"board\":\"workspace\"}}}")
+    let bdrc2 = std.bytes.of_str(r_drc_bad)
+    let sdrc2 = std.json.Cursor.new(bdrc2.view_of()).field("result")?.field("structuredContent")?
+    assert !sdrc2.field("clean")?.as_bool()?
+    assert sdrc2.field("violation_count")?.as_u64()? >= 1u64
+    assert r_drc_bad.contains("CourtyardOverlap")
+
+    // 8. graph_export_vn + 9. graph_diff_vn
+    let r_exp = handle_jsonrpc(mut ws, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_export_vn\",\"arguments\":{\"canonical\":true}}}")
+    let bexp = std.bytes.of_str(r_exp)
+    let exported_vn = std.json.Cursor.new(bexp.view_of()).field("result")?.field("structuredContent")?.field("text")?.as_str()?
+
+    let dw = std.json.Writer.new()
+    dw.begin_object()
+    dw.field_str("jsonrpc", "2.0")
+    dw.field_u64("id", 11u64)
+    dw.field_str("method", "tools/call")
+    dw.key("params")
+    dw.begin_object()
+    dw.field_str("name", "graph_diff_vn")
+    dw.key("arguments")
+    dw.begin_object()
+    dw.field_str("before_vn", snap_before)
+    dw.field_str("after_vn", exported_vn)
+    dw.end_object()
+    dw.end_object()
+    dw.end_object()
+    let r_diff = handle_jsonrpc(mut ws, dw.finish())
+    let bdiff = std.bytes.of_str(r_diff)
+    let sdiff = std.json.Cursor.new(bdiff.view_of()).field("result")?.field("structuredContent")?
+    assert !sdiff.field("identical")?.as_bool()?
+    assert r_diff.contains("\"tap\"")
+}
+
+test "fuzz hostile JSON-RPC byte inputs never trap and always return valid JSON-RPC 2.0" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ws = McpWorkspace.new()
+    let alphabet: [u8; 28] = [
+        '{', '}', '[', ']', ':', ',', '"', '\\', ' ', '\n',
+        '0', '1', '-', 't', 'f', 'n', 'a', 'z', 'i', 'd',
+        'm', 'p', '2', '.', 'u', '/', '_', '9',
+    ]
+
+    // 1. Completely arbitrary byte strings over JSON-relevant grammar characters.
+    let len = random.uint_span(0, 96)
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        b.push_byte(alphabet[random.pick(28u64)])
+    }
+    let raw = b.to_str()?
+    let r1 = handle_jsonrpc(mut ws, raw)
+    assert_valid_jsonrpc_envelope(r1)
+
+    // 2. Valid JSON-RPC shell with random tool name & hostile argument types.
+    let tools = all_tool_names()
+    let tname = tools[random.pick(tools.len())].as_str()
+    let hostile_args: [str; 6] = [
+        "null",
+        "123",
+        "\"oops\"",
+        "{\"ops\":\"not_array\",\"max_items\":999999,\"text\":\"node ???\",\"after_vn\":\"bad\"}",
+        "{\"src\":{\"x\":\"bad\"},\"dst\":{},\"board\":\"unknown\",\"algorithm\":\"bogus\"}",
+        "{\"node_id\":\"missing\",\"max_hops\":0,\"max_nodes\":0,\"dry_run\":true,\"ops\":[{\"op\":\"unknown\"}]}",
+    ]
+    let arg_raw = hostile_args[random.pick(6u64)]
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"${tname}\",\"arguments\":${arg_raw}}}"
+    let r2 = handle_jsonrpc(mut ws, req)
+    assert_valid_jsonrpc_envelope(r2)
+}
+
+test "fuzz patch atomicity dry_run invariance and vn diff soundness" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ws = McpWorkspace.new()
+    let n = random.uint_span(2, 8)
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..n {
+        let x = random.int_span(-100i64, 100i64)
+        let y = random.int_span(-100i64, 100i64)
+        buf.push_str("node n${i}: gate.and @(${x},${y})\n")
+    }
+    let vn = buf.to_str()?
+    let iw = std.json.Writer.new()
+    iw.begin_object()
+    iw.field_str("jsonrpc", "2.0")
+    iw.field_u64("id", 1u64)
+    iw.field_str("method", "tools/call")
+    iw.key("params")
+    iw.begin_object()
+    iw.field_str("name", "graph_import_vn")
+    iw.key("arguments")
+    iw.begin_object()
+    iw.field_str("text", vn)
+    iw.end_object()
+    iw.end_object()
+    iw.end_object()
+    let _r = handle_jsonrpc(mut ws, iw.finish())
+    let snap0 = ws.canonical_vn()
+    let rev0 = ws.revision()
+
+    // Dry-run patch with random move + add_node must NEVER mutate workspace.
+    let nx = random.int_span(-200i64, 200i64)
+    let ny = random.int_span(-200i64, 200i64)
+    let dry_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"dry_run\":true,\"ops\":[{\"op\":\"move_node\",\"id\":\"n0\",\"x\":${nx},\"y\":${ny}},{\"op\":\"add_node\",\"id\":\"extra\",\"kind\":\"gate.or\",\"x\":10,\"y\":20}]}}}"
+    let _rd = handle_jsonrpc(mut ws, dry_req)
+    assert ws.revision() == rev0
+    assert ws.canonical_vn() == snap0
+
+    // Self-diff of identical snapshot MUST report identical=true.
+    let dw = std.json.Writer.new()
+    dw.begin_object()
+    dw.field_str("jsonrpc", "2.0")
+    dw.field_u64("id", 3u64)
+    dw.field_str("method", "tools/call")
+    dw.key("params")
+    dw.begin_object()
+    dw.field_str("name", "graph_diff_vn")
+    dw.key("arguments")
+    dw.begin_object()
+    dw.field_str("before_vn", snap0)
+    dw.field_str("after_vn", snap0)
+    dw.end_object()
+    dw.end_object()
+    dw.end_object()
+    let r_self = handle_jsonrpc(mut ws, dw.finish())
+    let bs = std.bytes.of_str(r_self)
+    let ss = std.json.Cursor.new(bs.view_of()).field("result")?.field("structuredContent")?
+    assert ss.field("identical")?.as_bool()?
+}
+
+test "mcp rejects .vn identifier injection, preserves rpc id on -32602, and diffs nodes in O(N)" {
+    let ws = McpWorkspace.new()
+    let imp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_import_vn\",\"arguments\":{\"text\":\"node a: gate.and @(0,0)\\nnode b: gate.or @(100,0)\\n\"}}}"
+    let _r0 = handle_jsonrpc(mut ws, imp)
+    let snap0 = ws.canonical_vn()
+
+    // 1. Injection payloads in id, kind, key, port, and net are rejected fail-closed!
+    let inj_id = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"ops\":[{\"op\":\"add_node\",\"id\":\"evil\\nnode z: x @(0,0)\",\"kind\":\"gate.and\"}]}}}"
+    assert handle_jsonrpc(mut ws, inj_id).contains("INVALID_IDENT")
+    let inj_kind = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"ops\":[{\"op\":\"add_node\",\"id\":\"c\",\"kind\":\"gate:and @(0,0)\"}]}}}"
+    assert handle_jsonrpc(mut ws, inj_kind).contains("INVALID_IDENT")
+    let inj_key = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"ops\":[{\"op\":\"set_prop\",\"id\":\"a\",\"key\":\"k=1 }\",\"value\":\"v\"}]}}}"
+    assert handle_jsonrpc(mut ws, inj_key).contains("INVALID_IDENT")
+    let inj_port = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"ops\":[{\"op\":\"add_wire\",\"src_node\":\"a\",\"src_port\":\"out -> b.in\",\"dst_node\":\"b\",\"dst_port\":\"in\"}]}}}"
+    assert handle_jsonrpc(mut ws, inj_port).contains("INVALID_IDENT")
+    let inj_net = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"ops\":[{\"op\":\"add_wire\",\"src_node\":\"a\",\"src_port\":\"out\",\"dst_node\":\"b\",\"dst_port\":\"in\",\"net\":\"VCC] bad\"}]}}}"
+    assert handle_jsonrpc(mut ws, inj_net).contains("INVALID_IDENT")
+    assert ws.canonical_vn() == snap0
+
+    // 2. JSON-RPC `id` MUST be preserved (never coerced to null) on -32602 type-mismatch errors!
+    let bad_int_id = handle_jsonrpc(
+        mut ws,
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_inspect\",\"arguments\":{\"max_items\":\"not_a_number\"}}}",
+    )
+    assert rpc_err_code(bad_int_id) == .Some(-32602i64)
+    assert bad_int_id.contains("\"id\":42")
+
+    let bad_str_id = handle_jsonrpc(
+        mut ws,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"tools/call\",\"params\":{\"name\":\"graph_patch\",\"arguments\":{\"dry_run\":\"yes\",\"ops\":[]}}}",
+    )
+    assert rpc_err_code(bad_str_id) == .Some(-32602i64)
+    assert bad_str_id.contains("\"id\":\"req-9\"")
+
+    // 3. O(N) two-pointer merge diff detects added, removed, and modified nodes accurately.
+    let diff_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"graph_diff_vn\",\"arguments\":{\"before_vn\":\"node a: gate.and @(0,0)\\nnode b: gate.or @(100,0)\\n\",\"after_vn\":\"node b: gate.or @(200,0)\\nnode c: gate.xor @(300,0)\\n\"}}}"
+    let rd = handle_jsonrpc(mut ws, diff_req)
+    assert rd.contains("\"added_nodes\":[\"c\"]")
+    assert rd.contains("\"removed_nodes\":[\"a\"]")
+    assert rd.contains("\"modified_nodes\":[\"b\"]")
+}

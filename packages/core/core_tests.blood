@@ -1,0 +1,445 @@
+// Failure-first and property tests for vein_core.
+
+// --- Zero-allocation budget test wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_resolve(table: HandleTable, h: Handle) -> Option<u32> {
+    if !table.is_live(h) { return .None }
+    table.resolve(h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_reuse_cycle(mut table: HandleTable, h: Handle) -> Handle fails { HandleError } {
+    assert table.free(h)
+    table.allocate()?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_rebase_and_aabb(
+    world_pt: Vec2d,
+    world_box: Aabb64,
+    other_box: Aabb64,
+    origin: Vec2d,
+    scale: f64,
+) -> (Vec2f, Aabb32, bool, f64) {
+    let pt = rebase_point(world_pt, origin, scale)
+    let box32 = rebase_aabb(world_box, origin, scale)
+    let merged = world_box.union(other_box)
+    let hit = merged.intersects(other_box) && merged.contains_point(world_pt)
+    (pt, box32, hit, merged.area())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_morton_roundtrip(x: u32, y: u32) -> (u32, u32) {
+    let code = morton_encode_u32(x, y)
+    morton_decode_u32(code)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_services_step() -> (u64, u64) needs { VeinClock, VeinRng } {
+    (VeinClock.now_ns(), VeinRng.next_u64())
+}
+
+// --- Reference oracle for Morton interleaving ---
+
+priv fn morton_oracle_encode(x: u32, y: u32) -> u64 {
+    let acc: u64 = 0
+    for bit in 0u64..32u64 {
+        let bx = (x.to_u64() >> bit) & 1
+        let by = (y.to_u64() >> bit) & 1
+        acc = acc | (bx << (bit * 2)) | (by << (bit * 2 + 1))
+    }
+    acc
+}
+
+// --- 1. Generational Handles & HandleTable ---
+
+test "node id equality distinguishes generations" {
+    let a = node_id(1u32, 0u32)
+    let b = node_id(1u32, 1u32)
+    assert a == node_id(1u32, 0u32)
+    assert a != b
+}
+
+test "all typed handles preserve index gen and u64 packing" {
+    let raw = Handle.new(0x1234_5678u32, 0x9ABC_DEF0u32)
+    assert Handle.from_u64(raw.to_u64()) == raw
+    assert NodeId.from_handle(raw).to_handle() == raw
+    assert EdgeId.from_handle(raw).to_handle() == raw
+    assert PortId.from_handle(raw).to_handle() == raw
+    assert NetId.from_handle(raw).to_handle() == raw
+    assert PinId.from_handle(raw).to_handle() == raw
+    assert CellId.from_handle(raw).to_handle() == raw
+    let edge = edge_id(3u32, 7u32)
+    let port = port_id(4u32, 8u32)
+    let net = net_id(5u32, 9u32)
+    let pin = pin_id(6u32, 10u32)
+    let cell = cell_id(7u32, 11u32)
+    assert edge.index == 3u32 && edge.gen == 7u32
+    assert port.index == 4u32 && port.gen == 8u32
+    assert net.index == 5u32 && net.gen == 9u32
+    assert pin.index == 6u32 && pin.gen == 10u32
+    assert cell.index == 7u32 && cell.gen == 11u32
+}
+
+test "handle table rejects zero forged and out-of-bounds handles" {
+    let t = HandleTable.new()
+    let zero = Handle.new(0u32, 0u32)
+    let gen1 = Handle.new(0u32, 1u32)
+    let oob = Handle.new(999u32, 1u32)
+    let invalid = Handle.new(INVALID_INDEX, INITIAL_GEN)
+    let retired = Handle.new(0u32, RETIRED_GEN)
+    assert !t.is_live(zero)
+    assert !t.is_live(gen1)
+    assert !t.is_live(oob)
+    assert !t.is_live(invalid)
+    assert !t.is_live(retired)
+    assert t.resolve(zero) == .None
+    assert t.resolve(oob) == .None
+    assert !t.free(zero)
+    assert !t.free(oob)
+    assert t.live_count() == 0
+}
+
+test "handle table rejects stale handles and prevents double-free duplicate slots" {
+    let t = HandleTable.with_capacity(8)
+    let h1 = t.allocate()?
+    assert h1.index == 0u32 && h1.gen == INITIAL_GEN
+    assert t.live_count() == 1
+    assert t.resolve(h1) == .Some(0u32)
+
+    // First free succeeds; repeated free must be a no-op and must not duplicate free-list entry.
+    assert t.free(h1)
+    assert !t.free(h1)
+    assert !t.is_live(h1)
+    assert t.resolve(h1) == .None
+    assert t.live_count() == 0
+
+    // Next allocate reuses slot 0 with bumped gen; second allocate must mint a distinct slot 1.
+    let h2 = t.allocate()?
+    let h3 = t.allocate()?
+    assert h2.index == 0u32 && h2.gen == INITIAL_GEN + 1u32
+    assert h3.index == 1u32 && h3.gen == INITIAL_GEN
+    assert t.live_count() == 2
+
+    // Stale handle h1 must not resolve or kill h2.
+    assert !t.is_live(h1)
+    assert t.resolve(h1) == .None
+    assert !t.free(h1)
+    assert t.is_live(h2)
+    assert t.resolve(h2) == .Some(0u32)
+    assert t.resolve(h3) == .Some(1u32)
+}
+
+test "handle table permanently retires slot on generation overflow without aliasing" {
+    let t = HandleTable.with_gen_bounds(4, 1u32, 3u32)
+    let g1 = t.allocate()?
+    assert g1 == Handle.new(0u32, 1u32)
+    assert t.free(g1)
+
+    let g2 = t.allocate()?
+    assert g2 == Handle.new(0u32, 2u32)
+    assert t.free(g2)
+
+    let g3 = t.allocate()?
+    assert g3 == Handle.new(0u32, 3u32)
+    assert t.free(g3)
+    assert t.retired_count() == 1
+    assert t.live_count() == 0
+
+    // Slot 0 must never be reused again; next allocation must take slot 1.
+    let next = t.allocate()?
+    assert next == Handle.new(1u32, 1u32)
+    assert !t.is_live(g1)
+    assert !t.is_live(g2)
+    assert !t.is_live(g3)
+    assert !t.is_live(Handle.new(0u32, 4u32))
+    assert !t.is_live(Handle.new(0u32, RETIRED_GEN))
+}
+
+test "handle table retires cleanly at exact u32 MAX_GEN without overflow trap" {
+    let t = HandleTable.with_gen_bounds(4, MAX_GEN, MAX_GEN)
+    let h = t.allocate()?
+    assert h == Handle.new(0u32, MAX_GEN)
+    assert t.free(h)
+    assert t.retired_count() == 1
+    assert !t.is_live(h)
+    assert !t.is_live(Handle.new(0u32, RETIRED_GEN))
+    let h2 = t.allocate()?
+    assert h2 == Handle.new(1u32, MAX_GEN)
+}
+
+test "handle table model invariants under fuzzing" (seed: u64, mut random: std.Tape) {
+    let max_gen = if random.bool() { 3u32 } else { MAX_GEN }
+    let t = HandleTable.with_gen_bounds(16, 1u32, max_gen)
+    let live: Vec<Handle> = []
+    let stale: Vec<Handle> = []
+
+    let ops = random.uint_span(16, 80)
+    for _step in 0u64..ops {
+        let action = random.pick(4)
+        if action == 0 || (action == 1 && live.is_empty()) {
+            let h = t.allocate()?
+            // New handle must not collide with any currently live slot index.
+            for existing in live {
+                assert existing.index != h.index
+                assert existing != h
+            }
+            // New handle must never alias any previously freed handle.
+            for old in stale {
+                assert old != h
+            }
+            live.push(h)
+        } else if action == 1 {
+            let pos = random.pick(live.len())
+            let h = live[pos]
+            assert t.free(h)
+            assert !t.free(h)
+            stale.push(h)
+            // Swap-remove from shadow live list.
+            let last = live.pop()?
+            if pos < live.len() {
+                live[pos] = last
+            }
+        } else if action == 2 && !stale.is_empty() {
+            let old = stale[random.pick(stale.len())]
+            assert !t.is_live(old)
+            assert t.resolve(old) == .None
+            assert !t.free(old)
+        } else {
+            let forged = Handle.new(random.uint_span(0, 64).to_u32(), random.uint_span(0, 8).to_u32())
+            let in_live = live.contains(forged)
+            assert t.is_live(forged) == in_live
+        }
+
+        assert t.live_count() == live.len()
+        for h in live {
+            assert t.resolve(h) == .Some(h.index)
+        }
+    }
+}
+
+// --- 2. Coordinates, AABB, and Floating-Origin Rebase ---
+
+test "empty inverted and NaN AABBs reject hits and preserve union identity" {
+    let empty64 = Aabb64.empty()
+    let box64 = Aabb64.new(10.0, 20.0, 30.0, 50.0)
+    let inv64 = Aabb64.new(5.0, 0.0, 1.0, 10.0)
+    let nan64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let bad_box = Aabb64.new(nan64, 0.0, 10.0, 10.0)
+
+    assert empty64.is_empty()
+    assert inv64.is_empty()
+    assert bad_box.is_empty()
+    assert empty64.area() == 0.0
+    assert inv64.area() == 0.0
+    assert !empty64.intersects(box64)
+    assert !box64.intersects(empty64)
+    assert !bad_box.intersects(box64)
+    assert !empty64.contains_point(Vec2d.new(15.0, 25.0))
+    assert !box64.contains_aabb(empty64)
+    assert empty64.union(box64) == box64
+    assert box64.union(empty64) == box64
+    assert empty64.union(inv64).is_empty()
+
+    let norm = Aabb64.from_points(Vec2d.new(30.0, 50.0), Vec2d.new(10.0, 20.0))
+    assert norm == box64
+    assert box64.area() == 600.0
+    assert box64.center() == Vec2d.new(20.0, 35.0)
+    assert box64.contains_point(box64.center())
+    assert box64.contains_point(Vec2d.new(10.0, 20.0))
+    assert box64.contains_point(Vec2d.new(30.0, 50.0))
+    assert !box64.contains_point(Vec2d.new(30.1, 25.0))
+    assert box64.contains_aabb(Aabb64.new(12.0, 22.0, 28.0, 48.0))
+    assert !box64.contains_aabb(Aabb64.new(9.0, 22.0, 28.0, 48.0))
+
+    let empty32 = Aabb32.empty()
+    let box32 = Aabb32.from_points(Vec2f.new(4.0f32, 8.0f32), Vec2f.new(1.0f32, 2.0f32))
+    let touch32 = Aabb32.new(4.0f32, 8.0f32, 6.0f32, 10.0f32)
+    let apart32 = Aabb32.new(4.1f32, 2.0f32, 6.0f32, 8.0f32)
+    assert empty32.is_empty()
+    assert !empty32.intersects(box32)
+    assert box32.intersects(touch32)
+    assert !box32.intersects(apart32)
+    assert box32.contains_point(box32.center())
+    assert box32.contains_aabb(Aabb32.new(1.5f32, 2.5f32, 3.5f32, 7.5f32))
+    assert !box32.contains_aabb(touch32)
+    assert empty32.union(box32) == box32
+    assert box32.area() == 18.0f32
+    assert rebase_aabb(empty64, Vec2d.zero(), 1.0).is_empty()
+
+    // Vector algebra: perpendicular dot product is zero, scale scales squared length by s^2.
+    let u = Vec2d.new(3.0, 4.0)
+    let perp = Vec2d.new(-4.0, 3.0)
+    assert u.dot(perp) == 0.0
+    assert u.sub(u) == Vec2d.zero()
+    assert u.add(perp).len_sq() == 50.0
+    assert u.scale(2.0).len_sq() == u.len_sq() * 4.0
+
+    let uf = Vec2f.new(3.0f32, 4.0f32)
+    let perpf = Vec2f.new(-4.0f32, 3.0f32)
+    assert uf.dot(perpf) == 0.0f32
+    assert uf.sub(uf) == Vec2f.zero()
+    assert uf.add(perpf).len_sq() == 50.0f32
+    assert uf.scale(2.0f32).len_sq() == uf.len_sq() * 4.0f32
+}
+
+test "floating-origin rebase preserves sub-millimeter precision at 1e9 world scale" {
+    let origin = Vec2d.new(1_000_000_000.0, -1_000_000_000.0)
+    let p0 = Vec2d.new(1_000_000_000.0 + 0.000125, -1_000_000_000.0 + 0.00025)
+    let p1 = Vec2d.new(1_000_000_000.0 + 0.000375, -1_000_000_000.0 + 0.00075)
+
+    // Demonstrate why naive f32 loses all detail at 1e9:
+    assert p0.x.to_f32() == p1.x.to_f32()
+
+    // Rebased at scale 1000.0 preserves exact camera-local offsets without jitter:
+    let scale = 1000.0
+    let r0 = rebase_point(p0, origin, scale)
+    let r1 = rebase_point(p1, origin, scale)
+    assert (r0.x.to_f64() - 0.125).abs() < 1e-4
+    assert (r0.y.to_f64() - 0.250).abs() < 1e-4
+    assert (r1.x.to_f64() - 0.375).abs() < 1e-4
+    assert (r1.y.to_f64() - 0.750).abs() < 1e-4
+    assert r1.x > r0.x && r1.y > r0.y
+
+    let box64 = Aabb64.from_points(p0, p1)
+    let box32 = rebase_aabb(box64, origin, scale)
+    assert !box32.is_empty()
+    assert (box32.width().to_f64() - 0.25).abs() < 1e-4
+    assert (box32.height().to_f64() - 0.50).abs() < 1e-4
+}
+
+test "floating-origin rebase precision fuzz at 1e9 coordinates" (seed: u64, mut random: std.Tape) {
+    let ox = random.int_span(-1_000_000_000, 1_000_000_000).to_f64()
+    let oy = random.int_span(-1_000_000_000, 1_000_000_000).to_f64()
+    let dx = random.int_span(-10_000, 10_000).to_f64() * 0.0001
+    let dy = random.int_span(-10_000, 10_000).to_f64() * 0.0001
+    let scale = random.uint_span(1, 10_000).to_f64() * 0.1
+
+    let origin = Vec2d.new(ox, oy)
+    let world = Vec2d.new(ox + dx, oy + dy)
+    let got = rebase_point(world, origin, scale)
+    let want_x = dx * scale
+    let want_y = dy * scale
+    // f64 ULP at 1e9 is ~1.19e-7; multiplied by max scale 1000 gives <= 2e-4 tolerance.
+    assert (got.x.to_f64() - want_x).abs() <= 0.002 + want_x.abs() * 1e-5
+    assert (got.y.to_f64() - want_y).abs() <= 0.002 + want_y.abs() * 1e-5
+}
+
+// --- 3. 2D Morton Z-Order Curve ---
+
+test "morton encode and decode handle exact boundaries and bit positions" {
+    assert morton_encode_u32(0u32, 0u32) == 0u64
+    assert morton_encode_u32(1u32, 0u32) == 1u64
+    assert morton_encode_u32(0u32, 1u32) == 2u64
+    assert morton_encode_u32(1u32, 1u32) == 3u64
+    assert morton_encode_u32(2u32, 0u32) == 4u64
+    assert morton_encode_u32(0u32, 2u32) == 8u64
+    assert morton_encode_u32(0xFFFF_FFFFu32, 0u32) == 0x5555_5555_5555_5555u64
+    assert morton_encode_u32(0u32, 0xFFFF_FFFFu32) == 0xAAAA_AAAA_AAAA_AAAAu64
+    assert morton_encode_u32(0xFFFF_FFFFu32, 0xFFFF_FFFFu32) == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert morton_encode_u32(0x8000_0000u32, 0u32) == 0x4000_0000_0000_0000u64
+    assert morton_encode_u32(0u32, 0x8000_0000u32) == 0x8000_0000_0000_0000u64
+
+    assert morton_decode_u32(0u64) == (0u32, 0u32)
+    assert morton_decode_u32(0x5555_5555_5555_5555u64) == (0xFFFF_FFFFu32, 0u32)
+    assert morton_decode_u32(0xAAAA_AAAA_AAAA_AAAAu64) == (0u32, 0xFFFF_FFFFu32)
+    assert morton_decode_u32(0xFFFF_FFFF_FFFF_FFFFu64) == (0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+}
+
+test "morton encode decode bijectivity and monotonicity" (seed: u64, mut random: std.Tape) {
+    let x = random.draw<u32>()
+    let y = random.draw<u32>()
+    let code = morton_encode_u32(x, y)
+    assert code == morton_oracle_encode(x, y)
+    let dec = morton_decode_u32(code)
+    assert dec.0 == x && dec.1 == y
+
+    let raw_code = random.draw<u64>()
+    let xy = morton_decode_u32(raw_code)
+    assert morton_encode_u32(xy.0, xy.1) == raw_code
+
+    // Strict axis monotonicity: holding y fixed, increasing x increases Morton code.
+    let x2 = random.draw<u32>()
+    if x < x2 {
+        assert morton_encode_u32(x, y) < morton_encode_u32(x2, y)
+    }
+    let y2 = random.draw<u32>()
+    if y < y2 {
+        assert morton_encode_u32(x, y) < morton_encode_u32(x, y2)
+    }
+}
+
+// --- 4. Deterministic Core Services ---
+
+test "fixed clock and xorshift rng layers are deterministic and guard zero seed" {
+    let t1 = provide { FixedClock(123_456u64) } {
+        let a = VeinClock.now_ns()
+        let b = VeinClock.now_ns()
+        assert a == 123_456u64 && b == 123_456u64
+        a
+    }
+    let t2 = provide { FixedClock(999u64) } { VeinClock.now_ns() }
+    assert t1 == 123_456u64 && t2 == 999u64
+
+    // Two identical seeds must yield identical sequences.
+    let seq_a: Vec<u64> = provide { XorShiftRng(42u64) } {
+        let out: Vec<u64> = []
+        for _i in 0u64..8u64 {
+            out.push(VeinRng.next_u64())
+        }
+        out
+    }
+    let seq_b: Vec<u64> = provide { XorShiftRng(42u64) } {
+        let out: Vec<u64> = []
+        for _i in 0u64..8u64 {
+            out.push(VeinRng.next_u64())
+        }
+        out
+    }
+    assert seq_a == seq_b
+    assert seq_a[0] != seq_a[1]
+
+    // Seed 0 must NOT get trapped at the 0 fixed point.
+    provide { XorShiftRng(0u64) } {
+        let r0 = VeinRng.next_u64()
+        let r1 = VeinRng.next_u64()
+        assert r0 != 0u64
+        assert r1 != 0u64
+        assert r0 != r1
+    }
+
+    // Different seeds must diverge.
+    let s1 = provide { XorShiftRng(1u64) } { VeinRng.next_u64() }
+    let s2 = provide { XorShiftRng(2u64) } { VeinRng.next_u64() }
+    assert s1 != s2
+}
+
+// --- 5. Zero-Heap-Allocation Hot-Path Proofs ---
+
+test "hot path math morton resolve and services incur zero heap allocations" {
+    let t = HandleTable.with_capacity(4)
+    let h = t.allocate()?
+    assert budget_resolve(t, h) == .Some(0u32)
+    assert budget_resolve(t, Handle.new(0u32, 99u32)) == .None
+    let h2 = budget_reuse_cycle(mut t, h)?
+    assert h2.index == 0u32 && h2.gen == INITIAL_GEN + 1u32
+    assert budget_resolve(t, h) == .None
+    assert budget_resolve(t, h2) == .Some(0u32)
+
+    let origin = Vec2d.new(1_000_000_000.0, 1_000_000_000.0)
+    let pt = Vec2d.new(1_000_000_000.5, 1_000_000_000.25)
+    let b1 = Aabb64.new(1_000_000_000.0, 1_000_000_000.0, 1_000_000_001.0, 1_000_000_001.0)
+    let b2 = Aabb64.new(1_000_000_000.25, 1_000_000_000.25, 1_000_000_002.0, 1_000_000_002.0)
+    let res = budget_rebase_and_aabb(pt, b1, b2, origin, 10.0)
+    assert res.2
+    assert res.3 > 0.0
+
+    let dec = budget_morton_roundtrip(0x1357_9BDFu32, 0x2468_ACE0u32)
+    assert dec == (0x1357_9BDFu32, 0x2468_ACE0u32)
+
+    provide { FixedClock(77u64), XorShiftRng(99u64) } {
+        let out = budget_services_step()
+        assert out.0 == 77u64 && out.1 != 0u64
+    }
+}

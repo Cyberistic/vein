@@ -1,0 +1,1063 @@
+namespace benchmarks
+
+// Fresh-process benchmark harness for Vein core Blood packages (Plan 013 Gate G1).
+// Usage: vein-bench [--json] <workload>
+// Executes exactly one workload per fresh OS process, verifies a semantic checksum,
+// emits structured JSON or human-readable output, and exits.
+
+priv struct BenchResult {
+    priv workload: str
+    priv primary_ns: u64
+    priv secondary_ns: u64
+    priv ops: u64
+    priv allocs: u64
+    priv peak_rss_kib: u64
+    priv checksum: u64
+    priv valid: bool
+    priv summary: str
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte('\n')
+    let _r = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn peak_rss_kib() -> u64 {
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => bytes / 1024u64,
+        .None => 0u64,
+    }
+}
+
+priv fn emit(res: BenchResult, json_mode: bool) needs { std.sys.Stdio } {
+    if json_mode {
+        let ok_str = if res.valid { "true" } else { "false" }
+        println("{\"workload\":\"${res.workload}\",\"primary_ns\":${res.primary_ns},\"secondary_ns\":${res.secondary_ns},\"ops\":${res.ops},\"allocs\":${res.allocs},\"peak_rss_kib\":${res.peak_rss_kib},\"checksum\":${res.checksum},\"valid\":${ok_str},\"summary\":\"${res.summary}\"}")
+    } else {
+        println("${res.workload}: primary_ns=${res.primary_ns} secondary_ns=${res.secondary_ns} ops=${res.ops} allocs=${res.allocs} rss=${res.peak_rss_kib}KiB checksum=${res.checksum} valid=${res.valid} (${res.summary})")
+    }
+}
+
+priv fn run_spatial(n: u64, label: str) -> BenchResult {
+    let boxes: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(n)
+    let rng: u64 = 0xCAFE_BABE_1234_5678u64
+    for _i in 0u64..n {
+        rng = xorshift64_step(rng)
+        let x = (rng % 100_000u64).to_f32()
+        rng = xorshift64_step(rng)
+        let y = (rng % 100_000u64).to_f32()
+        boxes.push(SpatialBox.new(x, y, x + 40.0f32, y + 24.0f32))
+    }
+
+    let t_b0 = std.perf.now_ns()
+    let bvh = BvhIndex.build_slice(boxes.view_of())
+    let t_b1 = std.perf.now_ns()
+    let build_ns = t_b1 - t_b0
+
+    let out: Vec<u32> = Vec.with_capacity<u32>(4096u64)
+    for w in 0u64..20u64 {
+        let qx = (w * 500u64).to_f32()
+        bvh.query_rect(SpatialBox.new(qx, qx, qx + 1500.0f32, qx + 1000.0f32), mut out)
+    }
+
+    let queries: u64 = 1000u64
+    let hits_total: u64 = 0u64
+    let allocs_q0 = std.perf.heap_allocs()
+    let t_q0 = std.perf.now_ns()
+    for q in 0u64..queries {
+        let qx = ((q * 97u64) % 98_000u64).to_f32()
+        let qy = ((q * 131u64) % 98_000u64).to_f32()
+        bvh.query_rect(SpatialBox.new(qx, qy, qx + 1500.0f32, qy + 1000.0f32), mut out)
+        hits_total += out.len()
+    }
+    let t_q1 = std.perf.now_ns()
+    let allocs_q = std.perf.heap_allocs() - allocs_q0
+
+    let drags: u64 = 1000u64
+    let moved_ok: u64 = 0u64
+    let allocs_d0 = std.perf.heap_allocs()
+    for d in 0u64..drags {
+        let id = ((d * 7919u64) % n).to_u32()
+        let bx = boxes[id.to_u64()]
+        let moved = SpatialBox.new(bx.min_x + 1.5f32, bx.min_y + 1.0f32, bx.max_x + 1.5f32, bx.max_y + 1.0f32)
+        if bvh.update_box(id, moved) { moved_ok += 1u64 }
+    }
+    let allocs_d = std.perf.heap_allocs() - allocs_d0
+    // Post-drag semantic probe: verify updated box 0 is discoverable at its new coordinates.
+    let bx0 = boxes[0]
+    bvh.query_rect(SpatialBox.new(bx0.min_x + 1.0f32, bx0.min_y + 0.5f32, bx0.max_x + 2.0f32, bx0.max_y + 1.5f32), mut out)
+    let found0 = out.contains(0u32)
+    let checksum = (hits_total ^ (moved_ok << 20u64)).black_box()
+
+    BenchResult {
+        workload: label.clone(),
+        primary_ns: (t_q1 - t_q0) / queries,
+        secondary_ns: build_ns,
+        ops: queries,
+        allocs: allocs_q + allocs_d,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: hits_total > 0u64 && moved_ok == drags && found0,
+        summary: "primary=ns/query secondary=build_ns hits=${hits_total} drags=${moved_ok}",
+    }
+}
+
+priv fn run_lod_1m() -> BenchResult fails { LodError } {
+    let t_b0 = std.perf.now_ns()
+    let tree = LodTree.new()
+    let root = tree.add_root(Aabb64.new(0.0, 0.0, 1_000_000.0, 1_000_000.0), 1_048_576u32, 2_097_152u32, .Hydrated, 0xDC1F_3AFFu32)
+
+    let l1_ids: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    for gy in 0u64..4u64 {
+        for gx in 0u64..4u64 {
+            let x0 = gx.to_f64() * 250_000.0
+            let y0 = gy.to_f64() * 250_000.0
+            l1_ids.push(tree.add_child(root, Aabb64.new(x0, y0, x0 + 240_000.0, y0 + 240_000.0), 65_536u32, 131_072u32, .Hydrated, 0xB818_2EFFu32)?)
+        }
+    }
+
+    let l2_ids: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    for p_idx in 0u64..l1_ids.len() {
+        let p = l1_ids[p_idx]
+        let px0 = (p_idx % 4u64).to_f64() * 250_000.0
+        let py0 = (p_idx / 4u64).to_f64() * 250_000.0
+        for gy in 0u64..4u64 {
+            for gx in 0u64..4u64 {
+                let x0 = px0 + gx.to_f64() * 60_000.0
+                let y0 = py0 + gy.to_f64() * 60_000.0
+                l2_ids.push(tree.add_child(p, Aabb64.new(x0, y0, x0 + 58_000.0, y0 + 58_000.0), 4_096u32, 8_192u32, .Hydrated, 0x8F11_24FFu32)?)
+            }
+        }
+    }
+
+    let l3_ids: Vec<u32> = Vec.with_capacity<u32>(4096u64)
+    for p_idx in 0u64..l2_ids.len() {
+        let p = l2_ids[p_idx]
+        let pb = match tree.cluster(p) { .Some(c) => c.bounds, .None => Aabb64.empty() }
+        for gy in 0u64..4u64 {
+            for gx in 0u64..4u64 {
+                let x0 = pb.min_x + gx.to_f64() * 14_500.0
+                let y0 = pb.min_y + gy.to_f64() * 14_500.0
+                l3_ids.push(tree.add_child(p, Aabb64.new(x0, y0, x0 + 14_000.0, y0 + 14_000.0), 256u32, 512u32, .Hydrated, 0x6B0C_1BFFu32)?)
+            }
+        }
+    }
+
+    for p_idx in 0u64..l3_ids.len() {
+        let p = l3_ids[p_idx]
+        let pb = match tree.cluster(p) { .Some(c) => c.bounds, .None => Aabb64.empty() }
+        for gy in 0u64..4u64 {
+            for gx in 0u64..4u64 {
+                let x0 = pb.min_x + gx.to_f64() * 3_500.0
+                let y0 = pb.min_y + gy.to_f64() * 3_500.0
+                let _leaf = tree.add_child(p, Aabb64.new(x0, y0, x0 + 3_200.0, y0 + 3_200.0), 16u32, 32u32, .Hydrated, 0x3D06_10FFu32)?
+            }
+        }
+    }
+
+    for i in 0u64..64u64 {
+        let _ok = tree.add_bus(BusProxy {
+            src_cluster: l2_ids[i],
+            dst_cluster: l2_ids[(i + 1u64) % 256u64],
+            wire_count: 64u32,
+            signal_bits: 0xFFFFu32,
+            width_hint: 3.0f32,
+        })
+    }
+    tree.finalize()
+    let build_ns = std.perf.now_ns() - t_b0
+
+    let cam = Camera64.new(500_000.0, 500_000.0, 0.008, 1920.0f32, 1080.0f32)
+    let policy = LodPolicy.new(48.0f32, 24.0f32, 2048u32)
+    let out_items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(2048u64)
+    let out_buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(256u64)
+    let out_hyd: Vec<u32> = Vec.with_capacity<u32>(256u64)
+
+    for _w in 0u64..10u64 {
+        compute_lod_cut(tree, cam, policy, mut out_items, mut out_buses, mut out_hyd)
+    }
+
+    let rounds: u64 = 100u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let total_emitted: u64 = 0u64
+    for r in 0u64..rounds {
+        let pan_cam = Camera64.new(450_000.0 + r.to_f64() * 800.0, 480_000.0, 0.008, 1920.0f32, 1080.0f32)
+        compute_lod_cut(tree, pan_cam, policy, mut out_items, mut out_buses, mut out_hyd)
+        total_emitted += out_items.len()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let checksum = total_emitted.black_box()
+
+    BenchResult {
+        workload: "lod_1m",
+        primary_ns: elapsed_ns / rounds,
+        secondary_ns: build_ns,
+        ops: rounds,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: total_emitted > 0u64 && out_items.len() <= 2048u64,
+        summary: "primary=ns/cut secondary=build_ns clusters=${tree.cluster_count()} items=${out_items.len()}",
+    }
+}
+
+priv fn run_exec_circuit() -> BenchResult fails { vein.exec.ExecError } {
+    let sim = vein.exec.CircuitSim.new()
+    let alu = vein.exec.build_alu8_accumulator(mut sim)?
+    alu.set_ctrl(mut sim, vein.exec.AluCtrl { load_en: true, reset: false })?
+    alu.set_op(mut sim, 0u8)?
+    alu.set_b_u8(mut sim, 3u8)?
+    sim.compile()?
+
+    let gates = sim.gate_count().to_u64()
+    let warmup: u64 = 1000u64
+    for _w in 0u64..warmup {
+        sim.tick_clock()?
+    }
+
+    let ticks: u64 = 100_000u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..ticks {
+        sim.tick_clock()?
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+
+    let acc_val = alu.read_acc_lane(sim, 0u64)?
+    let acc_u64 = match acc_val { .Some(v) => v.to_u64(), .None => 999u64 }
+    let expected = ((warmup + ticks) * 3u64) % 256u64
+    let checksum = acc_u64.black_box()
+
+    BenchResult {
+        workload: "exec_circuit",
+        primary_ns: elapsed_ns / ticks,
+        secondary_ns: elapsed_ns,
+        ops: ticks,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: acc_u64 == expected,
+        summary: "primary=ns/tick_64lane_batch gates=${gates} lanes=64 acc=${acc_u64} expected=${expected}",
+    }
+}
+
+priv fn run_exec_reactive() -> BenchResult fails { vein.exec.ExecError } {
+    let g = vein.exec.ReactiveGraph.new()
+    let one = g.add_const(1.0)?
+    let inputs: Vec<NodeId> = Vec.with_capacity<NodeId>(200u64)
+    let leaves: Vec<NodeId> = Vec.with_capacity<NodeId>(200u64)
+
+    for c in 0u64..200u64 {
+        let inp = g.add_input(c.to_f64())?
+        inputs.push(inp)
+        let cur = inp
+        for _d in 0u64..49u64 {
+            cur = g.add_binary(.Add, cur, one)?
+        }
+        leaves.push(cur)
+    }
+
+    let t_c0 = std.perf.now_ns()
+    g.compile()?
+    let compile_ns = std.perf.now_ns() - t_c0
+
+    for w in 0u64..20u64 {
+        g.set_input(inputs[0], w.to_f64())?
+        let _ev = g.propagate()?
+    }
+
+    let edits: u64 = 10_000u64
+    let evals_total: u64 = 0u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for e in 0u64..edits {
+        let ch = e % 200u64
+        g.set_input(inputs[ch], (e + 100u64).to_f64())?
+        let ev = g.propagate()?
+        evals_total += ev.to_u64()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let last_val = g.value(leaves[0])?
+    // Chain 0 was last set at e = 9800 -> input = 9900 -> leaf = 9949.
+    let expected_leaf = 9949.0
+    let checksum = (evals_total ^ last_val.to_u64()).black_box()
+
+    BenchResult {
+        workload: "exec_reactive",
+        primary_ns: elapsed_ns / edits,
+        secondary_ns: compile_ns,
+        ops: edits,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: evals_total == edits * 50u64 && last_val == expected_leaf,
+        summary: "primary=ns/edit secondary=compile_ns nodes=${g.node_count()} evals_per_edit=${evals_total / edits}",
+    }
+}
+
+priv fn run_layout_layered_1k() -> BenchResult fails { LayoutError } {
+    // All 1,000 nodes connected across 20 layers of 50 nodes (zero isolated tail).
+    let input = LayoutInput.new()
+    for _i in 0u64..1000u64 {
+        let _id = input.add_node(120.0f32, 48.0f32)
+    }
+    for layer in 0u32..19u32 {
+        let base = layer * 50u32
+        let next_base = (layer + 1u32) * 50u32
+        for k in 0u32..50u32 {
+            input.add_edge(base + k, next_base + k)
+            input.add_edge(base + k, next_base + ((k + 7u32) % 50u32))
+        }
+    }
+
+    let cfg = LayeredConfig.default()
+    let t0 = std.perf.now_ns()
+    let res = layout_layered(input, cfg)?
+    let elapsed_ns = std.perf.now_ns() - t0
+    let checksum = (res.crossings.to_u64() ^ res.xs.len()).black_box()
+
+    BenchResult {
+        workload: "layout_layered_1k",
+        primary_ns: elapsed_ns,
+        secondary_ns: res.crossings.to_u64(),
+        ops: 1u64,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: res.xs.len() == 1000u64 && res.ys.len() == 1000u64,
+        summary: "primary=total_ns secondary=crossings nodes=${input.node_count()} edges=${input.edge_count()} crossings=${res.crossings}",
+    }
+}
+
+priv fn run_layout_tree_10k() -> BenchResult fails { LayoutError } {
+    let input = LayoutInput.new()
+    for i in 0u64..10_000u64 {
+        let w = 80.0f32 + ((i % 5u64) * 12u64).to_f32()
+        let _id = input.add_node(w, 36.0f32)
+    }
+    for i in 1u32..10_000u32 {
+        let parent = (i - 1u32) / 4u32
+        input.add_edge(parent, i)
+    }
+
+    let cfg = TreeConfig.default()
+    let t0 = std.perf.now_ns()
+    let res = layout_tree(input, cfg)?
+    let elapsed_ns = std.perf.now_ns() - t0
+    let width_u64 = res.bounds.width().to_u64()
+    let checksum = (res.xs.len() ^ width_u64).black_box()
+
+    BenchResult {
+        workload: "layout_tree_10k",
+        primary_ns: elapsed_ns,
+        secondary_ns: width_u64,
+        ops: 1u64,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: res.xs.len() == 10_000u64 && width_u64 > 0u64,
+        summary: "primary=total_ns nodes=10000 edges=9999 width=${width_u64}",
+    }
+}
+
+priv fn run_crdt_move_10k() -> BenchResult {
+    let ops: Vec<MoveOp> = Vec.with_capacity<MoveOp>(10_000u64)
+    let rng: u64 = 0xDEAD_BEEF_9999_1111u64
+    let clocks: Vec<Hlc> = Vec.with_capacity<Hlc>(8u64)
+    for r in 0u32..8u32 { clocks.push(Hlc.zero(r + 1u32)) }
+
+    for i in 0u64..10_000u64 {
+        rng = xorshift64_step(rng)
+        let rep = rng % 8u64
+        // Inject deterministic out-of-order timestamps every 16th op to exercise tail undo/redo.
+        let wall = if i % 16u64 == 0u64 && i >= 32u64 { 1000u64 + (i - 24u64) / 4u64 } else { 1000u64 + i / 4u64 }
+        let ts = clocks[rep].tick(wall)
+        rng = xorshift64_step(rng)
+        let child = 1u32 + (rng % 512u64).to_u32()
+        rng = xorshift64_step(rng)
+        let parent = (rng % 513u64).to_u32()
+        ops.push(MoveOp.new(ts, child, parent, i))
+    }
+
+    let tree = MoveTree.new()
+    let accepted: u64 = 0u64
+    let skipped: u64 = 0u64
+    let t0 = std.perf.now_ns()
+    for op in ops {
+        if tree.apply_op(op) { accepted += 1u64 } else { skipped += 1u64 }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let has_cycle = tree.has_cycle()
+    let checksum = (accepted ^ (tree.log_len() << 16u64)).black_box()
+
+    BenchResult {
+        workload: "crdt_move_10k",
+        primary_ns: elapsed_ns,
+        secondary_ns: accepted,
+        ops: 10_000u64,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: !has_cycle && accepted + skipped == 10_000u64,
+        summary: "primary=total_ns accepted=${accepted} skipped=${skipped} log_len=${tree.log_len()} has_cycle=${has_cycle}",
+    }
+}
+
+priv fn run_sync_vgp_10k() -> BenchResult fails { vein.sync.SyncError } {
+    let st = vein.sync.ReplicaState.new(1u32)
+    let cell = vein.sync.CellKey.new(0u8, 0i32, 0i32)
+    for i in 0u32..10_000u32 {
+        let _e = st.emit_local(cell, 1000u64 + i.to_u64(), .NodeUpsert {
+            node_id: i + 1u32,
+            kind: i % 8u32,
+            x_bits: (i.to_f64() * 10.0).to_bits(),
+            y_bits: ((i % 100u32).to_f64() * 20.0).to_bits(),
+        })
+    }
+    let digest_before = st.digest_hash()
+
+    let t_e0 = std.perf.now_ns()
+    let encoded = vein.sync.encode_snapshot(st)
+    let enc_ns = std.perf.now_ns() - t_e0
+
+    let t_d0 = std.perf.now_ns()
+    let decoded = vein.sync.decode_snapshot(encoded.view_of(), 2u32)?
+    let dec_ns = std.perf.now_ns() - t_d0
+
+    let digest_after = decoded.digest_hash()
+    let checksum = digest_after.black_box()
+
+    BenchResult {
+        workload: "sync_vgp_10k",
+        primary_ns: enc_ns,
+        secondary_ns: dec_ns,
+        ops: encoded.len(),
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: digest_before == digest_after && encoded.len() > 0u64,
+        summary: "primary=encode_ns secondary=decode_ns bytes=${encoded.len()} digest_match=${digest_before == digest_after}",
+    }
+}
+
+priv fn run_render_drawlist() -> BenchResult {
+    let items: Vec<LodRenderItem> = Vec.with_capacity<LodRenderItem>(1000u64)
+    let cands: Vec<LeaseCandidate> = Vec.with_capacity<LeaseCandidate>(1000u64)
+    for i in 0u32..1000u32 {
+        let x = ((i % 40u32) * 48u32).to_f32()
+        let y = ((i / 40u32) * 40u32).to_f32()
+        let px = if i < 80u32 { 64.0f32 } else { 28.0f32 }
+        items.push(LodRenderItem {
+            cluster_id: i,
+            local_bounds: Aabb32.new(x, y, x + 40.0f32, y + 30.0f32),
+            screen_px: px,
+            alpha: 1.0f32,
+            total_nodes: 1u32,
+            total_edges: 2u32,
+            proxy_color: 0xDC1F_3AFFu32,
+            depth: 2u16,
+            is_proxy: false,
+        })
+        cands.push(LeaseCandidate.new(i, x, y, 40.0f32, 30.0f32, px, 0u32))
+    }
+    let buses: Vec<LodBusItem> = Vec.with_capacity<LodBusItem>(64u64)
+    for i in 0u32..64u32 {
+        buses.push(LodBusItem {
+            src_cluster: i,
+            dst_cluster: i + 1u32,
+            src_pos: Vec2f.new(i.to_f32() * 10.0f32, 0.0f32),
+            dst_pos: Vec2f.new(i.to_f32() * 10.0f32 + 50.0f32, 80.0f32),
+            wire_count: 16u32,
+            signal_bits: 0xAAu32,
+            width_hint: 2.5f32,
+            alpha: 1.0f32,
+        })
+    }
+
+    let dl = DrawList.with_capacity(2048u64, 0u64, 128u64, 2048u64)
+    let style = DrawStyle.default()
+    let pool = DomLeasePool.new(LeaseConfig.default())
+    let events: Vec<LeaseEvent> = Vec.with_capacity<LeaseEvent>(256u64)
+
+    for _w in 0u64..50u64 {
+        dl.emit_from_lod_cut(items.view_of(), buses.view_of(), style)
+        pool.update(cands.view_of(), .Some(5u32), .Some(12u32), mut events)
+    }
+
+    let frames: u64 = 10_000u64
+    let inst_total: u64 = 0u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for f in 0u64..frames {
+        dl.emit_from_lod_cut(items.view_of(), buses.view_of(), style)
+        pool.update(cands.view_of(), .Some(5u32), .Some((f % 40u64).to_u32()), mut events)
+        inst_total += dl.total_instances()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let checksum = inst_total.black_box()
+
+    BenchResult {
+        workload: "render_drawlist",
+        primary_ns: elapsed_ns / frames,
+        secondary_ns: dl.total_instances(),
+        ops: frames,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: dl.total_instances() > 1000u64 && pool.active_count() <= 64u32,
+        summary: "primary=ns/frame instances=${dl.total_instances()} leases=${pool.active_count()}",
+    }
+}
+
+priv fn run_routing_1k() -> BenchResult {
+    // 200-obstacle node grid + 1,000 BVH obstacle-avoiding Manhattan routes.
+    let obstacles: Vec<SpatialBox> = Vec.with_capacity<SpatialBox>(200u64)
+    for row in 0u32..10u32 {
+        for col in 0u32..20u32 {
+            let x = (col * 160u32 + 40u32).to_f32()
+            let y = (row * 120u32 + 30u32).to_f32()
+            obstacles.push(SpatialBox.new(x, y, x + 90.0f32, y + 54.0f32))
+        }
+    }
+    let bvh = BvhIndex.build_slice(obstacles.view_of())
+    let cfg = RouteConfig.default()
+    let buf = PolylineBuffer.with_capacity(8192u64)
+
+    for w in 0u32..20u32 {
+        let src = RouteAnchor.new(130.0f32, (w % 10u32).to_f32() * 120.0f32 + 57.0f32, .East)
+        let dst = RouteAnchor.new(520.0f32, ((w + 3u32) % 10u32).to_f32() * 120.0f32 + 57.0f32, .West)
+        let _r = route_manhattan_avoid(src, dst, cfg, obstacles.view_of(), bvh, mut buf)
+    }
+    buf.clear()
+
+    let routes: u64 = 1000u64
+    let total_pts: u64 = 0u64
+    let t0 = std.perf.now_ns()
+    for i in 0u64..routes {
+        buf.clear()
+        let r0 = (i % 10u64).to_u32()
+        let c0 = ((i * 3u64) % 16u64).to_u32()
+        let r1 = ((i * 7u64 + 3u64) % 10u64).to_u32()
+        let c1 = c0 + 2u32 + (i % 2u64).to_u32()
+        let src = RouteAnchor.new((c0 * 160u32 + 130u32).to_f32(), (r0 * 120u32 + 57u32).to_f32(), .East)
+        let dst = RouteAnchor.new((c1 * 160u32 + 40u32).to_f32(), (r1 * 120u32 + 57u32).to_f32(), .West)
+        let rt = route_manhattan_avoid(src, dst, cfg, obstacles.view_of(), bvh, mut buf)
+        total_pts += rt.len.to_u64()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let checksum = total_pts.black_box()
+
+    BenchResult {
+        workload: "routing_1k",
+        primary_ns: elapsed_ns / routes,
+        secondary_ns: elapsed_ns,
+        ops: routes,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: total_pts >= routes * 2u64,
+        summary: "primary=ns/route obstacles=200 total_pts=${total_pts}",
+    }
+}
+
+priv fn run_pcb_drc() -> BenchResult fails { vein.pcb.PcbError } {
+    let esp = vein.pcb.esp32_s3_devkit()?
+    let life = vein.pcb.vein_life_devboard()?
+    let rules = vein.pcb.DrcRules.default()
+
+    // Warm up
+    for _w in 0u64..20u64 {
+        let _v1 = vein.pcb.run_drc(esp, rules)
+        let _v2 = vein.pcb.run_drc(life, rules)
+    }
+
+    let rounds: u64 = 1000u64
+    let viols_total: u64 = 0u64
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..rounds {
+        let v1 = vein.pcb.run_drc(esp, rules)
+        let v2 = vein.pcb.run_drc(life, rules)
+        viols_total += v1.len() + v2.len()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let parts_sum = (esp.component_count() + life.component_count()).to_u64()
+    let checksum = ((parts_sum << 8u64) | viols_total).black_box()
+
+    BenchResult {
+        workload: "pcb_drc",
+        primary_ns: elapsed_ns / rounds,
+        secondary_ns: elapsed_ns,
+        ops: rounds,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: viols_total == 0u64 && parts_sum > 0u64,
+        summary: "primary=ns/pair(esp32+life) parts=${parts_sum} violations=${viols_total}",
+    }
+}
+
+priv fn run_city_tick_1k() -> BenchResult fails { vein.city.CityError } {
+    // 1,000-building interconnected city grid (power plants, water towers, houses, factories).
+    let sim = vein.city.CitySim.new(10_000_000i64)
+    let cols: u32 = 40u32
+    let rows: u32 = 25u32
+    for r in 0u32..rows {
+        for c in 0u32..cols {
+            let x = (c * 14u32).to_f32()
+            let y = (r * 14u32).to_f32()
+            let idx = r * cols + c
+            let kind = if idx % 100u32 == 0u32 {
+                vein.city.BuildingKind.PowerPlant
+            } else if idx % 100u32 == 50u32 {
+                vein.city.BuildingKind.WaterTower
+            } else if idx % 10u32 == 9u32 {
+                vein.city.BuildingKind.Factory
+            } else {
+                vein.city.BuildingKind.House
+            }
+            let _id = sim.place_building(kind, x, y, true)?
+        }
+    }
+
+    for _w in 0u64..10u64 {
+        let _s = sim.step_tick()
+    }
+
+    let ticks: u64 = 500u64
+    let pop_acc: u64 = 0u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _t in 0u64..ticks {
+        let st = sim.step_tick()
+        pop_acc += st.population.to_u64()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let final_st = sim.stats()
+    let checksum = (pop_acc ^ final_st.node_count.to_u64()).black_box()
+
+    BenchResult {
+        workload: "city_tick_1k",
+        primary_ns: elapsed_ns / ticks,
+        secondary_ns: elapsed_ns,
+        ops: ticks,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: final_st.node_count == 1000u32 && final_st.population > 0u32,
+        summary: "primary=ns/tick nodes=${final_st.node_count} edges=${final_st.edge_count} pop=${final_st.population}",
+    }
+}
+
+priv fn run_fluid_64() -> BenchResult fails { FluidError } {
+    let field = BloodField.new(BloodFluidConfig.with_size(64u32))?
+    inject_impulse(mut field, 32.0f32, 32.0f32, 4.5f32, 8.0f32)
+    let dt = 1.0f32 / 60.0f32
+    for _w in 0u64..10u64 {
+        step(mut field, dt)
+    }
+
+    let frames: u64 = 200u64
+    let heave_acc: f32 = 0.0f32
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for f in 0u64..frames {
+        if f % 40u64 == 0u64 {
+            inject_impulse(mut field, 24.0f32, 36.0f32, 3.5f32, 4.0f32)
+        }
+        step(mut field, dt)
+        for n in 0u32..32u32 {
+            let u = 0.15f32 + (n % 8u32).to_f32() * 0.08f32
+            let v = 0.15f32 + (n / 8u32).to_f32() * 0.15f32
+            let tilt = sample_node_buoyancy(field, u, v, u + 0.06f32, v + 0.06f32, 1.0f32)
+            heave_acc += std.f32.abs(tilt.z_heave)
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let energy = field.energy()
+    let checksum = (heave_acc.to_bits().to_u64() ^ energy.to_bits().to_u64()).black_box()
+
+    BenchResult {
+        workload: "fluid_64",
+        primary_ns: elapsed_ns / frames,
+        secondary_ns: elapsed_ns,
+        ops: frames,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: energy.is_finite() && heave_acc.is_finite() && heave_acc > 0.0f32,
+        summary: "primary=ns/frame(64x64_swe+32_buoyancy) frames=${frames}",
+    }
+}
+
+priv fn run_cnn_forward() -> BenchResult fails { vein.cnn.CnnError } {
+    let model = vein.cnn.DigitCnn.new()
+    let scratch = vein.cnn.CnnScratch.new()
+    let digits: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(10u64)
+    for d in 0u8..10u8 {
+        digits.push(vein.cnn.canonical_digit(d)?)
+    }
+
+    for _w in 0u64..10u64 {
+        let _p = model.forward_into(digits[0].view_of(), mut scratch)?
+    }
+
+    let batches: u64 = 200u64
+    let correct: u64 = 0u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _b in 0u64..batches {
+        for d in 0u64..10u64 {
+            let pred = model.forward_into(digits[d].view_of(), mut scratch)?
+            if pred.to_u64() == d { correct += 1u64 }
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let total_infs = batches * 10u64
+    let checksum = correct.black_box()
+
+    BenchResult {
+        workload: "cnn_forward",
+        primary_ns: elapsed_ns / total_infs,
+        secondary_ns: elapsed_ns,
+        ops: total_infs,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: correct == total_infs,
+        summary: "primary=ns/inference inferences=${total_infs} correct=${correct}/${total_infs}",
+    }
+}
+
+priv fn run_render3d_kernel() -> BenchResult {
+    let pt_count: u64 = 64u64
+    let pts: Vec<f32> = Vec.with_capacity<f32>(pt_count * 4u64)
+    for i in 0u64..pt_count {
+        let t = i.to_f32() / (pt_count - 1u64).to_f32()
+        let ang = t * std.f32.TAU * 2.0f32
+        pts.push(std.f32.cos(ang) * 1.4f32)
+        pts.push(t * 3.0f32 - 1.5f32)
+        pts.push(std.f32.sin(ang) * 1.4f32)
+        pts.push(0.18f32 - 0.08f32 * t)
+    }
+
+    let vcap: u64 = 2048u64 * vein.render3d.VERTEX_FLOATS
+    let icap: u64 = 8192u64
+    let verts: Vec<f32> = Vec.with_capacity<f32>(vcap)
+    for _ in 0u64..vcap { verts.push(0.0f32) }
+    let inds: Vec<u32> = Vec.with_capacity<u32>(icap)
+    for _ in 0u64..icap { inds.push(0u32) }
+    let mats: Vec<f32> = Vec.with_capacity<f32>(48u64)
+    for _ in 0u64..48u64 { mats.push(0.0f32) }
+
+    // Warmup
+    let _w0 = vein.render3d.write_beveled_slab_into(2.0f32, 0.6f32, 1.5f32, 0.12f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap))
+    let _w1 = vein.render3d.write_tube_into(pts.view_of(), 16u32, true, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap))
+
+    let ops: u64 = 200u64
+    let acc_verts: u64 = 0u64
+    let acc_hits: u64 = 0u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for step in 0u64..ops {
+        let yaw = 0.25f32 + step.to_f32() * 0.01f32
+        let cam = vein.render3d.OrbitCamera3D.new(0.0, 0.0, 0.0, yaw, 0.42f32, 6.5f32, 0.78f32, 1.6f32, 0.1f32, 200.0f32)
+        let _ov = cam.view_world().write_into(mut mats.items.slice_mut(0u64, 48u64), 0u64)
+        let _op = cam.proj().write_into(mut mats.items.slice_mut(0u64, 48u64), 16u64)
+        let _ovp = cam.view_proj_world().write_into(mut mats.items.slice_mut(0u64, 48u64), 32u64)
+        if cam.screen_ray_world(0.0f32, 0.0f32) is .Some(ray) {
+            if vein.render3d.ray_aabb(ray, vein.render3d.Vec3.new(-1.0f32, -1.0f32, -1.0f32), vein.render3d.Vec3.new(1.0f32, 1.0f32, 1.0f32)) is .Some(_t) {
+                acc_hits += 1u64
+            }
+        }
+        if vein.render3d.write_beveled_slab_into(2.0f32, 0.6f32, 1.5f32, 0.12f32, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) is .Some(cs) {
+            acc_verts += cs.vertex_count.to_u64()
+        }
+        if vein.render3d.write_tube_into(pts.view_of(), 16u32, true, mut verts.items.slice_mut(0u64, vcap), mut inds.items.slice_mut(0u64, icap)) is .Some(ct) {
+            acc_verts += ct.vertex_count.to_u64()
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let checksum = (acc_verts ^ (acc_hits << 16u64)).black_box()
+
+    BenchResult {
+        workload: "render3d_kernel",
+        primary_ns: elapsed_ns / ops,
+        secondary_ns: elapsed_ns,
+        ops,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: acc_hits == ops && acc_verts == ops * (96u64 + 1124u64) && allocs == 0u64,
+        summary: "primary=ns/batch(slab+64pt_tube+cam+ray_aabb) verts_per_op=1220 hits=${acc_hits}/${ops}",
+    }
+}
+
+priv fn run_layout_shake_64() -> BenchResult fails { LayoutError } {
+    let n: u64 = 64u64
+    let input = LayoutInput.new()
+    let init_xs: Vec<f32> = Vec.with_capacity<f32>(n)
+    let init_ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    let mask: Vec<f32> = Vec.with_capacity<f32>(n)
+
+    let rng: u64 = 0x51A4_E640_9911_2233u64
+    for i in 0u64..n {
+        let _id = input.add_node(110.0f32, 44.0f32)
+        let layer = i / 8u64
+        let slot = i % 8u64
+        // Deliberately scrambled initial row positions creating crossings across layers
+        rng = xorshift64_step(rng)
+        let jx = (rng % 80u64).to_f32() - 40.0f32
+        rng = xorshift64_step(rng)
+        let perm = ((slot * 5u64 + layer * 3u64) % 8u64).to_f32()
+        init_xs.push(layer.to_f32() * 190.0f32 + jx)
+        init_ys.push(perm * 82.0f32 + (rng % 20u64).to_f32())
+        mask.push(1.0f32)
+    }
+
+    for layer in 0u64..7u64 {
+        for slot in 0u64..8u64 {
+            let u = (layer * 8u64 + slot).to_u32()
+            let v1 = ((layer + 1u64) * 8u64 + slot).to_u32()
+            input.add_edge(u, v1)
+            if (slot % 2u64) == 0u64 {
+                let v2 = ((layer + 1u64) * 8u64 + ((slot + 1u64) % 8u64)).to_u32()
+                input.add_edge(u, v2)
+            }
+        }
+    }
+
+    let cfg = ShakeConfig.default()
+
+    let t0 = std.perf.now_ns()
+    let st = ShakeState.init(input, init_xs.view_of(), init_ys.view_of(), cfg)?
+    let init_cross = shake_count_crossings(st)
+    shake_inject_impulse(mut st, mask.view_of(), 1.0f32, cfg)
+    let energy: f32 = 0.0f32
+    for _step in 0u64..48u64 {
+        energy = shake_step(mut st, cfg)
+    }
+    let final_cross = shake_count_crossings(st)
+    let res = shake_extract_result(st)
+    let elapsed_ns = std.perf.now_ns() - t0
+
+    let finite_ok = std.f32.is_finite(energy) && res.xs.len() == n
+    let checksum = ((init_cross.to_u64() << 16u64) ^ final_cross.to_u64() ^ res.xs[0].to_bits().to_u64()).black_box()
+
+    BenchResult {
+        workload: "layout_shake_64",
+        primary_ns: elapsed_ns,
+        secondary_ns: final_cross.to_u64(),
+        ops: 48u64,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: finite_ok && final_cross <= init_cross,
+        summary: "primary=total_ns(48_steps) nodes=64 edges=84 crossings=${init_cross}->${final_cross}",
+    }
+}
+
+priv fn run_pcb_autoroute_esp32() -> BenchResult fails { vein.pcb.PcbError } {
+    let rules = vein.pcb.DrcRules.default()
+    let cfg = vein.pcb.AutorouteConfig.default()
+
+    let t0 = std.perf.now_ns()
+    let board = vein.pcb.esp32_s3_usb_devkit()?
+    let (mesh, ar) = vein.pcb.autoroute_capacity_mesh(mut board, rules, cfg)?
+    let opt = vein.pcb.optimize_pcb_traces(mut board, rules)?
+    let .Some(dp) = board.find_net_by_name("USB_DP") else { fail vein.pcb.PcbError.InvalidNet(0u32) }
+    let .Some(dm) = board.find_net_by_name("USB_DM") else { fail vein.pcb.PcbError.InvalidNet(1u32) }
+    let diff = vein.pcb.match_diff_pair_length(mut board, dp, dm, rules)?
+    let elapsed_ns = std.perf.now_ns() - t0
+
+    let copper_um = (opt.copper_after_mm * 1000.0f32).to_u64()
+    let skew_um = (diff.skew_after_mm * 1000.0f32).to_u64()
+    let checksum = ((mesh.cells.len() << 16u64) ^ (ar.routed_connections.to_u64() << 8u64) ^ copper_um ^ skew_um).black_box()
+    let ok = ar.routed_connections == ar.total_connections
+        && ar.drc_violations == 0u32
+        && opt.drc_violations == 0u32
+        && diff.drc_violations == 0u32
+        && diff.skew_after_mm < 0.1f32
+
+    BenchResult {
+        workload: "pcb_autoroute_esp32",
+        primary_ns: elapsed_ns,
+        secondary_ns: copper_um,
+        ops: 1u64,
+        allocs: 0u64,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: ok,
+        summary: "primary=total_ns(route+opt+usb_match) cells=${mesh.cells.len()} routed=${ar.routed_connections}/${ar.total_connections} drc=0 skew_um=${skew_um}",
+    }
+}
+
+priv fn run_render_transition_1k() -> BenchResult {
+    let n: u64 = 1024u64
+    let from_nodes: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(n)
+    let to_nodes: Vec<NodeInstance> = Vec.with_capacity<NodeInstance>(n)
+    for i in 0u64..n {
+        let fi = i.to_f32()
+        from_nodes.push(NodeInstance {
+            x: (i % 32u64).to_f32() * 140.0f32,
+            y: (i / 32u64).to_f32() * 72.0f32,
+            w: 112.0f32,
+            h: 48.0f32,
+            z_elevation: 0.0f32,
+            tilt_x: 0.0f32,
+            tilt_y: 0.0f32,
+            corner_radius: 8.0f32,
+            fill_rgba: 0x161E_2EFFu32,
+            border_rgba: 0x58D5_F7FFu32,
+            flags: 0u32,
+            lod_alpha: 1.0f32,
+            node_key: i.to_u32(),
+        })
+        to_nodes.push(NodeInstance {
+            x: ((i + 7u64) % 32u64).to_f32() * 144.0f32 + 24.0f32,
+            y: ((i * 3u64) % 32u64).to_f32() * 76.0f32 + fi * 0.05f32,
+            w: 120.0f32,
+            h: 52.0f32,
+            z_elevation: 6.0f32,
+            tilt_x: 0.05f32,
+            tilt_y: -0.04f32,
+            corner_radius: 10.0f32,
+            fill_rgba: 0x242C_42FFu32,
+            border_rgba: 0xF8D5_7EFFu32,
+            flags: 0u32,
+            lod_alpha: 1.0f32,
+            node_key: i.to_u32(),
+        })
+    }
+
+    let flight = CameraFlight.plan(
+        CameraView.new(200.0, 200.0, 2400.0),
+        CameraView.new(3800.0, 1900.0, 640.0),
+        1.42,
+    )
+    let out = DrawList.with_capacity(n, 0u64, 0u64, 0u64)
+
+    // Warmup
+    let _w = lerp_draw_list_into(from_nodes.view_of(), to_nodes.view_of(), 0.5f32, mut out)
+
+    let frames: u64 = 500u64
+    let written_total: u64 = 0u64
+    let cam_acc: u64 = 0u64
+    let allocs0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for f in 0u64..frames {
+        let u = (f.to_f64() + 0.5) / frames.to_f64()
+        let cv = flight.eval(u)
+        let eased = eval_rate_func(.ManimSmooth, u.to_f32())
+        written_total += lerp_draw_list_into(from_nodes.view_of(), to_nodes.view_of(), eased, mut out)
+        cam_acc = cam_acc ^ cv.cx.to_bits()
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let allocs = std.perf.heap_allocs() - allocs0
+    let checksum = (written_total ^ (cam_acc & 0xFFFF_FFFFu64)).black_box()
+
+    BenchResult {
+        workload: "render_transition_1k",
+        primary_ns: elapsed_ns / frames,
+        secondary_ns: elapsed_ns,
+        ops: frames,
+        allocs,
+        peak_rss_kib: peak_rss_kib(),
+        checksum,
+        valid: written_total == frames * n && allocs == 0u64,
+        summary: "primary=ns/frame(CameraFlight+1024_lerp_draw_list) frames=${frames} items=${n}",
+    }
+}
+
+priv fn dispatch(name: str, json_mode: bool) -> u8
+    needs { std.sys.Stdio }
+    fails { LodError, vein.exec.ExecError, LayoutError, vein.sync.SyncError, vein.pcb.PcbError, vein.city.CityError, FluidError, vein.cnn.CnnError }
+{
+    let res = if name == "spatial_100k" {
+        run_spatial(100_000u64, "spatial_100k")
+    } else if name == "spatial_1m" {
+        run_spatial(1_000_000u64, "spatial_1m")
+    } else if name == "lod_1m" {
+        run_lod_1m()?
+    } else if name == "exec_circuit" {
+        run_exec_circuit()?
+    } else if name == "exec_reactive" {
+        run_exec_reactive()?
+    } else if name == "layout_layered_1k" {
+        run_layout_layered_1k()?
+    } else if name == "layout_tree_10k" {
+        run_layout_tree_10k()?
+    } else if name == "crdt_move_10k" {
+        run_crdt_move_10k()
+    } else if name == "sync_vgp_10k" {
+        run_sync_vgp_10k()?
+    } else if name == "render_drawlist" {
+        run_render_drawlist()
+    } else if name == "routing_1k" {
+        run_routing_1k()
+    } else if name == "pcb_drc" {
+        run_pcb_drc()?
+    } else if name == "city_tick_1k" {
+        run_city_tick_1k()?
+    } else if name == "fluid_64" {
+        run_fluid_64()?
+    } else if name == "cnn_forward" {
+        run_cnn_forward()?
+    } else if name == "render3d_kernel" {
+        run_render3d_kernel()
+    } else if name == "layout_shake_64" {
+        run_layout_shake_64()?
+    } else if name == "pcb_autoroute_esp32" {
+        run_pcb_autoroute_esp32()?
+    } else if name == "render_transition_1k" {
+        run_render_transition_1k()
+    } else {
+        println("unknown workload: ${name}")
+        return 2u8
+    }
+    emit(res, json_mode)
+    if res.valid { 0u8 } else { 3u8 }
+}
+
+/// CLI entrypoint: runs exactly one named benchmark workload in a fresh process.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            println("usage: vein-bench [--json] <spatial_100k|spatial_1m|lod_1m|exec_circuit|exec_reactive|layout_layered_1k|layout_tree_10k|crdt_move_10k|sync_vgp_10k|render_drawlist|routing_1k|pcb_drc|city_tick_1k|fluid_64|cnn_forward|render3d_kernel|layout_shake_64|pcb_autoroute_esp32|render_transition_1k>")
+            return 2u8
+        }
+        let json_mode = args[0] == "--json"
+        let workload = if json_mode {
+            if args.len() < 2u64 {
+                println("missing workload after --json")
+                return 2u8
+            }
+            args[1]
+        } else {
+            args[0]
+        }
+        try {
+            dispatch(workload, json_mode)?
+        } catch {
+            LodError.InvalidParent => { println("bench error: LodError"); 1u8 },
+            vein.exec.ExecError.InvalidNode(_) | vein.exec.ExecError.NotAnInput(_) | vein.exec.ExecError.InvalidSlot(_) | vein.exec.ExecError.InvalidTick(_) | vein.exec.ExecError.ArityMismatch | vein.exec.ExecError.NotCompiled | vein.exec.ExecError.CycleDetected | vein.exec.ExecError.CombinationalCycle | vein.exec.ExecError.CapacityExceeded => { println("bench error: ExecError"); 1u8 },
+            LayoutError.SizeMismatch | LayoutError.EdgeMismatch | LayoutError.NodeOutOfBounds | LayoutError.InvalidDimension | LayoutError.InvalidConfig => { println("bench error: LayoutError"); 1u8 },
+            vein.sync.SyncError.InvalidBounds | vein.sync.SyncError.EmptyLevels | vein.sync.SyncError.BadMagic | vein.sync.SyncError.UnsupportedVersion(_) | vein.sync.SyncError.Truncated | vein.sync.SyncError.ChecksumMismatch { .. } | vein.sync.SyncError.BoundsExceeded | vein.sync.SyncError.InvalidTag(_) => { println("bench error: SyncError"); 1u8 },
+            vein.pcb.PcbError.InvalidBoardSize | vein.pcb.PcbError.InvalidComponent(_) | vein.pcb.PcbError.InvalidPin { .. } | vein.pcb.PcbError.InvalidNet(_) | vein.pcb.PcbError.InvalidTraceWidth => { println("bench error: PcbError"); 1u8 },
+            vein.city.CityError.InvalidNode | vein.city.CityError.InvalidEdge | vein.city.CityError.SelfLink | vein.city.CityError.InsufficientFunds | vein.city.CityError.CannotUpgrade | vein.city.CityError.OverlapBuilding | vein.city.CityError.InvalidCoord | vein.city.CityError.DuplicateEdge => { println("bench error: CityError"); 1u8 },
+            FluidError.InvalidGridSize | FluidError.InvalidConfig => { println("bench error: FluidError"); 1u8 },
+            vein.cnn.CnnError.InvalidShape | vein.cnn.CnnError.InvalidInputLen { .. } | vein.cnn.CnnError.NonFiniteInput { .. } | vein.cnn.CnnError.InvalidLayer(_) | vein.cnn.CnnError.InvalidDigit(_) => { println("bench error: CnnError"); 1u8 },
+        }
+    }
+}

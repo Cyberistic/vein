@@ -1,0 +1,263 @@
+// Zero-copy packed GPU Display List (NodeInstance, EdgeInstance, BusInstance, LabelInstance)
+// and steady-state zero-allocation translation from vein_lod cuts.
+
+/// Node instance flag: rendered as a coarse LOD proxy cluster rather than an individual node.
+pub const NODE_FLAG_PROXY: u32 = 1u32
+/// Node instance flag: node is currently selected.
+pub const NODE_FLAG_SELECTED: u32 = 2u32
+/// Node instance flag: node currently holds keyboard focus.
+pub const NODE_FLAG_FOCUSED: u32 = 4u32
+/// Node instance flag: pointer is hovering over this node.
+pub const NODE_FLAG_HOVERED: u32 = 8u32
+
+/// Packed GPU-ready node instance supporting both 2D SDF cards and 3D tilted extruded slabs.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NodeInstance {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub z_elevation: f32
+    pub tilt_x: f32
+    pub tilt_y: f32
+    pub corner_radius: f32
+    pub fill_rgba: u32
+    pub border_rgba: u32
+    pub flags: u32
+    pub lod_alpha: f32
+    pub node_key: u32
+}
+
+/// Packed GPU-ready cubic Bezier wire instance with signal and animation state.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct EdgeInstance {
+    pub p0x: f32
+    pub p0y: f32
+    pub p1x: f32
+    pub p1y: f32
+    pub p2x: f32
+    pub p2y: f32
+    pub p3x: f32
+    pub p3y: f32
+    pub width: f32
+    pub dash_phase: f32
+    pub color_rgba: u32
+    pub signal_state: u32
+    pub flags: u32
+}
+
+/// Packed GPU-ready aggregated multi-wire bus instance emitted from coarse LOD proxies.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BusInstance {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub width: f32
+    pub wire_count: u32
+    pub color_rgba: u32
+    pub signal_bits: u32
+}
+
+/// Packed GPU-ready MSDF/MTSDF label instance emitted only above readable pixel thresholds.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct LabelInstance {
+    pub x: f32
+    pub y: f32
+    pub max_w: f32
+    pub font_px: f32
+    pub text_id: u32
+    pub color_rgba: u32
+    pub alpha: f32
+}
+
+/// Visual styling and LOD label thresholds applied when lowering a LOD cut to a DrawList.
+@derive(Copy, Eq, Show)
+pub struct DrawStyle {
+    pub min_label_px: f32
+    pub label_font_scale: f32
+    pub label_padding_px: f32
+    pub corner_radius: f32
+    pub border_rgba: u32
+    pub label_rgba: u32
+    pub bus_rgba: u32
+    pub depth_elevation_step: f32
+}
+
+/// Sensible default styling for DrawList emission.
+pub fn DrawStyle.default() -> DrawStyle {
+    DrawStyle {
+        min_label_px: 24.0f32,
+        label_font_scale: 0.22f32,
+        label_padding_px: 6.0f32,
+        corner_radius: 6.0f32,
+        border_rgba: 0x4A55_68FFu32,
+        label_rgba: 0xF7FA_FCFFu32,
+        bus_rgba: 0x63B3_EDFFu32,
+        depth_elevation_step: 4.0f32,
+    }
+}
+
+/// Reusable zero-copy linear display list owning flat GPU instance buffers.
+pub struct DrawList {
+    priv nodes: Vec<NodeInstance>
+    priv edges: Vec<EdgeInstance>
+    priv buses: Vec<BusInstance>
+    priv labels: Vec<LabelInstance>
+    priv seq: u64
+}
+
+/// Construct an empty DrawList.
+pub fn DrawList.new() -> DrawList {
+    DrawList {
+        nodes: [],
+        edges: [],
+        buses: [],
+        labels: [],
+        seq: 0u64,
+    }
+}
+
+/// Construct a pre-reserved DrawList for zero-allocation steady-state frame emission.
+pub fn DrawList.with_capacity(
+    node_cap: u64,
+    edge_cap: u64,
+    bus_cap: u64,
+    label_cap: u64,
+) -> DrawList {
+    DrawList {
+        nodes: Vec.with_capacity(node_cap),
+        edges: Vec.with_capacity(edge_cap),
+        buses: Vec.with_capacity(bus_cap),
+        labels: Vec.with_capacity(label_cap),
+        seq: 0u64,
+    }
+}
+
+/// Clear all instance buffers while preserving allocated capacity.
+pub fn DrawList.clear(mut dl: DrawList) {
+    dl.nodes.clear()
+    dl.edges.clear()
+    dl.buses.clear()
+    dl.labels.clear()
+}
+
+/// Append a NodeInstance directly to the display list.
+pub fn DrawList.push_node(mut dl: DrawList, inst: NodeInstance) {
+    dl.nodes.push(inst)
+}
+
+/// Append an EdgeInstance directly to the display list.
+pub fn DrawList.push_edge(mut dl: DrawList, inst: EdgeInstance) {
+    dl.edges.push(inst)
+}
+
+/// Append a BusInstance directly to the display list.
+pub fn DrawList.push_bus(mut dl: DrawList, inst: BusInstance) {
+    dl.buses.push(inst)
+}
+
+/// Append a LabelInstance directly to the display list.
+pub fn DrawList.push_label(mut dl: DrawList, inst: LabelInstance) {
+    dl.labels.push(inst)
+}
+
+/// Zero-copy slice view of emitted node instances.
+pub fn DrawList.nodes_view(dl: DrawList) -> [NodeInstance] {
+    dl.nodes.view_of()
+}
+
+/// Zero-copy slice view of emitted edge instances.
+pub fn DrawList.edges_view(dl: DrawList) -> [EdgeInstance] {
+    dl.edges.view_of()
+}
+
+/// Zero-copy slice view of emitted bus instances.
+pub fn DrawList.buses_view(dl: DrawList) -> [BusInstance] {
+    dl.buses.view_of()
+}
+
+/// Zero-copy slice view of emitted label instances.
+pub fn DrawList.labels_view(dl: DrawList) -> [LabelInstance] {
+    dl.labels.view_of()
+}
+
+/// Monotonic frame sequence counter incremented on every `emit_from_lod_cut`.
+pub fn DrawList.frame_seq(dl: DrawList) -> u64 {
+    dl.seq
+}
+
+/// Total number of packed instances across all display-list streams.
+pub fn DrawList.total_instances(dl: DrawList) -> u64 {
+    dl.nodes.len() + dl.edges.len() + dl.buses.len() + dl.labels.len()
+}
+
+/// Lower a `vein_lod` cut (`LodRenderItem` + `LodBusItem`) into packed GPU instances.
+/// Suppresses MSDF labels below `style.min_label_px`; performs zero heap allocations when pre-reserved.
+pub fn DrawList.emit_from_lod_cut(
+    mut dl: DrawList,
+    items: [LodRenderItem],
+    buses: [LodBusItem],
+    style: DrawStyle,
+) {
+    dl.clear()
+    dl.seq += 1u64
+
+    let min_label_px = if style.min_label_px > 0.0f32 { style.min_label_px } else { 0.0f32 }
+    let pad = if style.label_padding_px > 0.0f32 { style.label_padding_px } else { 0.0f32 }
+
+    for item in items {
+        let w = item.local_bounds.width()
+        let h = item.local_bounds.height()
+        let half_min = 0.5f32 * std.f32.min(w, h)
+        let rad = std.f32.min(style.corner_radius, half_min)
+        let flags = if item.is_proxy { NODE_FLAG_PROXY } else { 0u32 }
+        dl.nodes.push(NodeInstance {
+            x: item.local_bounds.min_x,
+            y: item.local_bounds.min_y,
+            w,
+            h,
+            z_elevation: item.depth.to_f32() * style.depth_elevation_step,
+            tilt_x: 0.0f32,
+            tilt_y: 0.0f32,
+            corner_radius: if rad > 0.0f32 { rad } else { 0.0f32 },
+            fill_rgba: item.proxy_color,
+            border_rgba: style.border_rgba,
+            flags,
+            lod_alpha: item.alpha,
+            node_key: item.cluster_id,
+        })
+
+        let max_label_w = w - 2.0f32 * pad
+        if item.screen_px >= min_label_px && item.alpha > 0.01f32 && max_label_w > 0.0f32 {
+            let raw_font = item.screen_px * style.label_font_scale
+            let font_px = std.f32.clamp(raw_font, 8.0f32, 96.0f32)
+            dl.labels.push(LabelInstance {
+                x: item.local_bounds.min_x + pad,
+                y: item.local_bounds.min_y + pad,
+                max_w: max_label_w,
+                font_px,
+                text_id: item.cluster_id,
+                color_rgba: style.label_rgba,
+                alpha: item.alpha,
+            })
+        }
+    }
+
+    for bus in buses {
+        dl.buses.push(BusInstance {
+            x0: bus.src_pos.x,
+            y0: bus.src_pos.y,
+            x1: bus.dst_pos.x,
+            y1: bus.dst_pos.y,
+            width: bus.width_hint,
+            wire_count: bus.wire_count,
+            color_rgba: style.bus_rgba,
+            signal_bits: bus.signal_bits,
+        })
+    }
+}

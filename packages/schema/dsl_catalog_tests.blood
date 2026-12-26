@@ -1,0 +1,288 @@
+namespace vein.schema
+
+// Failure-first and property fuzz tests for Typed IR v2:
+// 1. `.vn` diffable Graph DSL parser & canonical printer (line/col errors + lossless roundtrip).
+// 2. `VEINCAT1` versioned structural type catalog & fail-closed binary codec.
+
+priv fn resign_catalog_checksum(mut frame: Vec<u8>) {
+    let body_len = frame.len() - 8
+    let csum = catalog_fnv1a_64(frame.view_of()[0..body_len])
+    for b in 0..8u64 {
+        frame[body_len + b] = ((csum >> (b * 8)) & 0xFFu64).to_u8()
+    }
+}
+
+// ============================================================================
+// 1. `.vn` Graph DSL Failure Modes & Roundtrip Tests
+// ============================================================================
+
+test "vn DSL rejects syntax errors with accurate line and column diagnostics" {
+    // Unknown keyword on line 2.
+    let bad_kw = "# comment\nbogus n1: gate.and @(0,0)\n"
+    assert (try parse_vn(bad_kw)).err() == .Some(DslError { line: 2, col: 1, kind: .UnknownKeyword })
+
+    // Missing colon after node id.
+    let no_colon = "node n1 gate.and @(0,0)\n"
+    assert (try parse_vn(no_colon)).err() == .Some(DslError { line: 1, col: 9, kind: .ExpectedToken })
+
+    // Bad coordinate number.
+    let bad_num = "node n1: gate.and @(abc, 10)\n"
+    assert (try parse_vn(bad_num)).err() == .Some(DslError { line: 1, col: 21, kind: .InvalidNumber })
+
+    // Unknown shape hint.
+    let bad_shape = "node n1: gate.and @(1, 2) [shape=pentagram]\n"
+    assert (try parse_vn(bad_shape)).err() == .Some(DslError { line: 1, col: 34, kind: .UnknownShape })
+
+    // Unterminated quoted property value.
+    let unterm = "node n1: gate.and @(1, 2) { label=\"oops }\n"
+    assert (try parse_vn(unterm)).err() == .Some(DslError { line: 1, col: 35, kind: .UnterminatedString })
+
+    // Duplicate node id on line 2.
+    let dup = "node n1: gate.and @(0, 0)\nnode n1: gate.not @(10, 0)\n"
+    assert (try parse_vn(dup)).err() == .Some(DslError { line: 2, col: 6, kind: .DuplicateNodeId })
+
+    // Missing arrow in wire declaration.
+    let bad_wire = "wire a.out => b.in\n"
+    assert (try parse_vn(bad_wire)).err() == .Some(DslError { line: 1, col: 12, kind: .ExpectedToken })
+}
+
+test "vn DSL parses nodes, shapes, quoted/unquoted props, and wires with lossless roundtrip" {
+    let src = """
+        # Vein digital circuit excerpt
+        node u1: gate.and @(12.5, -4) [shape=gate] { label="AND_0", width=8 }
+        node u2: bus.reg8 @(120, 0.25) [shape=rect] { clock="clk_main" }
+        node n3: pin.inout @(240, 10)
+        wire u1.y -> u2.d [net=bus_a]
+        wire u2.q -> n3.io
+    """
+    let g = parse_vn(src)?
+    assert g.nodes.len() == 3
+    assert g.wires.len() == 2
+    assert g.nodes[0].id == "u1"
+    assert g.nodes[0].kind == "gate.and"
+    assert g.nodes[0].x == 12.5 && g.nodes[0].y == -4.0
+    assert g.nodes[0].shape == .Some(.Gate)
+    assert g.nodes[0].props.len() == 2
+    assert g.nodes[0].props[0] == DslProp { key: "label", value: "AND_0" }
+    assert g.nodes[2].shape == .None
+    assert g.wires[0].net == .Some("bus_a")
+    assert g.wires[1].net == .None
+
+    // Lossless roundtrip: parse(print(g)) == g.
+    let printed = print_vn(g)
+    let reparsed = parse_vn(printed)?
+    assert reparsed == g
+
+    // Canonicalization produces identical text regardless of declaration order.
+    let reordered = DslGraph {
+        nodes: [g.nodes[2].clone(), g.nodes[0].clone(), g.nodes[1].clone()]
+        wires: [g.wires[1].clone(), g.wires[0].clone()]
+    }
+    assert print_vn(canonicalize_vn(g)) == print_vn(canonicalize_vn(reordered))
+}
+
+test "fuzz vn DSL print_vn -> parse_vn is 100% lossless across random graphs" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let shapes: [Option<ShapeHint>; 6] = [.None, .Some(.Rect), .Some(.Circle), .Some(.Gate), .Some(.Frame), .Some(.State)]
+    let n_nodes = t.uint_span(1, 8)
+    let nodes: Vec<DslNode> = []
+    for i in 0..n_nodes {
+        let x = (t.uint_span(0, 400).to_i64() - 200).to_f64() * 0.5
+        let y = (t.uint_span(0, 400).to_i64() - 200).to_f64() * 0.5
+        let shape = shapes[t.pick(6)]
+        let n_props = t.uint_span(0, 3)
+        let props: Vec<DslProp> = []
+        for p in 0..n_props {
+            let v = if t.pick(2) == 0 {
+                "val_${t.uint_span(0, 99)}"
+            } else {
+                "hello \"world\" ${t.uint_span(0, 9)}"
+            }
+            props.push(DslProp { key: "k$p", value: move v })
+        }
+        nodes.push(DslNode {
+            id: "n$i"
+            kind: "dom.kind_${t.uint_span(0, 5)}"
+            x
+            y
+            shape
+            props: move props
+        })
+    }
+    let n_wires = t.uint_span(0, 8)
+    let wires: Vec<DslWire> = []
+    for w in 0..n_wires {
+        let s = t.uint_span(0, n_nodes - 1)
+        let d = t.uint_span(0, n_nodes - 1)
+        let net: Option<str> = if t.pick(2) == 0 { .None } else { .Some("net_$w") }
+        wires.push(DslWire {
+            src_node: "n$s"
+            src_port: "out${t.uint_span(0, 2)}"
+            dst_node: "n$d"
+            dst_port: "in${t.uint_span(0, 2)}"
+            net: move net
+        })
+    }
+    let g = DslGraph { nodes: move nodes, wires: move wires }
+    let text = print_vn(g)
+    let decoded = parse_vn(text)?
+    assert decoded == g
+}
+
+// ============================================================================
+// 2. VEINCAT1 Structural Type Catalog & Fail-Closed Binary Codec Tests
+// ============================================================================
+
+priv fn sample_catalog() -> SchemaCatalog {
+    let cat = SchemaCatalog.new("vein.std")
+    let t_f32 = cat.add_type(.Primitive(.F32))
+    let t_str = cat.add_type(.Primitive(.Str))
+    let t_vec4 = cat.add_type(.Vec { elem: t_f32, lanes: 4 })
+    let t_bits8 = cat.add_type(.BitVec { width: 8, signed: false })
+    let t_gen = cat.add_type(.GenericParam(0))
+    let t_rec = cat.add_type(.Record([
+        StructField { name: "color", ty: t_vec4 },
+        StructField { name: "label", ty: t_str },
+    ]))
+    let t_union = cat.add_type(.Union([
+        StructField { name: "ok", ty: t_bits8 },
+        StructField { name: "err", ty: t_str },
+    ]))
+    let _k0 = cat.add_kind(CatalogNodeKind {
+        namespace_name: "shader"
+        name: "mix"
+        version: NodeKindVersion { major: 1, minor: 2 }
+        shape_hint: .RoundedRect
+        allows_children: false
+        is_subgraph_def: false
+        ports: [
+            CatalogPortSpec { name: "a", dir: .In, ty: t_gen, min_links: 1, max_links: 1, variadic: false, optional: false },
+            CatalogPortSpec { name: "inputs", dir: .In, ty: t_rec, min_links: 0, max_links: UNBOUNDED_LINKS, variadic: true, optional: true },
+            CatalogPortSpec { name: "out", dir: .Out, ty: t_union, min_links: 0, max_links: UNBOUNDED_LINKS, variadic: false, optional: false },
+        ]
+    })
+    let _c0 = cat.add_coercion(CoercionRule { from_kind: .ScalarF64, to_kind: .VecF32(4), cost: 2, implicit: true })
+    cat.add_constraint(.TypeCompatible)
+    cat.add_constraint(.Acyclic)
+    cat
+}
+
+test "VEINCAT1 catalog validates, roundtrips all TypeDefs and versions, and preserves digest" {
+    let cat = sample_catalog()
+    cat.validate()?
+    assert cat.type_count() == 7
+    assert cat.kind_count() == 1
+    assert cat.find_kind("shader", "mix", 1).is_some()
+    assert cat.find_kind("shader", "mix", 2).is_none()
+
+    let bytes = encode_catalog(cat)
+    let dec = decode_catalog(bytes)?
+    dec.validate()?
+    assert dec == cat
+    assert dec.digest_hash() == cat.digest_hash()
+}
+
+test "VEINCAT1 decoder fails closed on bad magic, version, truncation, checksum, bounds, tags, and dangling types" {
+    let cat = sample_catalog()
+    let good = encode_catalog(cat)
+
+    // 1. Every truncated prefix fails cleanly.
+    for len in 0..good.len() {
+        let res = try decode_catalog(good.slice(0, len))
+        assert res.is_err()
+    }
+
+    // 2. Bad magic.
+    let bad_magic = good.clone()
+    bad_magic[0] = 'X'
+    assert (try decode_catalog(bad_magic)).err() == .Some(.BadMagic)
+
+    // 3. Unsupported format version with re-signed checksum.
+    let bad_ver = good.clone()
+    bad_ver[8] = 42u8
+    resign_catalog_checksum(mut bad_ver)
+    assert (try decode_catalog(bad_ver)).err() == .Some(.UnsupportedVersion(42u16))
+
+    // 4. Bit flip triggers ChecksumMismatch.
+    let flipped = good.clone()
+    flipped[16] ^= 0x04u8
+    assert (try decode_catalog(flipped)).err() is .Some(.ChecksumMismatch { .. })
+
+    // 5. Hostile catalog name length exceeding MAX_CATALOG_STR_LEN triggers BoundsExceeded.
+    // Header is 16 bytes: magic(8) + ver(2) + flags(2) + payload_len(4). Name len is at [16..20].
+    let huge_str = good.clone()
+    huge_str[16] = 0xFFu8
+    huge_str[17] = 0xFFu8
+    huge_str[18] = 0xFFu8
+    huge_str[19] = 0x00u8
+    resign_catalog_checksum(mut huge_str)
+    assert (try decode_catalog(huge_str)).err() == .Some(.BoundsExceeded)
+
+    // 6. Dangling TypeId inside validate() fails cleanly.
+    let bad_cat = SchemaCatalog.new("bad")
+    let _k = bad_cat.add_kind(CatalogNodeKind {
+        namespace_name: "x"
+        name: "y"
+        version: NodeKindVersion { major: 1, minor: 0 }
+        shape_hint: .Rect
+        allows_children: false
+        is_subgraph_def: false
+        ports: [
+            CatalogPortSpec { name: "p", dir: .In, ty: TypeId.new(99), min_links: 0, max_links: 1, variadic: false, optional: false },
+        ]
+    })
+    assert (try bad_cat.validate()).err() == .Some(.DanglingTypeRef(TypeId.new(99)))
+}
+
+test "fuzz VEINCAT1 corrupted frames always fail with explicit CatalogError and never trap" (seed: u64, mut t: std.Tape) {
+    let _seed = seed
+    let cat = sample_catalog()
+    let good = encode_catalog(cat)
+
+    // Single-bit corruption without re-signing MUST fail with BadMagic or ChecksumMismatch!
+    let mutated = good.clone()
+    let pos = t.uint_span(0, mutated.len() - 1)
+    let mask = (1u8 << t.uint_span(0, 7).to_u8())
+    mutated[pos] ^= mask
+    let err1 = (try decode_catalog(mutated)).err()
+    if pos < 8 {
+        assert err1 == .Some(.BadMagic)
+    } else {
+        assert err1 is .Some(.ChecksumMismatch { .. })
+    }
+
+    // Random truncated frame MUST fail with Truncated or BadMagic/ChecksumMismatch (never Ok!).
+    let cut = t.uint_span(0, good.len() - 1)
+    let err2 = (try decode_catalog(good.slice(0, cut))).err()
+    assert err2.is_some()
+}
+
+test "vn DSL preserves multi-byte UTF-8 values, rejects unclosed braces, sorts parallel nets, and validates idents" {
+    // 1. Multi-byte UTF-8 property values ("10µF", "4.7kΩ", "🚀") roundtrip losslessly!
+    let src = "node c1: passives.cap @(0,0) { val=\"10µF\", res=\"4.7kΩ\", icon=\"🚀\" }\nnode r1: passives.res @(100,0)\nwire c1.out -> r1.in [net=VCC]\nwire c1.out -> r1.in [net=GND]\n"
+    let g = parse_vn(src)?
+    let printed = print_vn(g)
+    let reparsed = parse_vn(printed)?
+    assert reparsed == g
+    assert reparsed.nodes[0].props[0].value == "10µF"
+    assert reparsed.nodes[0].props[1].value == "4.7kΩ"
+    assert reparsed.nodes[0].props[2].value == "🚀"
+
+    // 2. Canonicalization tie-breaks parallel wires by `net` deterministically (GND before VCC).
+    let canon = canonicalize_vn(g)
+    assert canon.wires.len() == 2u64
+    assert canon.wires[0].net == .Some("GND")
+    assert canon.wires[1].net == .Some("VCC")
+
+    // 3. Unclosed `{` property block MUST fail with UnexpectedEof (never silently accepted).
+    let unclosed = try parse_vn("node n1: gate.and @(0,0) { a=1")
+    assert unclosed is .Err(DslError { kind: .UnexpectedEof, .. })
+    let unclosed_empty = try parse_vn("node n1: gate.and @(0,0) {")
+    assert unclosed_empty is .Err(DslError { kind: .UnexpectedEof, .. })
+
+    // 4. Identifier admission helpers reject injection payloads cleanly.
+    assert is_valid_simple_ident("u1_clk-0")
+    assert !is_valid_simple_ident("") && !is_valid_simple_ident("a.b") && !is_valid_simple_ident("a\nnode b")
+    assert is_valid_ident("gate.and/v2")
+    assert !is_valid_ident("") && !is_valid_ident("gate:bad") && !is_valid_ident("a -> b")
+}
