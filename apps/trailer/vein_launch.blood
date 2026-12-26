@@ -462,7 +462,7 @@ impl bloodshot.Painter for VeinRig {
                 let meta_st = bloodshot.TypeStyle.new(11.5, ui.FACE_MEDIUM, INK_CYAN).tracking(0.08)
                 let tw = title_st.width("VEIN")
                 let sw = sub_st.width("Engine in Blood. UI anywhere.")
-                let mline = "1,000,000 NODES @ 1.62 MS   ·   44.8 KB BR WASM   ·   0 THREE.JS   ·   APACHE-2.0"
+                let mline = "1,000,000 NODES @ 1.62 MS   ·   44.8 KB BR WASM   ·   0 THREE.JS   ·   MIT"
                 let mw = meta_st.width(mline)
                 stage.layer_begin(v, bloodshot.gpu.LayerTransform {
                     opacity: a, ty: (1.0 - a) * 12.0

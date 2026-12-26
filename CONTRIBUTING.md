@@ -1,6 +1,6 @@
 # Contributing to Vein
 
-Thank you for contributing to **Vein** — an open-source, ultra-scale headless node graph engine written in [Blood](https://github.com/anomalyco/blood) under the Apache-2.0 license.
+Thank you for contributing to **Vein** — an open-source, ultra-scale headless node graph engine written in [Blood](https://github.com/anomalyco/blood) under the MIT license.
 
 ## Architecture & Separation of Concerns
 
@@ -71,4 +71,4 @@ Every pull request must uphold the following invariants (enforced automatically 
 
 ## License
 
-By contributing to Vein, you agree that your contributions will be licensed under the [Apache License, Version 2.0](LICENSE).
+By contributing to Vein, you agree that your contributions will be licensed under the [MIT License](LICENSE).

@@ -4,7 +4,7 @@ All notable changes to **Vein** are documented in this file.
 
 ## [0.1.0] — 2026-12-25
 
-Initial open-source release of **Vein** under the Apache-2.0 license.
+Initial open-source release of **Vein** under the MIT license.
 
 ### Pure-Blood Engine (`packages/` — 25 Packages, `caps: []`, `0 unsafe`)
 

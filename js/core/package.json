@@ -4,7 +4,7 @@
   "description": "Zero-dependency headless TypeScript core wrapping @vein/wasm with shared zero-copy DrawListView contracts",
   "type": "module",
   "sideEffects": false,
-  "license": "Apache-2.0",
+  "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

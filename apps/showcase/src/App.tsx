@@ -148,7 +148,7 @@ export function App() {
         </ul>
       </Section>
 
-      <footer>apache-2.0 · built with blood</footer>
+      <footer>mit · built with blood</footer>
     </main>
   )
 }
